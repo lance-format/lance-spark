@@ -15,12 +15,15 @@ package org.lance.spark.internal;
 
 import org.lance.Dataset;
 import org.lance.Fragment;
+import org.lance.fragment.DataFile;
+import org.lance.ipc.FragmentSlice;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 import org.lance.ipc.ScanStats;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.read.LanceInputPartition;
+import org.lance.spark.read.LanceSplit;
 import org.lance.spark.utils.BlobUtils;
 import org.lance.spark.utils.Utils;
 
@@ -31,6 +34,7 @@ import org.apache.spark.sql.types.StructType;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -108,8 +112,44 @@ public class LanceFragmentScanner implements AutoCloseable {
       }
 
       scanOptions.columns(projectedColumns);
-      if (inputPartition.getWhereCondition().isPresent()) {
-        scanOptions.filter(inputPartition.getWhereCondition().get());
+      org.lance.spark.utils.Optional<String> rawWhere = inputPartition.getWhereCondition();
+      LanceSplit split = inputPartition.getLanceSplit();
+      if (split != null && split.hasRowRange() && !supportsFragmentSlices(dataset, fragment)) {
+        if (!rawWhere.isPresent() && fragment.metadata().getNumDeletions() == 0L) {
+          scanOptions.offset(split.getStartOffset());
+          long splitLimit =
+              inputPartition.getLimit().isPresent()
+                  ? Math.min(split.getRowCount(), inputPartition.getLimit().get().longValue())
+                  : split.getRowCount();
+          scanOptions.limit(splitLimit);
+        } else {
+          long baseAddr = Integer.toUnsignedLong(fragmentId) << 32;
+          String startAddr = Long.toUnsignedString(baseAddr + split.getStartOffset());
+          String endAddr =
+              Long.toUnsignedString(baseAddr + split.getStartOffset() + split.getRowCount());
+          String slicePred = "(_rowaddr >= " + startAddr + " AND _rowaddr < " + endAddr + ")";
+          String effectiveWhere =
+              rawWhere.isPresent() ? slicePred + " AND (" + rawWhere.get() + ")" : slicePred;
+          scanOptions.filter(effectiveWhere);
+          if (inputPartition.getLimit().isPresent()) {
+            scanOptions.limit(inputPartition.getLimit().get());
+          }
+        }
+      } else {
+        if (split != null && split.hasRowRange()) {
+          scanOptions.fragmentSlices(
+              Collections.singletonList(
+                  new FragmentSlice(fragmentId, split.getStartOffset(), split.getRowCount())));
+        }
+        if (rawWhere.isPresent()) {
+          scanOptions.filter(rawWhere.get());
+        }
+        if (inputPartition.getLimit().isPresent()) {
+          scanOptions.limit(inputPartition.getLimit().get());
+        }
+        if (inputPartition.getOffset().isPresent()) {
+          scanOptions.offset(inputPartition.getOffset().get());
+        }
       }
       scanOptions.batchSize(readOptions.getBatchSize());
       if (readOptions.getFullTextQuery() != null) {
@@ -118,12 +158,6 @@ public class LanceFragmentScanner implements AutoCloseable {
         scanOptions.disableScoringAutoprojection(true);
       }
       scanOptions.useScalarIndex(readOptions.isUseScalarIndex());
-      if (inputPartition.getLimit().isPresent()) {
-        scanOptions.limit(inputPartition.getLimit().get());
-      }
-      if (inputPartition.getOffset().isPresent()) {
-        scanOptions.offset(inputPartition.getOffset().get());
-      }
       if (inputPartition.getTopNSortOrders().isPresent()) {
         scanOptions.setColumnOrderings(inputPartition.getTopNSortOrders().get());
       }
@@ -305,6 +339,25 @@ public class LanceFragmentScanner implements AutoCloseable {
       }
     }
     return false;
+  }
+
+  private static boolean supportsFragmentSlices(Dataset dataset, Fragment fragment) {
+    if ("0.1".equals(dataset.getLanceFileFormatVersion())) {
+      return false;
+    }
+    List<DataFile> files = fragment.metadata().getReferencedLanceFiles();
+    if (files == null || files.isEmpty()) {
+      files = fragment.metadata().getFiles();
+    }
+    if (files == null || files.isEmpty()) {
+      return true;
+    }
+    for (DataFile file : files) {
+      if (LanceSplit.isLegacyV1DataFile(file)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   public Optional<ScanStats> getScanStats() {
