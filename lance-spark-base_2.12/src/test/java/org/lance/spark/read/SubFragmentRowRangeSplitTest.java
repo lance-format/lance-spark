@@ -21,10 +21,13 @@ import org.lance.LanceConstants;
 import org.lance.WriteParams;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.read.metric.LanceCustomMetrics;
+import org.lance.spark.utils.BlobUtils;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.LargeVarBinaryVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -36,8 +39,11 @@ import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.FieldReference;
 import org.apache.spark.sql.connector.expressions.LiteralValue;
 import org.apache.spark.sql.connector.expressions.filter.Predicate;
+import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.Metadata;
+import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
 import org.apache.spark.unsafe.types.UTF8String;
@@ -478,6 +484,143 @@ public class SubFragmentRowRangeSplitTest {
       totalSkewedRows += partRows;
     }
     assertEquals(80, totalSkewedRows);
+  }
+
+  @Test
+  void testBlobV1OutOfLinePayloadAndNumFragmentsScannedMetric(@TempDir Path tempDir)
+      throws Exception {
+    // 1. Blob v1 (2.0) embeds multi-MB out-of-line blob payloads inside the .lance DataFile,
+    // whereas scans only read 16-byte (position, size) descriptors; split sizing must not explode.
+    String blobUri = tempDir.resolve("blob_v1_splits.lance").toString();
+    Field idField = new Field("id", FieldType.nullable(new ArrowType.Int(64, true)), null);
+    Field blobField =
+        new Field(
+            "data",
+            new FieldType(
+                true,
+                new ArrowType.LargeBinary(),
+                null,
+                Collections.singletonMap(
+                    BlobUtils.LANCE_ENCODING_BLOB_KEY, BlobUtils.LANCE_ENCODING_BLOB_VALUE)),
+            null);
+    Schema blobArrowSchema = new Schema(Arrays.asList(idField, blobField));
+    WriteParams v20Params = new WriteParams.Builder().withDataStorageVersion("2.0").build();
+
+    try (BufferAllocator alloc = new RootAllocator();
+        VectorSchemaRoot root = VectorSchemaRoot.create(blobArrowSchema, alloc)) {
+      BigIntVector idVec = (BigIntVector) root.getVector("id");
+      LargeVarBinaryVector dataVec = (LargeVarBinaryVector) root.getVector("data");
+      idVec.allocateNew();
+      dataVec.allocateNew();
+      byte[] blobBytes = new byte[16 * 1024]; // 16 KB x 100 rows = ~1.6 MB out-of-line payload
+      Arrays.fill(blobBytes, (byte) 42);
+      for (int i = 0; i < 100; i++) {
+        idVec.setSafe(i, i);
+        dataVec.setSafe(i, blobBytes);
+      }
+      root.setRowCount(100);
+      List<FragmentMetadata> frag = Fragment.create(blobUri, alloc, root, v20Params);
+      Dataset.commit(
+              alloc,
+              blobUri,
+              new FragmentOperation.Overwrite(frag, blobArrowSchema),
+              Optional.empty())
+          .close();
+    }
+
+    Metadata sparkBlobMeta =
+        new MetadataBuilder()
+            .putString(BlobUtils.LANCE_ENCODING_BLOB_KEY, BlobUtils.LANCE_ENCODING_BLOB_VALUE)
+            .build();
+    StructType blobFullSchema =
+        new StructType()
+            .add("id", DataTypes.LongType)
+            .add("data", DataTypes.BinaryType, true, sparkBlobMeta);
+    StructType virtualDescSchema =
+        new StructType()
+            .add("id", DataTypes.LongType)
+            .add("data" + LanceConstant.BLOB_SIZE_SUFFIX, DataTypes.LongType);
+
+    LanceSparkReadOptions smallTargetOpts =
+        LanceSparkReadOptions.builder()
+            .datasetUri(blobUri)
+            .targetSplitSize(200_000L)
+            .openCostInBytes(32_000L)
+            .build();
+    for (StructType projected : Arrays.asList(blobFullSchema, virtualDescSchema)) {
+      LanceScanBuilder builder =
+          new LanceScanBuilder(
+              blobFullSchema,
+              smallTargetOpts,
+              Collections.emptyMap(),
+              null,
+              Collections.emptyMap());
+      builder.pruneColumns(projected);
+      LanceScan scan = (LanceScan) builder.build();
+      InputPartition[] parts = scan.planInputPartitions();
+      assertEquals(
+          1,
+          parts.length,
+          "Unloaded blob v1 descriptor scan (~2.4 KB) must not split from 1.6 MB blob payload");
+      assertTrue(!((LanceInputPartition) parts[0]).getLanceSplit().hasRowRange());
+    }
+
+    // 2. NUM_FRAGMENTS_SCANNED counts each physical fragment once even when split into multiple
+    // sub-fragment slices.
+    String slicedUri = tempDir.resolve("metrics_sliced.lance").toString();
+    Schema regularSchema =
+        new Schema(
+            Arrays.asList(
+                new Field("id", FieldType.nullable(new ArrowType.Int(64, true)), null),
+                new Field("cat", FieldType.nullable(new ArrowType.Utf8()), null),
+                new Field("payload", FieldType.nullable(new ArrowType.Binary()), null)));
+    try (BufferAllocator alloc = new RootAllocator()) {
+      List<FragmentMetadata> f0 = createFragment(alloc, slicedUri, regularSchema, "A", 0L, 120);
+      List<FragmentMetadata> f1 = createFragment(alloc, slicedUri, regularSchema, "B", 1000L, 120);
+      Dataset.commit(
+              alloc,
+              slicedUri,
+              new FragmentOperation.Overwrite(Arrays.asList(f0.get(0), f1.get(0)), regularSchema),
+              Optional.empty())
+          .close();
+    }
+    StructType regFull =
+        new StructType()
+            .add("id", DataTypes.LongType)
+            .add("cat", DataTypes.StringType)
+            .add("payload", DataTypes.BinaryType);
+    LanceSparkReadOptions slicedOpts =
+        LanceSparkReadOptions.builder().datasetUri(slicedUri).maxRowsPerSplit(40L).build();
+    LanceScan slicedScan =
+        (LanceScan)
+            new LanceScanBuilder(
+                    regFull, slicedOpts, Collections.emptyMap(), null, Collections.emptyMap())
+                .build();
+    InputPartition[] slicedParts = slicedScan.planInputPartitions();
+    assertEquals(6, slicedParts.length);
+
+    long totalFragmentsScannedMetric = 0L;
+    long totalRows = 0L;
+    for (InputPartition part : slicedParts) {
+      try (LanceColumnarPartitionReader reader =
+          new LanceColumnarPartitionReader((LanceInputPartition) part)) {
+        while (reader.next()) {
+          ColumnarBatch batch = reader.get();
+          totalRows += batch.numRows();
+          batch.close();
+        }
+        for (CustomTaskMetric metric : reader.currentMetricsValues()) {
+          if (LanceCustomMetrics.NUM_FRAGMENTS_SCANNED.equals(metric.name())) {
+            totalFragmentsScannedMetric += metric.value();
+          }
+        }
+      }
+    }
+    assertEquals(240L, totalRows);
+    assertEquals(
+        2L,
+        totalFragmentsScannedMetric,
+        "2 physical fragments split into 6 slices must report numFragmentsScanned = 2");
   }
 
   private static List<FragmentMetadata> createFragmentWithParams(

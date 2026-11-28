@@ -21,6 +21,7 @@ import org.lance.schema.LanceSchema;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.utils.BlobUtils;
 import org.lance.spark.utils.Utils;
 
 import com.google.common.base.Preconditions;
@@ -159,11 +160,14 @@ public class LanceSplit implements Serializable {
     }
 
     Map<Integer, Long> fieldByteWeights = new HashMap<>();
+    Set<Integer> blobV1FieldIds = new HashSet<>();
+    Set<Integer> structContainerFieldIds = new HashSet<>();
     Set<Integer> requiredFieldIds = new HashSet<>();
     long touchedTopLevelRowWidth = 0L;
     if (lanceSchema != null && lanceSchema.fields() != null) {
       for (LanceField topField : lanceSchema.fields()) {
-        long w = indexFieldWeights(topField, fieldByteWeights);
+        long w =
+            indexFieldWeights(topField, fieldByteWeights, blobV1FieldIds, structContainerFieldIds);
         if (accessedTopColumns.contains(topField.getName().toLowerCase(Locale.ROOT))) {
           collectFieldIds(topField, requiredFieldIds);
           touchedTopLevelRowWidth += w;
@@ -191,17 +195,25 @@ public class LanceSplit implements Serializable {
       Long fileBasedBytes =
           requiredFieldIds.isEmpty()
               ? null
-              : estimateSingleFragmentFromDataFiles(files, requiredFieldIds, fieldByteWeights);
+              : estimateSingleFragmentFromDataFiles(
+                  files,
+                  requiredFieldIds,
+                  fieldByteWeights,
+                  blobV1FieldIds,
+                  structContainerFieldIds,
+                  logicalRows);
       if (fileBasedBytes != null) {
         result.put(fragmentId, fileBasedBytes);
-      } else if (fallbackTotalProjectedBytes > 0L && totalLogicalRows > 0L) {
+      } else if (blobV1FieldIds.isEmpty()
+          && fallbackTotalProjectedBytes > 0L
+          && totalLogicalRows > 0L) {
         long proportional =
             Math.max(
                 1L,
                 Math.round((double) fallbackTotalProjectedBytes * logicalRows / totalLogicalRows));
         result.put(fragmentId, proportional);
       } else if (touchedTopLevelRowWidth > 0L) {
-        result.put(fragmentId, logicalRows * touchedTopLevelRowWidth);
+        result.put(fragmentId, saturatingMultiply(logicalRows, touchedTopLevelRowWidth));
       } else {
         result.put(fragmentId, 0L);
       }
@@ -210,7 +222,12 @@ public class LanceSplit implements Serializable {
   }
 
   private static Long estimateSingleFragmentFromDataFiles(
-      List<DataFile> files, Set<Integer> requiredFieldIds, Map<Integer, Long> fieldByteWeights) {
+      List<DataFile> files,
+      Set<Integer> requiredFieldIds,
+      Map<Integer, Long> fieldByteWeights,
+      Set<Integer> blobV1FieldIds,
+      Set<Integer> structContainerFieldIds,
+      long logicalRows) {
     if (files == null || files.isEmpty()) {
       return null;
     }
@@ -222,20 +239,40 @@ public class LanceSplit implements Serializable {
       }
       long totalWeight = 0L;
       long touchedWeight = 0L;
+      long touchedRowWidth = 0L;
+      boolean hasBlobV1Field = false;
       for (int fieldId : fields) {
         if (fieldId < 0) {
           continue;
+        }
+        if (blobV1FieldIds.contains(fieldId)) {
+          hasBlobV1Field = true;
         }
         long weight = fieldByteWeights.getOrDefault(fieldId, 8L);
         totalWeight += weight;
         if (requiredFieldIds.contains(fieldId)) {
           touchedWeight += weight;
+          if (!structContainerFieldIds.contains(fieldId)) {
+            touchedRowWidth += weight;
+          }
         }
       }
       if (touchedWeight <= 0L) {
         continue;
       }
       Long fileSize = dataFile.getFileSizeBytes();
+      if (hasBlobV1Field) {
+        // Legacy blob v1 stores out-of-line blob payloads inside the .lance DataFile, whereas
+        // scans only read 16-byte (position, size) descriptors; bound by projected row width so
+        // multi-GB blob payloads do not cause spurious sub-fragment task explosion.
+        long rowWidth = touchedRowWidth > 0L ? touchedRowWidth : touchedWeight;
+        long estimatedScanBytes = saturatingMultiply(logicalRows, rowWidth);
+        sumBytes +=
+            (fileSize != null && fileSize > 0L)
+                ? Math.min(fileSize, estimatedScanBytes)
+                : estimatedScanBytes;
+        continue;
+      }
       if (fileSize == null || fileSize <= 0L) {
         return null;
       }
@@ -246,6 +283,16 @@ public class LanceSplit implements Serializable {
       }
     }
     return sumBytes;
+  }
+
+  private static long saturatingMultiply(long a, long b) {
+    if (a <= 0L || b <= 0L) {
+      return 0L;
+    }
+    if (a > Long.MAX_VALUE / b) {
+      return Long.MAX_VALUE;
+    }
+    return a * b;
   }
 
   private static Set<String> collectAccessedTopColumns(
@@ -317,12 +364,37 @@ public class LanceSplit implements Serializable {
     return name;
   }
 
-  private static long indexFieldWeights(LanceField field, Map<Integer, Long> fieldByteWeights) {
+  private static long indexFieldWeights(
+      LanceField field,
+      Map<Integer, Long> fieldByteWeights,
+      Set<Integer> blobV1FieldIds,
+      Set<Integer> structContainerFieldIds) {
+    Map<String, String> metadata = field.getMetadata();
+    if (metadata != null) {
+      if (BlobUtils.ARROW_EXTENSION_BLOB_V2.equals(
+          metadata.get(BlobUtils.ARROW_EXTENSION_NAME_KEY))) {
+        if (field.getId() >= 0) {
+          fieldByteWeights.put(field.getId(), 40L);
+        }
+        return 40L;
+      }
+      if (metadata.containsKey(BlobUtils.LANCE_ENCODING_BLOB_KEY)) {
+        if (field.getId() >= 0) {
+          fieldByteWeights.put(field.getId(), 16L);
+          blobV1FieldIds.add(field.getId());
+        }
+        return 16L;
+      }
+    }
     List<LanceField> children = field.getChildren();
     long childSum = 0L;
     if (children != null && !children.isEmpty()) {
       for (LanceField child : children) {
-        childSum += indexFieldWeights(child, fieldByteWeights);
+        childSum +=
+            indexFieldWeights(child, fieldByteWeights, blobV1FieldIds, structContainerFieldIds);
+      }
+      if (field.getType() instanceof ArrowType.Struct && field.getId() >= 0) {
+        structContainerFieldIds.add(field.getId());
       }
     }
     long weight = estimateArrowFieldWeight(field.getType(), children, childSum);
