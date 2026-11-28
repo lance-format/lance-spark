@@ -373,8 +373,16 @@ public class LanceScanBuilder
                     ? whereCondition.get() + " AND (" + countFilter.get() + ")"
                     : countFilter.get());
       }
-      List<ScalarIndexSegmentCoverage> scalarIndexSegments =
-          ScalarIndexScanPlanner.extractSegments(dataset, lanceSchema, liveFragmentIds);
+      List<ScalarIndexSegmentCoverage> scalarIndexSegments = null;
+      try {
+        scalarIndexSegments =
+            ScalarIndexScanPlanner.extractSegments(dataset, lanceSchema, liveFragmentIds);
+      } catch (RuntimeException e) {
+        LOG.warn(
+            "Failed to extract scalar index coverage from manifest; "
+                + "falling back to default scalar index selection: {}",
+            e.getMessage());
+      }
       return new LanceScan(
           schema,
           resolvedReadOptions,

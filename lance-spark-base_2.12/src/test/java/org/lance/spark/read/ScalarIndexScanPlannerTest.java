@@ -31,6 +31,8 @@ import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class ScalarIndexScanPlannerTest {
 
@@ -128,5 +130,47 @@ public class ScalarIndexScanPlannerTest {
         new boolean[] {true, true},
         ScalarIndexScanPlanner.planPartitionUseScalarIndex(
             optsMax2, Optional.of("id = 5"), new Predicate[0], null, null, splitsFor(0, 1)));
+
+    // 6. Unknown manifest indexType (isUnknownType=true) conservatively preserves native scalar
+    // index selection on covered fragments even above maxSegmentFragments
+    ScalarIndexSegmentCoverage unknownPluginSeg =
+        new ScalarIndexSegmentCoverage(
+            Collections.singleton("id"),
+            intSet(0, 1, 2),
+            /* isZonemap= */ false,
+            /* isUnknownType= */ true);
+    assertArrayEquals(
+        new boolean[] {true, true, true, false},
+        ScalarIndexScanPlanner.planPartitionUseScalarIndex(
+            optsMax2,
+            Optional.of("id = 5"),
+            new Predicate[] {idEq5},
+            null,
+            Collections.singletonList(unknownPluginSeg),
+            splitsFor(0, 1, 2, 3)));
+
+    // 7. Linear scaling on 10,000 fragment-scoped segments x 10,000 splits
+    int n = 10_000;
+    List<ScalarIndexSegmentCoverage> manySegments = new ArrayList<>(n);
+    List<LanceSplit> manySplits = new ArrayList<>(n + 1);
+    for (int i = 0; i < n; i++) {
+      manySegments.add(
+          new ScalarIndexSegmentCoverage(
+              Collections.singleton("id"), Collections.singleton(i), false));
+      manySplits.add(new LanceSplit(Collections.singletonList(i)));
+    }
+    manySplits.add(new LanceSplit(Collections.singletonList(n))); // 1 uncovered trailing fragment
+    boolean[] largeFlags =
+        ScalarIndexScanPlanner.planPartitionUseScalarIndex(
+            optsMax2,
+            Optional.of("id = 5"),
+            new Predicate[] {idEq5},
+            null,
+            manySegments,
+            manySplits);
+    for (int i = 0; i < n; i++) {
+      assertTrue(largeFlags[i]);
+    }
+    assertFalse(largeFlags[n]);
   }
 }
