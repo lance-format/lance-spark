@@ -11,16 +11,17 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.spark.sql.catalyst.optimizer
+package org.lance.spark
 
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.sql.{LanceSqlExecution, SparkSession}
 
-/** Spark 4.2 concrete subclass — 6-arg DataSourceV2Relation.copy() (adds timeTravelSpec). */
-class LanceFtsPredicateRule extends AbstractLanceFtsPredicateRule {
+import java.util.{Map => JMap}
 
-  override protected def rewriteRelation(
-      rel: DataSourceV2Relation,
-      newOptions: CaseInsensitiveStringMap): DataSourceV2Relation =
-    rel.copy(options = newOptions, timeTravelSpec = rel.timeTravelSpec)
+object LanceSpark {
+
+  def executeSql(
+      spark: SparkSession,
+      sqlText: String,
+      transactionProperties: JMap[String, String]): Unit =
+    LanceSqlExecution.execute(spark, sqlText, TransactionProperties.snapshot(transactionProperties))
 }

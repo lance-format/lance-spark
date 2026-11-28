@@ -11,16 +11,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.spark.sql.catalyst.optimizer
+package org.lance.spark;
 
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.sql.connector.write.RowLevelOperation;
 
-/** Spark 3.5 concrete subclass — 5-arg DataSourceV2Relation.copy(). */
-class LanceFtsPredicateRule extends AbstractLanceFtsPredicateRule {
+import java.util.Map;
 
-  override protected def rewriteRelation(
-      rel: DataSourceV2Relation,
-      newOptions: CaseInsensitiveStringMap): DataSourceV2Relation =
-    rel.copy(options = newOptions)
+public interface TransactionPropertiesOperation extends RowLevelOperation {
+  RowLevelOperation withTransactionProperties(Map<String, String> properties);
 }

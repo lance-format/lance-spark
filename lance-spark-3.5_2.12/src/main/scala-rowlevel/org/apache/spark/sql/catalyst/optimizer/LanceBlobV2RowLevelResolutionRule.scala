@@ -13,15 +13,17 @@
  */
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.sql.catalyst.CatalystCompat.TreeNodeArgs
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan, MergeIntoTable, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.connector.catalog.{MetadataColumn, SupportsMetadataColumns, SupportsRead, SupportsRowLevelOperations, SupportsWrite, Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.{MetadataColumn, SupportsMetadataColumns, SupportsRead, SupportsRowLevelOperations, Table, TableCapability}
 import org.apache.spark.sql.connector.read.ScanBuilder
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, RowLevelOperationBuilder, RowLevelOperationInfo, WriteBuilder}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.lance.spark.LanceDataset
+import org.lance.spark.internal.TransactionPropertiesWriteTable
 import org.lance.spark.utils.BlobUtils
 
 import java.util
@@ -33,9 +35,9 @@ import java.util
 case class LanceBlobV2RowLevelResolutionRule() extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsDown {
-    case m: MergeIntoTable => m.copy(targetTable = mask(m.targetTable))
-    case u: UpdateTable => u.copy(table = mask(u.table))
-    case d: DeleteFromTable => d.copy(table = mask(d.table))
+    case m: MergeIntoTable => m.withNewChildren(Seq(mask(m.targetTable), m.sourceTable))
+    case u: UpdateTable => u.withNewChildren(Seq(mask(u.table)))
+    case d: DeleteFromTable => d.withNewChildren(Seq(mask(d.table)))
   }
 
   private def mask(target: LogicalPlan): LogicalPlan = target.resolveOperators {
@@ -44,7 +46,7 @@ case class LanceBlobV2RowLevelResolutionRule() extends Rule[LogicalPlan] {
         case _: RowLevelMaskedLanceTable => r
         case ds: LanceDataset with SupportsRowLevelOperations
             if BlobUtils.hasBlobV2Fields(ds.schema()) =>
-          r.copy(table = new RowLevelMaskedLanceTable(ds))
+          r.withArg(_.table)(new RowLevelMaskedLanceTable(ds))
         case _ => r
       }
   }
@@ -54,7 +56,7 @@ case class LanceBlobV2RowLevelResolutionRule() extends Rule[LogicalPlan] {
 class RowLevelMaskedLanceTable(val delegate: LanceDataset with SupportsRowLevelOperations)
   extends Table
   with SupportsRead
-  with SupportsWrite
+  with TransactionPropertiesWriteTable
   with SupportsMetadataColumns
   with SupportsRowLevelOperations {
 

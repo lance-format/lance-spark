@@ -11,16 +11,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.spark.sql.catalyst.optimizer
+package org.lance.spark;
 
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.util.CaseInsensitiveStringMap
-
-/** Spark 4.0 concrete subclass — 5-arg DataSourceV2Relation.copy() (same arity as 3.x; timeTravelSpec not added until 4.1). */
-class LanceFtsPredicateRule extends AbstractLanceFtsPredicateRule {
-
-  override protected def rewriteRelation(
-      rel: DataSourceV2Relation,
-      newOptions: CaseInsensitiveStringMap): DataSourceV2Relation =
-    rel.copy(options = newOptions)
-}
+/** Runs the shared fixture checks with this module's Spark implementation. */
+public class BlobV1In22FilesTest extends BaseBlobV1In22FilesTest {}
