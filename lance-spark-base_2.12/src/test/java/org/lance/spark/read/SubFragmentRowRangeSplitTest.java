@@ -442,6 +442,42 @@ public class SubFragmentRowRangeSplitTest {
     assertEquals(1, legacyScan.planInputPartitions().length);
     assertTrue(
         !((LanceInputPartition) legacyScan.planInputPartitions()[0]).getLanceSplit().hasRowRange());
+
+    // 3. Skewed deletions: deleting the first 100 of 180 physical rows in f0 still enforces
+    // max_rows_per_split = 50 strictly on every partition (no task exceeds 50 live rows)
+    String skewedUri = tempDir.resolve("skewed_deletions.lance").toString();
+    try (BufferAllocator alloc = new RootAllocator()) {
+      List<FragmentMetadata> sf =
+          createFragmentWithParams(alloc, skewedUri, arrowSchema, "S", 0L, 180, stableParams);
+      Dataset.commit(
+              alloc, skewedUri, new FragmentOperation.Overwrite(sf, arrowSchema), Optional.empty())
+          .close();
+      try (Dataset ds = Dataset.open(skewedUri, alloc)) {
+        ds.delete("id < 100");
+      }
+    }
+    LanceSparkReadOptions skewedOpts =
+        LanceSparkReadOptions.builder().datasetUri(skewedUri).maxRowsPerSplit(50L).build();
+    LanceScanBuilder skewedBuilder =
+        new LanceScanBuilder(
+            fullSchema, skewedOpts, Collections.emptyMap(), null, Collections.emptyMap());
+    skewedBuilder.pruneColumns(readSchema);
+    LanceScan skewedScan = (LanceScan) skewedBuilder.build();
+    int totalSkewedRows = 0;
+    for (InputPartition part : skewedScan.planInputPartitions()) {
+      int partRows = 0;
+      try (LanceColumnarPartitionReader reader =
+          new LanceColumnarPartitionReader((LanceInputPartition) part)) {
+        while (reader.next()) {
+          ColumnarBatch batch = reader.get();
+          partRows += batch.numRows();
+          batch.close();
+        }
+      }
+      assertTrue(partRows <= 50, "Expected <= 50 rows in partition, got " + partRows);
+      totalSkewedRows += partRows;
+    }
+    assertEquals(80, totalSkewedRows);
   }
 
   private static List<FragmentMetadata> createFragmentWithParams(

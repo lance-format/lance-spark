@@ -27,7 +27,7 @@ import org.lance.spark.utils.Optional;
 
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.types.pojo.Schema;
-import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.LanceSqlExecution;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.expressions.BucketTransform;
 import org.apache.spark.sql.connector.expressions.Expression;
@@ -756,18 +756,7 @@ public class LanceScan
         readOptions != null && readOptions.getOpenCostInBytes() != null
             ? readOptions.getOpenCostInBytes()
             : sqlConf.filesOpenCostInBytes();
-    int minPartitionNum = 1;
-    scala.Option<Object> confMinPart = sqlConf.filesMinPartitionNum();
-    if (confMinPart != null && confMinPart.isDefined() && confMinPart.get() instanceof Number) {
-      minPartitionNum = Math.max(1, ((Number) confMinPart.get()).intValue());
-    } else {
-      scala.Option<SparkSession> activeSession = SparkSession.getActiveSession();
-      if (activeSession != null
-          && activeSession.isDefined()
-          && !activeSession.get().sparkContext().isStopped()) {
-        minPartitionNum = Math.max(1, activeSession.get().leafNodeDefaultParallelism());
-      }
-    }
+    int minPartitionNum = LanceSqlExecution.resolveMinPartitionNum();
     return LanceSplit.computeEffectiveSplitBytes(
         totalSurvivingBytes, targetSplitSize, openCostInBytes, minPartitionNum);
   }

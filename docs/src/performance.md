@@ -154,8 +154,8 @@ $$\text{effectiveSplitBytes} = \min\left(\text{target\_split\_size},\ \max\left(
 
 - `target_split_size`: target byte size per split (defaults to `spark.sql.files.maxPartitionBytes`, `128 MiB`).
 - `open_cost_in_bytes`: estimated byte cost of opening a fragment scanner (defaults to `spark.sql.files.openCostInBytes`, `4 MiB`).
-- `minPartitionNum`: minimum target parallelism from `spark.sql.files.minPartitionNum` or `sparkSession.leafNodeDefaultParallelism`.
-- `max_rows_per_split` (optional): explicit upper bound on logical rows per split for compute-heavy per-row UDF or model-inference scans where CPU/GPU cost dominates projected byte width.
+- `minPartitionNum`: minimum target parallelism from `spark.sql.files.minPartitionNum`, `spark.default.parallelism`, or the active `SparkContext.defaultParallelism`.
+- `max_rows_per_split` (optional): firm upper bound on rows per split (bounding each slice to at most `max_rows_per_split` physical row slots when a fragment's live rows exceed the cap, so uneven deletions never exceed the per-task row bound; compacting heavily deleted fragments avoids sparse slices).
 
 Untouched `.lance` column files are excluded from per-fragment byte estimation, so narrow scalar projections keep whole-fragment splits without task explosion while wide binary, vector, or struct scans automatically subdivide oversized fragments into parallel row-range splits:
 

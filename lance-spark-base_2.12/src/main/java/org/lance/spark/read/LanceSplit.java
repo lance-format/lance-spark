@@ -463,7 +463,7 @@ public class LanceSplit implements Serializable {
           }
           long rowSlices = 1L;
           if (rowEnabled && logicalRows > maxRowsPerSplit) {
-            rowSlices = (logicalRows + maxRowsPerSplit - 1L) / maxRowsPerSplit;
+            rowSlices = (physicalRows + maxRowsPerSplit - 1L) / maxRowsPerSplit;
           }
           int numSlices =
               (int)
