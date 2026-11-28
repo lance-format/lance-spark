@@ -111,6 +111,7 @@ public class LanceScanBuilder
   private Optional<List<ColumnOrdering>> topNSortOrders = Optional.empty();
   private Optional<Aggregation> pushedAggregation = Optional.empty();
   private Optional<String> countFilter = Optional.empty();
+  private String countFilterColumn = null;
   private LanceLocalScan localScan = null;
   private LanceIndexedCountScan indexedCountScan = null;
 
@@ -372,6 +373,8 @@ public class LanceScanBuilder
                     ? whereCondition.get() + " AND (" + countFilter.get() + ")"
                     : countFilter.get());
       }
+      List<ScalarIndexSegmentCoverage> scalarIndexSegments =
+          ScalarIndexScanPlanner.extractSegments(dataset, lanceSchema, liveFragmentIds);
       return new LanceScan(
           schema,
           resolvedReadOptions,
@@ -399,7 +402,9 @@ public class LanceScanBuilder
           namespaceProperties,
           rowIdIsRowAddress,
           unsignedRuntimeKeyMax(runtimeFilterColumns, dataset.getSchema()),
-          arrowBatchPlan);
+          arrowBatchPlan,
+          scalarIndexSegments,
+          countFilterColumn);
     } finally {
       closeLazyDataset();
     }
@@ -788,6 +793,7 @@ public class LanceScanBuilder
         return false;
       }
       this.countFilter = Optional.of("`" + names[0] + "` IS NOT NULL");
+      this.countFilterColumn = names[0];
       // COUNT(column) is COUNT(*) over non-null values; reuse the count-only reader.
       this.pushedAggregation =
           Optional.of(new Aggregation(new AggregateFunc[] {new CountStar()}, new Expression[0]));

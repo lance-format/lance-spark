@@ -306,4 +306,163 @@ public abstract class BaseLanceReadMetricsIntegrationTest {
         metrics.getOrDefault(LanceCustomMetrics.NUM_INDEX_COMPARISONS, 0L) >= 0,
         "numIndexComparisons should be >= 0 for COUNT(*)");
   }
+
+  @Test
+  void testScalarIndexSkippedOnUncoveredAndWideFanoutFragments() throws Exception {
+    String tbl = "lance.default.scalar_fanout_test";
+    spark.sql(String.format("CREATE TABLE %s (id INT, grp INT, text STRING) USING LANCE", tbl));
+    for (int f = 0; f < 4; f++) {
+      int base = f * 10;
+      spark.sql(String.format("INSERT INTO %s VALUES (%d, %d, 'a')", tbl, base, f));
+    }
+    spark.sql(String.format("ALTER TABLE %s CREATE INDEX idx_id USING BTREE(id)", tbl));
+
+    // Baseline on the 4 indexed fragments before appending an unindexed fragment
+    metricsListener.reset();
+    spark
+        .read()
+        .option("scalar_index_max_segment_fragments", "-1")
+        .table(tbl)
+        .where("id >= 20")
+        .collectAsList();
+    spark.sparkContext().listenerBus().waitUntilEmpty(5000);
+    assertEquals(
+        4L, metricsListener.getMetricValues().get(LanceCustomMetrics.NUM_FRAGMENTS_SCANNED));
+    long loadsForFourCoveredFragments =
+        metricsListener.getMetricValues().getOrDefault(LanceCustomMetrics.NUM_INDICES_LOADED, 0L);
+    assertTrue(loadsForFourCoveredFragments > 0L, "Covered fragments should load idx_id");
+
+    // Append 5th fragment after CREATE INDEX so fragment 4 is uncovered by idx_id
+    spark.sql(String.format("INSERT INTO %s VALUES (100, 4, 'unindexed')", tbl));
+
+    // 1. Wide-fanout guard (max_segment_fragments = 2 < 4 covered fragments) skips global BTree
+    // across both SELECT and fallback COUNT(*) while returning exact results
+    metricsListener.reset();
+    java.util.List<Row> selectWideSkipped =
+        spark
+            .read()
+            .option("scalar_index_max_segment_fragments", "2")
+            .table(tbl)
+            .where("id >= 20")
+            .orderBy("id")
+            .collectAsList();
+    spark.sparkContext().listenerBus().waitUntilEmpty(5000);
+    assertEquals(3, selectWideSkipped.size());
+    assertEquals(20, selectWideSkipped.get(0).getInt(0));
+    assertEquals(100, selectWideSkipped.get(2).getInt(0));
+    assertEquals(
+        0L,
+        metricsListener.getMetricValues().getOrDefault(LanceCustomMetrics.NUM_INDICES_LOADED, 0L),
+        "Wide-fanout global BTree should not be loaded when segment span exceeds threshold");
+
+    metricsListener.reset();
+    long countWideSkipped =
+        spark
+            .read()
+            .option("scalar_index_max_segment_fragments", "2")
+            .table(tbl)
+            .where("id >= 20")
+            .count();
+    spark.sparkContext().listenerBus().waitUntilEmpty(5000);
+    assertEquals(3L, countWideSkipped);
+    assertEquals(
+        0L,
+        metricsListener.getMetricValues().getOrDefault(LanceCustomMetrics.NUM_INDICES_LOADED, 0L),
+        "Fallback COUNT(*) reader should honor per-partition useScalarIndex=false");
+
+    // 2. Unlimited threshold (-1) scans all 5 fragments, loading idx_id only on the 4 covered
+    // fragments and adding 0 index loads for the 5th uncovered fragment
+    metricsListener.reset();
+    java.util.List<Row> selectUnlimited =
+        spark
+            .read()
+            .option("scalar_index_max_segment_fragments", "-1")
+            .table(tbl)
+            .where("id >= 20")
+            .collectAsList();
+    spark.sparkContext().listenerBus().waitUntilEmpty(5000);
+    assertEquals(3, selectUnlimited.size());
+    assertEquals(
+        5L, metricsListener.getMetricValues().get(LanceCustomMetrics.NUM_FRAGMENTS_SCANNED));
+    assertEquals(
+        loadsForFourCoveredFragments,
+        metricsListener.getMetricValues().getOrDefault(LanceCustomMetrics.NUM_INDICES_LOADED, 0L),
+        "Only the 4 covered fragments should load idx_id; uncovered 5th fragment adds 0 loads");
+
+    // 3. Filter on unindexed column (grp) skips scalar index completely even with default options
+    metricsListener.reset();
+    java.util.List<Row> unindexedColRows =
+        spark.sql(String.format("SELECT id FROM %s WHERE grp = 4", tbl)).collectAsList();
+    spark.sparkContext().listenerBus().waitUntilEmpty(5000);
+    assertEquals(1, unindexedColRows.size());
+    assertEquals(100, unindexedColRows.get(0).getInt(0));
+    assertEquals(
+        0L,
+        metricsListener.getMetricValues().getOrDefault(LanceCustomMetrics.NUM_INDICES_LOADED, 0L),
+        "Filter on unindexed column should set useScalarIndex=false on all partitions");
+  }
+
+  @Test
+  void testFragmentScopedIndexAndZonemapPrunedScansKeepScalarIndex() throws Exception {
+    String tbl = "lance.default.fragment_scoped_idx_test";
+    spark.sql(String.format("CREATE TABLE %s (id INT, shard INT) USING LANCE", tbl));
+    for (int f = 0; f < 4; f++) {
+      int base = f * 100;
+      spark.sql(String.format("INSERT INTO %s VALUES (%d, %d)", tbl, base + 1, f));
+    }
+    // Fragment-scoped BTree with num_segments = 4 creates 1-fragment segments (<= threshold 2)
+    // alongside a global ZONEMAP covering all 4 fragments.
+    spark.sql(
+        String.format(
+            "ALTER TABLE %s CREATE INDEX idx_frag_id USING BTREE(id) "
+                + "WITH (build_mode = 'fragment', num_segments = 4)",
+            tbl));
+    spark.sql(String.format("ALTER TABLE %s CREATE INDEX idx_zm_shard USING ZONEMAP(shard)", tbl));
+
+    metricsListener.reset();
+    java.util.List<Row> rows =
+        spark
+            .read()
+            .option("scalar_index_max_segment_fragments", "2")
+            .table(tbl)
+            .where("id = 201")
+            .collectAsList();
+    spark.sparkContext().listenerBus().waitUntilEmpty(5000);
+    assertEquals(1, rows.size());
+    assertEquals(201, rows.get(0).getInt(0));
+    assertTrue(
+        metricsListener.getMetricValues().getOrDefault(LanceCustomMetrics.NUM_INDICES_LOADED, 0L)
+            > 0L,
+        "Fragment-scoped BTree segments (1 fragment each <= 2) must keep useScalarIndex=true");
+
+    // Global BTree on shard, pruned by zonemap to 1 surviving split (<= threshold 2) -> keeps
+    // useScalarIndex=true
+    String prunedTbl = "lance.default.zonemap_pruned_idx_test";
+    spark.sql(String.format("CREATE TABLE %s (id INT, shard INT) USING LANCE", prunedTbl));
+    for (int f = 0; f < 4; f++) {
+      int base = f * 100;
+      spark.sql(String.format("INSERT INTO %s VALUES (%d, %d)", prunedTbl, base, f));
+    }
+    spark.sql(
+        String.format("ALTER TABLE %s CREATE INDEX idx_global_id USING BTREE(id)", prunedTbl));
+    spark.sql(
+        String.format("ALTER TABLE %s CREATE INDEX idx_zm_shard2 USING ZONEMAP(shard)", prunedTbl));
+
+    metricsListener.reset();
+    java.util.List<Row> prunedRows =
+        spark
+            .read()
+            .option("scalar_index_max_segment_fragments", "2")
+            .table(prunedTbl)
+            .where("shard = 2 AND id = 200")
+            .collectAsList();
+    spark.sparkContext().listenerBus().waitUntilEmpty(5000);
+    assertEquals(1, prunedRows.size());
+    assertEquals(
+        1L, metricsListener.getMetricValues().get(LanceCustomMetrics.NUM_FRAGMENTS_SCANNED));
+    assertTrue(
+        metricsListener.getMetricValues().getOrDefault(LanceCustomMetrics.NUM_INDICES_LOADED, 0L)
+            > 0L,
+        "Zonemap-pruned scan touching 1 <= 2 splits should keep global BTree enabled");
+  }
 }
