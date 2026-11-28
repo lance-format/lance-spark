@@ -14,6 +14,7 @@
 package org.lance.spark.read
 
 import org.apache.spark.sql.connector.expressions.filter.Predicate
+import org.apache.spark.sql.execution.datasources.v2.IndexUtils
 import org.lance.Dataset
 import org.lance.index.{Index, IndexType}
 import org.lance.schema.{LanceField, LanceSchema}
@@ -100,7 +101,7 @@ object ScalarIndexScanPlanner {
     while (iter.hasNext) {
       val index = iter.next()
       val indexType = index.indexType()
-      if (!isKnownNonScalarIndexType(indexType)) {
+      if (!IndexUtils.isSystemIndex(index.name()) && !isKnownNonScalarIndexType(indexType)) {
         val unknownType = !isKnownScalarFilterIndexType(indexType)
         val cols = resolveKeyColumns(index, pathsByFieldId)
         if (!cols.isEmpty || unknownType) {
