@@ -13,10 +13,12 @@
  */
 package org.lance.spark;
 
+import org.lance.Dataset;
 import org.lance.namespace.LanceNamespace;
 import org.lance.spark.read.LanceInputPartition;
 import org.lance.spark.read.LanceSplit;
 import org.lance.spark.utils.Optional;
+import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.spark.sql.types.DataTypes;
@@ -116,6 +118,10 @@ public class TestUtils {
         new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
       return (T) input.readObject();
     }
+  }
+
+  public static Dataset openDataset(String datasetUri) {
+    return Utils.openDatasetBuilder(LanceSparkReadOptions.from(datasetUri)).build();
   }
 
   public static String getDatasetUri(String dbPath, String datasetUri) {
