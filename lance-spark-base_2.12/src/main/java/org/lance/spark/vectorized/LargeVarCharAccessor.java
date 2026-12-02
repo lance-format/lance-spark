@@ -29,11 +29,10 @@ public class LargeVarCharAccessor {
   }
 
   final UTF8String getUTF8String(int rowId) {
-    byte[] bytes = accessor.get(rowId);
-    if (bytes == null) {
+    if (accessor.isNull(rowId)) {
       return null;
     }
-    return UTF8String.fromBytes(bytes);
+    return UTF8String.fromBytes(VarWidthValues.get(accessor, rowId));
   }
 
   final boolean isNullAt(int rowId) {
