@@ -189,8 +189,10 @@ property. Storage credentials, snapshot/query selectors, write mode, and transac
 retain their separate scopes. Custom properties such as `app.owner` are metadata only.
 See [CREATE TABLE](operations/ddl/create-table.md) for schema and file-format settings.
 
-Only the effective value is validated. Option names are case-insensitive when read;
-use the stored spelling for `SET/UNSET`.
+Scan and write option resolution validates only the effective value. Catalog read options
+are also used to load table metadata and must be valid before table defaults or operation
+overrides can be applied. Option names are case-insensitive when read; use the stored
+spelling for `SET/UNSET`.
 
 ## Distributed Vector Search
 
