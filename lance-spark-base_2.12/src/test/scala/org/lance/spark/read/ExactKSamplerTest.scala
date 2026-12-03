@@ -24,20 +24,21 @@ import scala.collection.mutable
 class ExactKSamplerTest {
   @Test
   def goldenSelection(): Unit = {
-    assertEquals("floyd-v2", ExactKSampler.Version)
-    assertArrayEquals(Array[Long](5, 7, 9, 13, 36, 63, 95), ExactKSampler.sample(100, 7, 42))
-    assertArrayEquals(Array[Long](1, 3, 5, 6, 12, 13, 15), ExactKSampler.sample(16, 7, 42))
-    assertArrayEquals(Array[Long](23, 47, 64, 65, 71, 111, 120), ExactKSampler.sample(128, 7, 42))
+    assertEquals("floyd-v3", ExactKSampler.Version)
+    assertArrayEquals(Array[Long](3, 9, 21, 45, 59, 62, 99), ExactKSampler.sample(100, 7, 42))
+    assertArrayEquals(Array[Long](2, 3, 6, 8, 9, 14, 15), ExactKSampler.sample(16, 7, 42))
+    assertArrayEquals(Array[Long](7, 17, 27, 51, 72, 74, 89), ExactKSampler.sample(128, 7, 42))
     assertArrayEquals(
-      Array[Long](405481101665L, 408229177271L, 489512234525L, 663726459471L,
-        830455457952L, 956606868897L, 1033071240037L),
+      Array[Long](82043682016L, 193578520145L, 240139050053L, 660780732470L,
+        736756135029L, 1087141547931L, 1097492700442L),
       ExactKSampler.sample(1L << 40, 7, 42))
     assertArrayEquals(
-      Array[Long](93830867483L, 197458609219L, 300221710454L, 333214231862L, 682877160444L),
+      Array[Long](214978101060L, 469350960021L, 485048047499L, 1014607939201L,
+        1034006900425L),
       ExactKSampler.sample((1L << 40) + 99, 5, -7))
     assertArrayEquals(
-      Array[Long](2218556890522892383L, 5076885383333679745L, 5511382431250863030L,
-        5879138130930366493L, 6741987804016584860L),
+      Array[Long](243808509735772839L, 980875101213047373L, 3980143261097177850L,
+        8147104208329303767L, 8954805688390271222L),
       ExactKSampler.sample(Long.MaxValue, 5, 0))
   }
 
@@ -97,6 +98,19 @@ class ExactKSamplerTest {
         assertTrue(value >= 0 && value < bound)
       }
     }
+  }
+
+  @Test
+  def adjacentSeedsUseTheProductionMixingPath(): Unit = {
+    val counts = (0L until 1000L)
+      .map(seed => ExactKSampler.sample(2, 1, seed).head)
+      .groupBy(identity)
+      .map { case (position, seeds) => position -> seeds.length }
+    assertEquals(497, counts(0L))
+    assertEquals(503, counts(1L))
+    assertEquals(
+      1000,
+      (0L until 1000L).map(seed => ExactKSampler.sample(100, 7, seed).toSeq).distinct.length)
   }
 
   @Test

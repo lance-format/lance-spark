@@ -22,10 +22,10 @@ import scala.collection.mutable
 
 /** Samples logical positions; the PRNG and bounded draws are part of the replay contract. */
 object ExactKSampler {
-  val Version = "floyd-v2"
+  val Version = "floyd-v3"
 
   def sample(population: Long, size: Long, seed: Long): Array[Long] = {
-    val random = new Random(seed)
+    val random = new SplitMix64(seed)
     select(population, size, bound => nextLong(random, bound))
   }
 
@@ -59,19 +59,50 @@ object ExactKSampler {
 
   // Rejection avoids modulo bias; >>> avoids abs(Long.MinValue) and retains 63 random bits.
   private[read] def nextLong(random: Random, bound: Long): Long = {
+    nextLong(() => random.nextLong(), bound)
+  }
+
+  private[read] def nextLong(random: SplitMix64, bound: Long): Long = {
+    nextLong(() => random.nextLong(), bound)
+  }
+
+  private def nextLong(next: () => Long, bound: Long): Long = {
     require(bound > 0, "Random bound must be positive")
     val mask = bound - 1
-    var bits = random.nextLong() >>> 1
+    var bits = next() >>> 1
     if ((bound & mask) == 0) {
-      // Prefer the high bits of the LCG output, as Random.nextInt does for powers of two.
+      // Prefer high bits because low bits of the mixing function are weakest.
       bits >>> numberOfLeadingZeros(bound)
     } else {
       var value = bits % bound
       while (bits - value + mask < 0) {
-        bits = random.nextLong() >>> 1
+        bits = next() >>> 1
         value = bits % bound
       }
       value
+    }
+  }
+
+  /** SplitMix64 keeps adjacent seeds independent while preserving an explicit replay stream. */
+  final private[read] class SplitMix64(initialState: Long) {
+    private var state = initialState
+
+    def nextLong(): Long = {
+      state += SplitMix64.Gamma
+      SplitMix64.mix(state)
+    }
+  }
+
+  private[read] object SplitMix64 {
+    private val Gamma = 0x9E3779B97F4A7C15L
+    private val Mix1 = -4658895280553007687L
+    private val Mix2 = -7723592293110705685L
+
+    def mix(value: Long): Long = {
+      var mixed = value
+      mixed = (mixed ^ (mixed >>> 30)) * Mix1
+      mixed = (mixed ^ (mixed >>> 27)) * Mix2
+      mixed ^ (mixed >>> 31)
     }
   }
 }

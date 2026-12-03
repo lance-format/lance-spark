@@ -712,10 +712,16 @@ remains distributed across Spark executors. These are per-read options:
   returning fewer rows.
 - `sample_seed`: required signed 64-bit integer; zero and negative values are valid.
 - `sample_batch_size`: optional positive integer, default `1024`. Bounds the number
-  of rows in each native `take` request; changing it does not change the chosen rows.
+  of rows in each executor `takeRows` request; changing it does not change the chosen rows.
 - `version`: required concrete snapshot version, unless the catalog table reference
-  is already pinned to a version. Unversioned reads and moving branch/tag references
+  is already pinned to a version or is a branch alias such as `table.branch_audit`.
+  A branch alias is resolved and pinned when Spark analyzes the table, so the same
+  analyzed query keeps its snapshot; re-analyzing the alias can resolve a newer
+  branch head. Unversioned main reads and direct moving `branch`/`tag` read options
   are rejected in sampling mode.
+
+Sampling options cannot be catalog defaults. An invalid catalog configuration fails
+during catalog initialization, before any table is declared or created.
 
 ```python
 sampled = (
@@ -730,9 +736,10 @@ sampled = (
 ```
 
 The same dataset snapshot, sample size, seed, and sampling algorithm version
-(`floyd-v2`) select the same row positions across retries, projections, partition
+(`floyd-v3`) select the same row positions across retries, projections, partition
 counts, and read batch sizes. Output order is unspecified. Different seeds can
-select the same set; the portable Java random generator uses 48 effective seed bits.
+select the same set; adjacent seeds use a 64-bit mixing function rather than a
+correlated linear sequence.
 Rows with identical values remain distinct population members.
 
 Filters, limits, sorting, and aggregation run **after** sampling in Spark. A filter
@@ -744,10 +751,17 @@ full-text search options are unsupported in sampling mode. Tables containing blo
 columns can still be sampled when the projection excludes those columns. An old
 snapshot must remain retained for repeatable reads.
 
-The one-million-row planning cap bounds driver-side position planning. Native take
-requests are bounded by row count, not bytes, and use Arrow IPC; very wide rows can
-still require substantial memory. Random reads are intended for sparse samples;
-their performance depends on file layout, deletion metadata, storage, and batch size.
+Top-level field names containing backticks are escaped before the native projection
+call, so Lance 14.0.3 reports a normal task error instead of aborting the JVM.
+Successful projection of those columns requires a Lance release containing the
+`project_by_schema` fix.
+
+The one-million-row planning cap bounds driver-side position planning. The driver
+resolves those positions to row IDs once, so executor batches do not repeat fragment
+position mapping. Executor `takeRows` requests are bounded by row count, not bytes,
+and use Arrow IPC; very wide rows can still require substantial memory. Random reads
+are intended for sparse samples; their performance depends on file layout, deletion
+metadata, storage, and batch size.
 
 See [sampling examples](operations/dql/select.md#exact-random-sampling).
 

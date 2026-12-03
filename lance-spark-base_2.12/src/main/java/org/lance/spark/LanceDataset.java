@@ -16,6 +16,7 @@ package org.lance.spark;
 import org.lance.Dataset;
 import org.lance.memwal.ShardingSpec;
 import org.lance.spark.internal.TransactionPropertiesWriteTable;
+import org.lance.spark.read.LanceSamplePlanner;
 import org.lance.spark.read.LanceSampleScanBuilder;
 import org.lance.spark.read.LanceScanBuilder;
 import org.lance.spark.utils.BlobSourceContext;
@@ -335,10 +336,15 @@ public class LanceDataset
         scanOptions = scanOptions.withRef(Utils.pinOpenedRef(dataset, scanRef));
         scanSchema = LanceArrowUtils.fromArrowSchema(dataset.getSchema());
         if (scanOptions.isSampling()) {
+          long population = dataset.countRows();
+          long[] positions = LanceSamplePlanner.selectPositions(scanOptions, population);
+          long[] rowIds = LanceSamplePlanner.resolveRowIds(dataset, positions);
           return new LanceSampleScanBuilder(
               scanSchema,
               scanOptions,
-              dataset.countRows(),
+              population,
+              positions,
+              rowIds,
               initialStorageOptions,
               namespaceImpl,
               namespaceProperties);

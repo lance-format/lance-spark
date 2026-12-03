@@ -305,6 +305,12 @@ public class LanceSparkReadOptions implements Serializable {
         || CONFIG_SAMPLE_BATCH_SIZE.equalsIgnoreCase(key);
   }
 
+  static void rejectSamplingCatalogDefaults(Map<String, String> options) {
+    Preconditions.checkArgument(
+        options.keySet().stream().noneMatch(LanceSparkReadOptions::isSamplingOption),
+        "Sampling options must be specified per read, not as catalog defaults");
+  }
+
   public FullTextQuery getFullTextQuery() {
     return fullTextQuery;
   }
@@ -687,10 +693,7 @@ public class LanceSparkReadOptions implements Serializable {
      */
     public Builder withCatalogDefaults(LanceSparkCatalogConfig catalogConfig) {
       // Merge storage options: catalog options are defaults, current options override
-      Preconditions.checkArgument(
-          catalogConfig.getStorageOptions().keySet().stream()
-              .noneMatch(LanceSparkReadOptions::isSamplingOption),
-          "Sampling options must be specified per read, not as catalog defaults");
+      rejectSamplingCatalogDefaults(catalogConfig.getStorageOptions());
       Map<String, String> merged = new HashMap<>(catalogConfig.getStorageOptions());
       merged.putAll(this.storageOptions);
       this.indexCacheBackend = catalogConfig.getIndexCacheBackend();

@@ -26,11 +26,11 @@ import org.lance.Dataset
 import org.lance.spark.{LanceConstant, LanceRuntime, LanceSparkReadOptions}
 import org.lance.spark.internal.ExecutorNamespace
 import org.lance.spark.read.metric.LanceCustomMetrics
-import org.lance.spark.utils.{BlobUtils, Utils}
+import org.lance.spark.utils.{BlobUtils, FieldPathUtils, Utils}
 import org.lance.spark.vectorized.LanceArrowColumnVector
 
 import java.io.IOException
-import java.util.{ArrayList, Map => JMap}
+import java.util.{ArrayList, Collections, Map => JMap}
 
 import scala.collection.JavaConverters._
 
@@ -39,6 +39,8 @@ class LanceSampleScanBuilder(
     tableSchema: StructType,
     options: LanceSparkReadOptions,
     population: Long,
+    positions: Array[Long],
+    rowIds: Array[Long],
     initialStorageOptions: JMap[String, String],
     namespaceImpl: String,
     namespaceProperties: JMap[String, String])
@@ -47,9 +49,6 @@ class LanceSampleScanBuilder(
   private val fullSchema = BlobUtils.applyBlobV2DescriptorSchema(tableSchema)
   private var schema = fullSchema
   private var scan: LanceSampleScan = _
-
-  private lazy val selection =
-    ExactKSampler.sample(population, options.getSampleSize.longValue(), options.getSampleSeed)
 
   override def pruneColumns(requiredSchema: StructType): Unit = {
     ReadSchemaNestedStructWidening.validateRequiredSchema(requiredSchema, fullSchema)
@@ -69,7 +68,6 @@ class LanceSampleScanBuilder(
           s"Exact sampling does not support projected blob column '${field.name}'")
         require(!Utils.isScoreMetadataColumn(field), "Exact sampling does not support _score")
       }
-      val positions = selection
       val parallelism = math.max(1, SparkSession.active.sparkContext.defaultParallelism)
       val partitions = if (positions.isEmpty) Array.empty[InputPartition]
       else {
@@ -82,6 +80,7 @@ class LanceSampleScanBuilder(
             schema,
             options,
             positions.slice(start, end),
+            rowIds.slice(start, end),
             initialStorageOptions,
             namespaceImpl,
             namespaceProperties): InputPartition
@@ -138,6 +137,7 @@ case class LanceSampleInputPartition(
     schema: StructType,
     options: LanceSparkReadOptions,
     positions: Array[Long],
+    rowIds: Array[Long],
     initialStorageOptions: JMap[String, String],
     namespaceImpl: String,
     namespaceProperties: JMap[String, String]) extends InputPartition
@@ -177,8 +177,13 @@ class LanceSamplePartitionReader(partition: LanceSampleInputPartition)
         partition.schema.fieldNames.contains(LanceConstant.FRAGMENT_ID)) {
         requested :+ LanceConstant.ROW_ADDRESS
       } else requested
-    withAddress.distinct.toList.asJava
+    withAddress.distinct
+      .map(name => FieldPathUtils.canonicalPath(Collections.singletonList(name)))
+      .toList
+      .asJava
   }
+  private val requiresEscapedTake =
+    partition.schema.fieldNames.exists(name => name.contains("`") || name.contains("."))
 
   private val metrics = Array[CustomTaskMetric](
     taskMetric(LanceCustomMetrics.NUM_TAKE_CALLS, () => takeCalls),
@@ -250,12 +255,23 @@ class LanceSamplePartitionReader(partition: LanceSampleInputPartition)
       val indices = new ArrayList[java.lang.Long](expectedRows)
       var i = 0
       while (i < expectedRows) {
-        indices.add(partition.positions(offset + i))
+        indices.add(partition.rowIds(offset + i))
         i += 1
       }
       val start = System.nanoTime()
-      try reader = dataset.take(indices, columns)
-      finally takeTimeNs += System.nanoTime() - start
+      try {
+        if (requiresEscapedTake) {
+          val positionIndices = new ArrayList[java.lang.Long](expectedRows)
+          var row = 0
+          while (row < expectedRows) {
+            positionIndices.add(partition.positions(offset + row))
+            row += 1
+          }
+          reader = dataset.take(positionIndices, columns)
+        } else {
+          reader = dataset.takeRows(indices, columns)
+        }
+      } finally takeTimeNs += System.nanoTime() - start
       takeCalls += 1
       rowsRequested += expectedRows
       returnedRows = 0

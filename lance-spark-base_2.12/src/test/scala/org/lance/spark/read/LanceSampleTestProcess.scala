@@ -77,8 +77,9 @@ object LanceSampleTestProcess {
       batchSize: Int): LanceSampleInputPartition = {
     val uri = getClass.getResource("/example_db/test_dataset1.lance").toString
     val dataset = Utils.openDatasetBuilder(LanceSparkReadOptions.from(uri)).build()
-    val version =
-      try dataset.version()
+    val version = dataset.version()
+    val rowIds =
+      try LanceSamplePlanner.resolveRowIds(dataset, positions)
       finally dataset.close()
     val options = LanceSparkReadOptions.builder().datasetUri(uri)
       .ref(LanceRef.ofMain(version)).sampleSize(positions.length.toLong).sampleSeed(42L)
@@ -87,6 +88,7 @@ object LanceSampleTestProcess {
       schema,
       options,
       positions,
+      rowIds,
       Collections.emptyMap[String, String](),
       null,
       Collections.emptyMap[String, String]())

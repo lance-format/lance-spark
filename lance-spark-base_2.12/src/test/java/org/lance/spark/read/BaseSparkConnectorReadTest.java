@@ -736,6 +736,21 @@ public abstract class BaseSparkConnectorReadTest {
   }
 
   @Test
+  public void exactSampleUsesStableRowIds() {
+    String path = tempDir.resolve("exact-sample-stable-row-ids").toString();
+    spark.range(20).write().format("lance").option("enable_stable_row_ids", "true").save(path);
+    long version = sampleSnapshot(path);
+    try (var nativeDataset = Utils.openDatasetBuilder(LanceSparkReadOptions.from(path)).build()) {
+      assertTrue(nativeDataset.hasStableRowIds());
+    }
+
+    Dataset<Row> sampled = sample(path, version, 10, 3);
+    assertEquals(10L, sampled.count());
+    assertEquals(
+        10, sampled.collectAsList().stream().map(row -> row.getLong(0)).distinct().count());
+  }
+
+  @Test
   public void exactSamplePreservesNestedVectorsNullsAndMetadata() {
     String path = tempDir.resolve("exact-sample-values").toString();
     StructType nested =
@@ -772,6 +787,67 @@ public abstract class BaseSparkConnectorReadTest {
       assertEquals((int) (row.getLong(1) >>> 32), row.getInt(2));
     }
     assertEquals(17L, sampled.selectExpr("1 AS constant").count());
+  }
+
+  @Test
+  public void exactSampleEscapesBacktickProjectionWithoutAbortingJvm() {
+    String path = tempDir.resolve("exact-sample-special-columns").toString();
+    StructType schema = new StructType().add("a`b", DataTypes.StringType, false);
+    List<Row> rows =
+        Arrays.asList(
+            RowFactory.create("first"), RowFactory.create("second"), RowFactory.create("third"));
+    spark.createDataFrame(rows, schema).coalesce(1).write().format("lance").save(path);
+    long version = sampleSnapshot(path);
+
+    Dataset<Row> sampled = sample(path, version, 3, 1);
+    String backtickedColumn = "`a``b`";
+    try {
+      List<Row> selected = sampled.selectExpr(backtickedColumn).collectAsList();
+      assertEquals(
+          new HashSet<>(
+              Arrays.asList(
+                  RowFactory.create("first"),
+                  RowFactory.create("second"),
+                  RowFactory.create("third"))),
+          new HashSet<>(selected));
+    } catch (Exception e) {
+      assertTrue(
+          exceptionChainMessages(e).contains("Field a`b not found"),
+          "Lance 14.0.3 must fail the task instead of aborting the JVM: "
+              + exceptionChainMessages(e));
+    }
+  }
+
+  @Test
+  public void exactSampleProjectsNestedFieldContainingDot() {
+    String path = tempDir.resolve("exact-sample-dotted-nested-column").toString();
+    StructType nested = new StructType().add("c.d", DataTypes.LongType, false);
+    StructType schema = new StructType().add("nested", nested, false);
+    List<Row> rows =
+        Arrays.asList(
+            RowFactory.create(RowFactory.create(1L)),
+            RowFactory.create(RowFactory.create(2L)),
+            RowFactory.create(RowFactory.create(3L)));
+    spark.createDataFrame(rows, schema).coalesce(1).write().format("lance").save(path);
+    long version = sampleSnapshot(path);
+
+    assertEquals(
+        Arrays.asList(1L, 2L, 3L),
+        sample(path, version, 3, 1)
+            .selectExpr("nested.`c.d`")
+            .orderBy("`c.d`")
+            .collectAsList()
+            .stream()
+            .map(row -> row.getLong(0))
+            .collect(Collectors.toList()));
+  }
+
+  private static String exceptionChainMessages(Throwable throwable) {
+    StringBuilder messages = new StringBuilder();
+    for (Throwable current = throwable; current != null; current = current.getCause()) {
+      messages.append(current.getMessage()).append('\n');
+    }
+    return messages.toString();
   }
 
   @Test
