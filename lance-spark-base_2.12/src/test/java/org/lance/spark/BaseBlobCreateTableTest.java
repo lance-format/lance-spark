@@ -1210,6 +1210,71 @@ public abstract class BaseBlobCreateTableTest {
             + ex.getMessage());
   }
 
+  /** A write-time version of 2.2 wins over a stage-time 2.1, and Lance stores the blob as v2. */
+  @Test
+  public void testCreateWithWriteTimeVersion22StoresBlobV1AsBlobV2() throws Exception {
+    String table = catalogName + ".default.blob_v1_override_22_" + System.currentTimeMillis();
+    blobDataFrame()
+        .writeTo(table)
+        .using("lance")
+        .tableProperty("data.lance.encoding", "blob")
+        .tableProperty("file_format_version", "2.1")
+        .option("file_format_version", "2.2")
+        .create();
+
+    assertTrue(BlobUtils.isBlobV2SparkField(spark.table(table).schema().apply("data")));
+    assertFalse(
+        spark
+            .table(table)
+            .schema()
+            .apply("data")
+            .metadata()
+            .contains(BlobUtils.LANCE_ENCODING_BLOB_KEY));
+    Row descriptor = spark.sql("SELECT data.size FROM " + table).first();
+    assertEquals(4L, descriptor.getLong(0));
+
+    spark.sql("DROP TABLE IF EXISTS " + table);
+  }
+
+  @Test
+  public void testCreateRejectsWriteTimeVersionThatCannotStoreBlobV2() {
+    String table = catalogName + ".default.blob_v2_override_21_" + System.currentTimeMillis();
+    Exception ex =
+        assertThrows(
+            Exception.class,
+            () ->
+                blobDataFrame()
+                    .writeTo(table)
+                    .using("lance")
+                    .tableProperty("data.lance.encoding", "blob")
+                    .tableProperty("file_format_version", "2.2")
+                    .option("file_format_version", "2.1")
+                    .create());
+    assertTrue(
+        rootCauseMessage(ex).contains("Blob v2 columns [data]"),
+        "unexpected error: " + rootCauseMessage(ex));
+    assertFalse(spark.catalog().tableExists(table), "the failed create must not leave a table");
+  }
+
+  private Dataset<Row> blobDataFrame() {
+    StructType schema =
+        new StructType(
+            new StructField[] {
+              DataTypes.createStructField("id", DataTypes.IntegerType, false),
+              DataTypes.createStructField("data", DataTypes.BinaryType, true)
+            });
+    return spark.createDataFrame(
+        Collections.singletonList(RowFactory.create(1, "blob".getBytes(StandardCharsets.UTF_8))),
+        schema);
+  }
+
+  private static String rootCauseMessage(Throwable t) {
+    while (t.getCause() != null && t.getCause() != t) {
+      t = t.getCause();
+    }
+    return String.valueOf(t.getMessage());
+  }
+
   private static String bytesToHex(byte[] bytes) {
     StringBuilder hexString = new StringBuilder();
     for (byte b : bytes) {
