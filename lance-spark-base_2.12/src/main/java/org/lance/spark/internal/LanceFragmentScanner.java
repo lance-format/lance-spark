@@ -117,7 +117,7 @@ public class LanceFragmentScanner implements AutoCloseable {
         scanOptions.prefilter(true);
         scanOptions.disableScoringAutoprojection(true);
       }
-      scanOptions.useScalarIndex(readOptions.isUseScalarIndex());
+      scanOptions.useScalarIndex(inputPartition.isUseScalarIndex());
       if (inputPartition.getLimit().isPresent()) {
         scanOptions.limit(inputPartition.getLimit().get());
       }
