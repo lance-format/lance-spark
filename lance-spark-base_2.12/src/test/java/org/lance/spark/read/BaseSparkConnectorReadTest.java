@@ -18,12 +18,17 @@ import org.lance.spark.LanceDataSource;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.TestUtils;
+import org.lance.spark.utils.LargeVarBinaryUtils;
+import org.lance.spark.utils.LargeVarCharUtils;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.Metadata;
+import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -668,5 +673,86 @@ public abstract class BaseSparkConnectorReadTest {
     Row secondElement = (Row) ((scala.collection.Seq<?>) second.getStruct(1).get(0)).apply(0);
     assertEquals("val4", secondElement.getString(0));
     assertEquals(4, secondElement.getStruct(1).getInt(0));
+  }
+
+  @Test
+  public void testPushedOffsetOverLargeUtf8Column() {
+    assertPushedOffsetReadsSlicedValues(
+        "sliced_large_utf8",
+        DataTypes.StringType,
+        new MetadataBuilder()
+            .putString(
+                LargeVarCharUtils.ARROW_LARGE_VAR_CHAR_KEY,
+                LargeVarCharUtils.ARROW_LARGE_VAR_CHAR_VALUE)
+            .build());
+  }
+
+  @Test
+  public void testPushedOffsetOverUtf8Column() {
+    assertPushedOffsetReadsSlicedValues("sliced_utf8", DataTypes.StringType, Metadata.empty());
+  }
+
+  @Test
+  public void testPushedOffsetOverBinaryColumn() {
+    assertPushedOffsetReadsSlicedValues("sliced_binary", DataTypes.BinaryType, Metadata.empty());
+  }
+
+  @Test
+  public void testPushedOffsetOverLargeBinaryColumn() {
+    assertPushedOffsetReadsSlicedValues(
+        "sliced_large_binary",
+        DataTypes.BinaryType,
+        new MetadataBuilder()
+            .putString(LargeVarBinaryUtils.ARROW_LARGE_VAR_BINARY_KEY, "true")
+            .build());
+  }
+
+  /**
+   * Regression for #689. Pushed filters plus OFFSET make Lance return a sliced var-width array
+   * whose first offset is not zero. Arrow Java before 18.3.0 sized the imported data buffer as
+   * {@code end - start} instead of {@code end}, so reading any value past that size threw
+   * IndexOutOfBoundsException.
+   */
+  private void assertPushedOffsetReadsSlicedValues(
+      String name, DataType valueType, Metadata valueMetadata) {
+    // Row 0 is large and skipped by OFFSET 1, so the visible slice starts far past byte 0.
+    Dataset<Row> source =
+        spark.sql(
+            "SELECT id, 1 AS keep, CAST(NULL AS DOUBLE) AS score, CAST(CASE"
+                + " WHEN id = 0 THEN repeat('p', 522262)"
+                + " WHEN id < 60 THEN repeat('x', 2654)"
+                + " ELSE repeat('y', 2052) END AS "
+                + valueType.sql()
+                + ") AS value FROM range(0, 61, 1, 1)");
+    StructType schema =
+        new StructType()
+            .add("id", DataTypes.LongType, false)
+            .add("keep", DataTypes.IntegerType, false)
+            .add("score", DataTypes.DoubleType, true)
+            .add("value", valueType, true, valueMetadata);
+    String datasetPath = tempDir.toString() + "/" + name;
+    spark
+        .createDataFrame(source.javaRDD(), schema)
+        .write()
+        .format(LanceDataSource.name)
+        .save(datasetPath);
+
+    spark
+        .read()
+        .format(LanceDataSource.name)
+        .option(LanceSparkReadOptions.CONFIG_PUSH_DOWN_FILTERS, "true")
+        .load(datasetPath)
+        .createOrReplaceTempView(name);
+    Row row =
+        spark
+            .sql(
+                "SELECT COUNT(id), SUM(length(value)) FROM (SELECT id, value FROM "
+                    + name
+                    + " WHERE keep = 1 AND score IS NULL AND value IS NOT NULL OFFSET 1)")
+            .collectAsList()
+            .get(0);
+
+    assertEquals(60L, row.getLong(0));
+    assertEquals(59L * 2654 + 2052, row.getLong(1));
   }
 }
