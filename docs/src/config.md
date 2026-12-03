@@ -726,6 +726,25 @@ version columns are exposed as signed 64-bit integers.
 Native vectors may be reused on `next()`, while converted vectors are released. Consumers must
 copy or transfer data they need to keep before advancing.
 
+## Sub-Fragment Split Sizing Options
+
+Adaptive sub-fragment split sizing can be tuned per read or as catalog-level defaults (`spark.sql.catalog.{name}.<option>`):
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `target_split_size` | Long | `spark.sql.files.maxPartitionBytes` (`128 MiB`) | Target projected byte size per split (must be positive). |
+| `open_cost_in_bytes` | Long | `spark.sql.files.openCostInBytes` (`4 MiB`) | Estimated byte overhead of opening a fragment scanner (must be non-negative). |
+| `max_rows_per_split` | Long | unset | Optional upper bound on logical rows per split (must be positive). |
+
+```python
+df = spark.read \
+    .option("target_split_size", "67108864") \
+    .option("max_rows_per_split", "100000") \
+    .table("lance.default.events")
+```
+
+See [Performance Tuning - Sub-Fragment Split Sizing](performance.md#sub-fragment-split-sizing) for details on how projected bytes and row-range slices are planned.
+
 ## Memory Configuration
 
 Lance Spark uses Arrow for data transfer between native code and Spark, and maintains caches for improved performance.

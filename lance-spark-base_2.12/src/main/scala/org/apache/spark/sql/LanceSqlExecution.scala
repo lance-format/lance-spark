@@ -13,11 +13,13 @@
  */
 package org.apache.spark.sql
 
+import org.apache.spark.SparkContext
 import org.apache.spark.sql.catalyst.CatalystCompat.TreeNodeArgs
 import org.apache.spark.sql.catalyst.analysis.{NamedRelation, ResolvedIdentifier}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.lance.spark.{BaseLanceNamespaceSparkCatalog, TransactionProperties, TransactionPropertiesOperation}
 import org.lance.spark.internal.TransactionPropertiesWriteTable
@@ -27,6 +29,31 @@ import java.util.{HashMap, Map => JMap}
 import scala.collection.JavaConverters._
 
 object LanceSqlExecution {
+  def resolveMinPartitionNum(): Int = {
+    val sqlConf = SQLConf.get
+    sqlConf.filesMinPartitionNum match {
+      case Some(n) if n > 0 => n
+      case _ =>
+        val confPar = sqlConf.getConfString("spark.default.parallelism", null)
+        val parsedConfPar =
+          if (confPar != null && confPar.trim.nonEmpty) {
+            try {
+              Some(Math.max(1, confPar.trim.toInt))
+            } catch {
+              case _: NumberFormatException => None
+            }
+          } else {
+            None
+          }
+        parsedConfPar.getOrElse {
+          SparkContext.getActive
+            .filter(!_.isStopped)
+            .map(sc => Math.max(1, sc.defaultParallelism))
+            .getOrElse(1)
+        }
+    }
+  }
+
   def execute(
       spark: SparkSession,
       sqlText: String,
