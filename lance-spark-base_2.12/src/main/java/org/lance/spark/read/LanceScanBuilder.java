@@ -106,6 +106,7 @@ public class LanceScanBuilder
   // Set when pushPredicates leaves filters for Spark. pushLimit and friends read this after
   // pushPredicates because Spark pushes filters before those operators.
   private boolean hasResidualPredicates = false;
+  private boolean hasUnpushedLimitOrOffset = false;
   private Optional<Integer> limit = Optional.empty();
   private Optional<Integer> offset = Optional.empty();
   private Optional<List<ColumnOrdering>> topNSortOrders = Optional.empty();
@@ -399,7 +400,8 @@ public class LanceScanBuilder
           namespaceProperties,
           rowIdIsRowAddress,
           unsignedRuntimeKeyMax(runtimeFilterColumns, dataset.getSchema()),
-          arrowBatchPlan);
+          arrowBatchPlan,
+          hasResidualPredicates || hasUnpushedLimitOrOffset);
     } finally {
       closeLazyDataset();
     }
@@ -700,6 +702,7 @@ public class LanceScanBuilder
   @Override
   public boolean pushLimit(int limit) {
     if (hasResidualPredicates) {
+      this.hasUnpushedLimitOrOffset = true;
       return false;
     }
     this.limit = Optional.of(limit);
@@ -709,6 +712,7 @@ public class LanceScanBuilder
   @Override
   public boolean pushOffset(int offset) {
     if (hasResidualPredicates) {
+      this.hasUnpushedLimitOrOffset = true;
       return false;
     }
     // Only one data file can be pushed down the offset.
@@ -720,6 +724,7 @@ public class LanceScanBuilder
       this.offset = Optional.of(offset);
       return true;
     } else {
+      this.hasUnpushedLimitOrOffset = true;
       return false;
     }
   }

@@ -701,6 +701,25 @@ Select columns compatible with the snapshot; missing columns or incompatible typ
 including nested fields, fail during planning. Use SQL `VERSION AS OF 'release_candidate'`
 to analyze the query against the historical schema instead.
 
+## Largest Fragments First
+
+Set `largest_fragment_first` to `true` for full scans of datasets with uneven
+fragment sizes. Lance Spark uses the logical row counts in the manifest to plan
+larger fragments first. The default is `false`, which preserves manifest order.
+
+```python
+df = spark.read \
+    .format("lance") \
+    .option("largest_fragment_first", "true") \
+    .load("/path/to/dataset.lance")
+```
+
+Sharded scans, full-text searches, scans with pushed or unpushed LIMIT/OFFSET,
+Top N, aggregations, and scans with residual filters reported by the connector
+preserve their order. Leave this option off for previews and other reads that
+stop early. Spark can keep a `LIMIT` above the scan for expressions such as
+`RLIKE` and applies `RDD.take()` outside the SQL scan.
+
 ## Arrow Batch Reads
 
 Set `arrow_batch_reads` to `true` to expose supported scans as Spark `ArrowColumnVector`
