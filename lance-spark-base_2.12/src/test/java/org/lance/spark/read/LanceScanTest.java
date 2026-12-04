@@ -13,6 +13,7 @@
  */
 package org.lance.spark.read;
 
+import org.lance.ipc.ColumnOrdering;
 import org.lance.ipc.FullTextQuery;
 import org.lance.memwal.ShardingField;
 import org.lance.spark.LanceSparkReadOptions;
@@ -452,10 +453,12 @@ public class LanceScanTest {
     rowCounts.put(2, 50_000L);
     rowCounts.put(3, 1_000_000L);
 
+    LanceSparkReadOptions readOptions =
+        TestUtils.TestTable1Config.readOptions.toBuilder().largestFragmentFirst(true).build();
     LanceScan unorderedScan =
         new LanceScan(
             TEST_SCHEMA,
-            TestUtils.TestTable1Config.readOptions,
+            readOptions,
             Optional.empty(),
             Optional.empty(),
             Optional.empty(),
@@ -490,7 +493,7 @@ public class LanceScanTest {
     LanceScan shardedScan =
         new LanceScan(
             TEST_SCHEMA,
-            TestUtils.TestTable1Config.readOptions,
+            readOptions,
             Optional.empty(),
             Optional.empty(),
             Optional.empty(),
@@ -515,5 +518,202 @@ public class LanceScanTest {
         2, ((LanceInputPartition) shardedPlanned[2]).getLanceSplit().getFragments().get(0));
     assertEquals(
         3, ((LanceInputPartition) shardedPlanned[3]).getLanceSplit().getFragments().get(0));
+  }
+
+  @Test
+  public void testPlanInputPartitionsPreservesOrderForExcludedScans() {
+    List<LanceSplit> splits =
+        Arrays.asList(
+            new LanceSplit(Collections.singletonList(0)),
+            new LanceSplit(Collections.singletonList(1)),
+            new LanceSplit(Collections.singletonList(2)),
+            new LanceSplit(Collections.singletonList(3)));
+    Map<Integer, Long> rowCounts = new HashMap<>();
+    rowCounts.put(0, 100L);
+    rowCounts.put(1, 50_000L);
+    rowCounts.put(2, 50_000L);
+    rowCounts.put(3, 1_000_000L);
+
+    LanceSparkReadOptions optInOptions =
+        TestUtils.TestTable1Config.readOptions.toBuilder().largestFragmentFirst(true).build();
+    List<Integer> originalOrder = Arrays.asList(0, 1, 2, 3);
+
+    // Default (largest_fragment_first=false) preserves manifest order.
+    LanceScan defaultScan =
+        new LanceScan(
+            TEST_SCHEMA,
+            TestUtils.TestTable1Config.readOptions,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            new Predicate[0],
+            null,
+            null,
+            splits,
+            rowCounts,
+            null,
+            null,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap());
+    assertEquals(originalOrder, extractFragmentIds(defaultScan.planInputPartitions()));
+
+    // Pushed LIMIT preserves pruneByLimit order.
+    LanceScan limitScan =
+        new LanceScan(
+            TEST_SCHEMA,
+            optInOptions,
+            Optional.empty(),
+            Optional.of(200),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            new Predicate[0],
+            null,
+            null,
+            splits,
+            rowCounts,
+            null,
+            null,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap());
+    assertEquals(Arrays.asList(0, 1), extractFragmentIds(limitScan.planInputPartitions()));
+
+    // Pushed OFFSET preserves manifest order.
+    LanceScan offsetScan =
+        new LanceScan(
+            TEST_SCHEMA,
+            optInOptions,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of(50),
+            Optional.empty(),
+            Optional.empty(),
+            new Predicate[0],
+            null,
+            null,
+            splits,
+            rowCounts,
+            null,
+            null,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap());
+    assertEquals(originalOrder, extractFragmentIds(offsetScan.planInputPartitions()));
+
+    // Pushed TopN preserves manifest order.
+    ColumnOrdering.Builder topNOrderBuilder = new ColumnOrdering.Builder();
+    topNOrderBuilder.setColumnName("x");
+    topNOrderBuilder.setAscending(false);
+    ColumnOrdering topNOrder = topNOrderBuilder.build();
+    LanceScan topNScan =
+        new LanceScan(
+            TEST_SCHEMA,
+            optInOptions,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of(Collections.singletonList(topNOrder)),
+            Optional.empty(),
+            new Predicate[0],
+            null,
+            null,
+            splits,
+            rowCounts,
+            null,
+            null,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap());
+    assertEquals(originalOrder, extractFragmentIds(topNScan.planInputPartitions()));
+
+    // Pushed COUNT(*) aggregation preserves manifest order.
+    Aggregation countStar =
+        new Aggregation(new AggregateFunc[] {new CountStar()}, new Expression[0]);
+    LanceScan aggScan =
+        new LanceScan(
+            TEST_SCHEMA,
+            optInOptions,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of(countStar),
+            new Predicate[0],
+            null,
+            null,
+            splits,
+            rowCounts,
+            null,
+            null,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap());
+    assertEquals(originalOrder, extractFragmentIds(aggScan.planInputPartitions()));
+
+    // Full-text search scans preserve manifest order.
+    LanceSparkReadOptions ftsOptions =
+        optInOptions.toBuilder().fullTextQuery(FullTextQuery.match("hello", "y")).build();
+    LanceScan ftsScan =
+        new LanceScan(
+            TEST_SCHEMA,
+            ftsOptions,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            new Predicate[0],
+            null,
+            null,
+            splits,
+            rowCounts,
+            null,
+            null,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap());
+    assertEquals(originalOrder, extractFragmentIds(ftsScan.planInputPartitions()));
+
+    // Residual predicates or unpushed LIMIT/OFFSET preserve manifest order.
+    LanceScan preserveOrderScan =
+        new LanceScan(
+            TEST_SCHEMA,
+            optInOptions,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            new Predicate[0],
+            null,
+            null,
+            null,
+            null,
+            null,
+            splits,
+            rowCounts,
+            null,
+            null,
+            null,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap(),
+            false,
+            Collections.emptyMap(),
+            null,
+            true);
+    assertEquals(originalOrder, extractFragmentIds(preserveOrderScan.planInputPartitions()));
+  }
+
+  private static List<Integer> extractFragmentIds(InputPartition[] partitions) {
+    List<Integer> ids = new java.util.ArrayList<>(partitions.length);
+    for (InputPartition partition : partitions) {
+      ids.add(((LanceInputPartition) partition).getLanceSplit().getFragments().get(0));
+    }
+    return ids;
   }
 }
