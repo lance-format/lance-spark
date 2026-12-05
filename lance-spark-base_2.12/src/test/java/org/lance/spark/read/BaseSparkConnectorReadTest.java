@@ -38,7 +38,9 @@ import scala.collection.JavaConverters;
 
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -715,7 +717,6 @@ public abstract class BaseSparkConnectorReadTest {
    */
   private void assertPushedOffsetReadsSlicedValues(
       String name, DataType valueType, Metadata valueMetadata) {
-    // Row 0 is large and skipped by OFFSET 1, so the visible slice starts far past byte 0.
     Dataset<Row> source =
         spark.sql(
             "SELECT id, 1 AS keep, CAST(NULL AS DOUBLE) AS score, CAST(CASE"
@@ -743,16 +744,24 @@ public abstract class BaseSparkConnectorReadTest {
         .option(LanceSparkReadOptions.CONFIG_PUSH_DOWN_FILTERS, "true")
         .load(datasetPath)
         .createOrReplaceTempView(name);
-    Row row =
+    // No ORDER BY: it would stop Spark from pushing OFFSET down, and the pushed OFFSET is what
+    // makes Lance return the slice. Every value is non-empty, so whichever row is skipped, the
+    // slice starts past byte 0, and the checks below don't depend on which row that is.
+    List<Row> rows =
         spark
             .sql(
-                "SELECT COUNT(id), SUM(length(value)) FROM (SELECT id, value FROM "
+                "SELECT id, length(value) FROM (SELECT id, value FROM "
                     + name
                     + " WHERE keep = 1 AND score IS NULL AND value IS NOT NULL OFFSET 1)")
-            .collectAsList()
-            .get(0);
+            .collectAsList();
 
-    assertEquals(60L, row.getLong(0));
-    assertEquals(59L * 2654 + 2052, row.getLong(1));
+    assertEquals(60, rows.size());
+    Set<Long> ids = new HashSet<>();
+    for (Row row : rows) {
+      long id = row.getLong(0);
+      assertTrue(ids.add(id), "duplicate id " + id);
+      int expectedLength = id == 0 ? 522262 : id < 60 ? 2654 : 2052;
+      assertEquals(expectedLength, row.getInt(1), "length of value for id " + id);
+    }
   }
 }
