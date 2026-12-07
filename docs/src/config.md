@@ -59,6 +59,76 @@ The following features require the Lance Spark SQL extension to be enabled:
 - [OPTIMIZE INDEX](operations/ddl/optimize-index.md) - Incrementally maintain a named index
 - [VACUUM](operations/ddl/vacuum.md) - Remove old versions and reclaim storage space
 
+## Per-write Transaction Properties
+
+Attach optional string properties to a write using prefixed options:
+
+```python
+df.writeTo("lance.default.events").option(
+    "transaction_properties.request_id", "example-42"
+).option(
+    "transaction_properties.application", "import"
+).append()
+```
+
+Prefixed property names must be non-empty and are normalized to lowercase,
+independently of the system locale, following Spark's case-insensitive option
+semantics. Values retain their case, Unicode and empty strings.
+
+Alternatively, pass a JSON object through `transaction_properties`. JSON property
+names preserve their exact case and may be empty:
+
+```python
+df.writeTo("lance.default.events").option(
+    "transaction_properties", '{"request_id":"example-42","application":"import"}'
+).append()
+```
+
+Properties are persisted in the same native transaction as the data change.
+They are not table properties, catalog defaults, storage options or read options.
+Use one format per write: combining the JSON option and prefixed options is
+rejected, even if the JSON object is empty or the property names differ.
+Malformed JSON, duplicate JSON keys, ambiguous case-insensitive prefixed names,
+and non-string or null property values are rejected before committing. JSON values
+also retain their case, Unicode and empty strings. Omitting both forms or passing
+`{}` keeps existing metadata-free behavior; a no-op does not gain a metadata-only
+commit.
+
+For SQL, use the synchronous JVM API rather than a shared session setting:
+
+```scala
+import org.lance.spark.LanceSpark
+import scala.collection.JavaConverters._
+
+LanceSpark.executeSql(
+  spark,
+  "DELETE FROM lance.default.events WHERE expired = true",
+  Map("request_id" -> "example-43").asJava)
+```
+
+`executeSql` copies the map before planning and binds it to that statement's write
+target. Concurrent calls can use the same Spark session without sharing property
+maps. It returns after executing the command and does not return a commit receipt
+or query results. Supported statements are `INSERT`, `INSERT OVERWRITE`,
+`CREATE/REPLACE TABLE AS SELECT`, `UPDATE`, `DELETE`, `MERGE`, and the Lance
+`ADD COLUMNS` / `UPDATE COLUMNS` backfill commands, subject to the Spark version's
+existing operation support. Backfill commands require the SQL extensions above.
+The API uses classic Spark, not Spark Connect.
+
+This includes staged create/replace commits. It excludes schema-only DDL,
+index operations, compaction, vacuum, primary-key commands and streaming writes.
+Do not configure operation metadata in table properties or catalog/session defaults.
+
+Consumers can inspect each retained native version using `Dataset.checkoutVersion`
+and `Dataset.readTransaction`, then read `Transaction.transactionProperties`.
+Transaction history may be removed by cleanup, and a transaction's `readVersion`
+is not its committed version. Properties provide correlation, not exactly-once
+writes or retry deduplication.
+
+!!! warning
+    Properties are caller-supplied persisted data. Do not include credentials,
+    tokens or sensitive payloads.
+
 ## Basic Setup
 
 Configure Spark with the `LanceNamespaceSparkCatalog` by setting the appropriate Spark catalog implementation
@@ -631,6 +701,31 @@ Select columns compatible with the snapshot; missing columns or incompatible typ
 including nested fields, fail during planning. Use SQL `VERSION AS OF 'release_candidate'`
 to analyze the query against the historical schema instead.
 
+## Arrow Batch Reads
+
+Set `arrow_batch_reads` to `true` to expose supported scans as Spark `ArrowColumnVector`
+batches, so an engine that processes Arrow data, such as Apache Gluten, can take them as Arrow.
+This is disabled by default.
+
+```python
+df = spark.read \
+    .format("lance") \
+    .option("arrow_batch_reads", "true") \
+    .load("/path/to/dataset.lance")
+```
+
+If any selected column is unsupported, the whole scan uses the regular reader. This includes
+blob columns and columns holding a blob in a struct or list, JSON columns, `_score`, and Arrow
+types Spark cannot read directly, such as unsigned integers or nanosecond timestamps.
+`LanceScan.arrowBatchSchema()` reports whether a scan supports Arrow batches;
+`LanceScan.withArrowBatches()` turns them on for a planned scan and throws if it does not.
+
+`FixedSizeList` (vector) columns become Arrow `List`s, and `_rowid`, `_rowaddr`, and the row
+version columns are exposed as signed 64-bit integers.
+
+Native vectors may be reused on `next()`, while converted vectors are released. Consumers must
+copy or transfer data they need to keep before advancing.
+
 ## Memory Configuration
 
 Lance Spark uses Arrow for data transfer between native code and Spark, and maintains caches for improved performance.
@@ -640,6 +735,9 @@ Lance Spark uses Arrow for data transfer between native code and Spark, and main
 Set via environment variable `LANCE_ALLOCATOR_SIZE` (default: unlimited).
 
 Controls the maximum memory allocation for Arrow buffers used in data transfer between Lance native code and Spark.
+[Arrow batch reads](#arrow-batch-reads) allocate their buffers from a child of Spark's root allocator instead, so
+that a consumer under that root can take them without copying. `LANCE_ALLOCATOR_SIZE` caps that allocator too, as a
+separate budget.
 
 | Environment Variable   | Default          | Description                              |
 |------------------------|------------------|------------------------------------------|
@@ -702,8 +800,8 @@ Lance's default version, which is `2.2`, so its blob columns are blob v2. A cata
 still produces v1 blob columns.
 
 Creating a table from a schema read back from an existing v1 blob table is the exception:
-that schema already carries `lance-encoding:blob = true`, which Lance rejects from `2.2`
-on, so the new table is created at `2.1` and its blob columns stay v1. Pinning a version
+that schema already carries `lance-encoding:blob = true`, which Lance writes as blob v2
+from `2.2` on, so the new table is created at `2.1` and its blob columns stay v1. Pinning a version
 of `2.2` or newer for such a schema is rejected — rebuild the column as blob v2 instead.
 A schema that mixes v1 and v2 blob columns is rejected as well, because no single file
 format version can store both.

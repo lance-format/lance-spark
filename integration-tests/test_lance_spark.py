@@ -12,6 +12,7 @@ Test organization follows the Lance documentation structure:
 - DML (Data Manipulation Language): INSERT, UPDATE, DELETE, MERGE, ADD COLUMN, UPDATE COLUMN operations
 """
 
+import json
 import os
 import time
 import pytest
@@ -2197,6 +2198,75 @@ class TestDQLSelect:
 class TestDMLInsert:
     """Test DML INSERT INTO operations."""
 
+    @pytest.mark.rest_dir_compatible
+    @pytest.mark.parametrize("encoding", ["json", "prefixed"])
+    def test_transaction_properties(self, spark, record_property, encoding):
+        jvm = spark._jvm
+        namespace = spark.sparkContext._gateway.new_array(jvm.java.lang.String, 1)
+        namespace[0] = "default"
+        identifier = jvm.org.apache.spark.sql.connector.catalog.Identifier.of(
+            namespace, "test_table"
+        )
+        catalog = spark._jsparkSession.sessionState().catalogManager().catalog(
+            LANCE_CATALOG
+        )
+
+        def read_properties():
+            table = catalog.loadTable(identifier)
+            dataset = jvm.org.lance.spark.utils.Utils.openDatasetBuilder(
+                table.readOptions()
+            ).build()
+            try:
+                transaction = dataset.readTransaction().get()
+                try:
+                    return dict(
+                        transaction.transactionProperties().orElse(
+                            jvm.java.util.Collections.emptyMap()
+                        )
+                    )
+                finally:
+                    transaction.close()
+            finally:
+                dataset.close()
+
+        writer = spark.createDataFrame([(1,)], "id INT").writeTo(
+            "default.test_table"
+        ).using("lance")
+        if encoding == "json":
+            properties = {"RequestID": "create-\u96ea", "": ""}
+            writer.option("transaction_properties", json.dumps(properties))
+        else:
+            properties = {"requestid": "create-\u96ea", "empty": ""}
+            writer.option("TrAnSaCtIoN_PrOpErTiEs.ReQuEsTiD", "create-\u96ea")
+            writer.option("transaction_properties.empty", "")
+        writer.create()
+        record_property(
+            "managed_versioning", catalog.loadTable(identifier).getManagedVersioning()
+        )
+        assert read_properties() == properties
+        assert spark.table("default.test_table").count() == 1
+        with pytest.raises(Exception, match="not both"):
+            spark.createDataFrame([(1,)], "id INT").writeTo(
+                "default.mixed_properties"
+            ).using("lance").option(
+                "transaction_properties", "{}"
+            ).option(
+                "transaction_properties.request_id", "mixed"
+            ).create()
+        assert "mixed_properties" not in {
+            table.name for table in spark.catalog.listTables("default")
+        }
+        assert read_properties() == properties
+        jvm.org.lance.spark.LanceSpark.executeSql(
+            spark._jsparkSession,
+            "DELETE FROM default.test_table",
+            _java_hash_map(spark, {"RequestID": "delete-all"}),
+        )
+        assert read_properties() == {"RequestID": "delete-all"}
+        assert spark.table("default.test_table").count() == 0
+        spark.sql("INSERT INTO default.test_table VALUES (2)")
+        assert read_properties() == {}
+
     def test_insert_into_values(self, spark):
         """Test INSERT INTO with VALUES clause."""
         spark.sql("""
@@ -2368,6 +2438,58 @@ class TestDMLUpdate:
 
 class TestDMLDelete:
     """Test DML DELETE FROM operations."""
+
+    @pytest.mark.skipif(
+        SPARK_VERSION < Version("3.5"),
+        reason="Executor-side DELETE is implemented for Spark 3.5+",
+    )
+    @pytest.mark.rest_dir_compatible
+    @pytest.mark.parametrize("stable_row_ids", [False, True])
+    def test_delete_across_fragments_preserves_snapshot(self, spark, stable_row_ids):
+        spark.sql(f"""
+            CREATE TABLE default.test_table (id INT)
+            TBLPROPERTIES ('enable_stable_row_ids' = '{str(stable_row_ids).lower()}')
+        """)
+        # Separate single-partition appends give DELETE both whole and partial fragments.
+        for start in range(0, 24, 6):
+            (spark.range(start, start + 6, numPartitions=1)
+             .selectExpr("CAST(id AS INT) AS id")
+             .writeTo("default.test_table").append())
+
+        before = spark.sql("""
+            SELECT id, _rowid, _rowaddr, _fragid FROM default.test_table
+        """).collect()
+        assert len({row._fragid for row in before}) == 4
+        spark.sql("ALTER TABLE default.test_table CREATE TAG before_delete")
+        expected = {
+            row.id: (row._rowid, row._rowaddr)
+            for row in before if row.id >= 6 and row.id % 2 == 1
+        }
+
+        settings = {
+            "spark.sql.shuffle.partitions": "4",
+            "spark.sql.adaptive.enabled": "false",
+        }
+        previous = {key: spark.conf.get(key) for key in settings}
+        try:
+            for key, value in settings.items():
+                spark.conf.set(key, value)
+            for condition in ["id < 6 OR id % 2 = 0", "id < 6 OR id % 2 = 0", "id < 0"]:
+                spark.sql(f"DELETE FROM default.test_table WHERE {condition}")
+                after = spark.sql("""
+                    SELECT id, _rowid, _rowaddr FROM default.test_table
+                """).collect()
+                assert {row.id: (row._rowid, row._rowaddr) for row in after} == expected
+
+            spark.sql("DELETE FROM default.test_table")
+            assert spark.table("default.test_table").count() == 0
+            historical = spark.sql("""
+                SELECT id FROM default.test_table VERSION AS OF 'before_delete' ORDER BY id
+            """).collect()
+            assert [row.id for row in historical] == list(range(24))
+        finally:
+            for key, value in previous.items():
+                spark.conf.set(key, value)
 
     def test_delete_with_condition(self, spark):
         """Test DELETE FROM with WHERE clause."""
@@ -4058,6 +4180,29 @@ class TestDQLFullTextSearch:
         assert 1 in ids
         assert 4 in ids
         assert 6 in ids
+
+    def test_lance_multi_match_and_operator(self, spark):
+        """operator=AND requires all query terms within one column, not one hit per column."""
+        rows = spark.sql(
+            "SELECT id FROM default.fts_docs "
+            "WHERE lance_multi_match('apache spark', 'operator=AND', title, body)"
+        ).collect()
+        ids = sorted([r.id for r in rows])
+        assert ids == [1, 4, 6]
+
+        rows = spark.sql(
+            "SELECT id FROM default.fts_docs "
+            "WHERE lance_multi_match('introduction apache', 'operator=AND', title, body)"
+        ).collect()
+        ids = sorted([r.id for r in rows])
+        assert ids == []
+
+        rows = spark.sql(
+            "SELECT id FROM default.fts_docs "
+            "WHERE lance_multi_match('introduction apache', title, body)"
+        ).collect()
+        ids = sorted([r.id for r in rows])
+        assert ids == [1, 4, 6]
 
     def test_show_functions_lists_fts(self, spark):
         """SHOW FUNCTIONS returns all three FTS function names."""

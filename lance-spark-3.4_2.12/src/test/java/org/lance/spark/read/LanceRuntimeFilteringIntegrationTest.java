@@ -11,16 +11,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.spark.sql.catalyst.optimizer
+package org.lance.spark.read;
 
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.util.CaseInsensitiveStringMap
-
-/** Spark 4.2 concrete subclass — 6-arg DataSourceV2Relation.copy() (adds timeTravelSpec). */
-class LanceFtsPredicateRule extends AbstractLanceFtsPredicateRule {
-
-  override protected def rewriteRelation(
-      rel: DataSourceV2Relation,
-      newOptions: CaseInsensitiveStringMap): DataSourceV2Relation =
-    rel.copy(options = newOptions, timeTravelSpec = rel.timeTravelSpec)
-}
+public class LanceRuntimeFilteringIntegrationTest
+    extends BaseLanceRuntimeFilteringIntegrationTest {}
