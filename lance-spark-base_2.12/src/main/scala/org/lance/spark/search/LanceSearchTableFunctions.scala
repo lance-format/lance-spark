@@ -44,11 +44,68 @@ object LanceSearchTableFunctions {
   private val FtsScoreColumn = "_score"
   private val HybridScoreColumn = "_relevance_score"
   private val RowIdColumn = "_rowid"
+  private val KArgAliases = Seq("num_results", "limit", "k")
+  private val QueryArgAliases = Seq(QueryArg, SearchQueryArg)
+  private val CandidateArgAliases = Seq("candidates", "num_candidates", "candidate_count")
+  private val VectorSearchNamedArgs: Set[String] = Set(
+    TableArg,
+    QueryVectorArg,
+    ColumnsArg,
+    "filter",
+    "with_row_id",
+    "offset",
+    "version",
+    "vector_column",
+    "distance_type",
+    "nprobes",
+    "ef",
+    "refine_factor",
+    "lower_bound",
+    "upper_bound",
+    "bypass_vector_index",
+    "fast_search",
+    "prefilter") ++ KArgAliases
+  private val SearchNamedArgs: Set[String] = Set(
+    TableArg,
+    QueryArg,
+    SearchQueryArg,
+    SearchColumnsArg,
+    ColumnsArg,
+    "filter",
+    "with_row_id",
+    "version") ++ KArgAliases
+  private val HybridSearchNamedArgs: Set[String] = Set(
+    TableArg,
+    QueryVectorArg,
+    QueryArg,
+    SearchQueryArg,
+    SearchColumnsArg,
+    ColumnsArg,
+    "filter",
+    "with_row_id",
+    "offset",
+    "version",
+    "vector_column",
+    "distance_type",
+    "nprobes",
+    "ef",
+    "refine_factor",
+    "lower_bound",
+    "upper_bound",
+    "bypass_vector_index",
+    "fast_search",
+    "prefilter",
+    "rrf_k") ++ KArgAliases ++ CandidateArgAliases
   private val NamedArgumentExpressionClass =
     "org.apache.spark.sql.catalyst.expressions.NamedArgumentExpression"
 
   def vectorSearch(args: Seq[Expression]): LogicalPlan = {
-    val parsed = parseArgs("VECTOR_SEARCH", args, Seq(TableArg, QueryVectorArg, "k"))
+    val parsed = parseArgs(
+      "VECTOR_SEARCH",
+      args,
+      Seq(TableArg, QueryVectorArg, "k"),
+      VectorSearchNamedArgs,
+      Seq(KArgAliases))
     val tableName = requiredString(parsed, TableArg)
     val queryVector = requiredFloatArray(parsed, QueryVectorArg)
     val k = optionalInt(parsed, "num_results")
@@ -61,7 +118,15 @@ object LanceSearchTableFunctions {
     val offset = optionalInt(parsed, "offset")
     val version = optionalLong(parsed, "version")
     val requestK = offset
-      .map(value => Integer.valueOf(Math.addExact(k.intValue(), value.intValue())))
+      .map { value =>
+        try {
+          Integer.valueOf(Math.addExact(k.intValue(), value.intValue()))
+        } catch {
+          case _: ArithmeticException =>
+            throw new IllegalArgumentException(
+              "VECTOR_SEARCH num_results + offset overflows an integer")
+        }
+      }
       .getOrElse(k)
     val resolved = resolveLanceTable(tableName, version)
     val schemaColumns =
@@ -100,7 +165,12 @@ object LanceSearchTableFunctions {
   }
 
   def search(args: Seq[Expression]): LogicalPlan = {
-    val parsed = parseArgs("SEARCH", args, Seq(TableArg, QueryArg, "k"))
+    val parsed = parseArgs(
+      "SEARCH",
+      args,
+      Seq(TableArg, QueryArg, "k"),
+      SearchNamedArgs,
+      Seq(KArgAliases, QueryArgAliases))
     val tableName = requiredString(parsed, TableArg)
     val queryText = optionalString(parsed, QueryArg)
       .orElse(optionalString(parsed, SearchQueryArg))
@@ -177,7 +247,12 @@ object LanceSearchTableFunctions {
   }
 
   def hybridSearch(args: Seq[Expression]): LogicalPlan = {
-    val parsed = parseArgs("HYBRID_SEARCH", args, Seq(TableArg, QueryVectorArg, QueryArg, "k"))
+    val parsed = parseArgs(
+      "HYBRID_SEARCH",
+      args,
+      Seq(TableArg, QueryVectorArg, QueryArg, "k"),
+      HybridSearchNamedArgs,
+      Seq(KArgAliases, QueryArgAliases, CandidateArgAliases))
     val tableName = requiredString(parsed, TableArg)
     val queryVector = requiredFloatArray(parsed, QueryVectorArg)
     val queryText = optionalString(parsed, QueryArg)
@@ -188,11 +263,19 @@ object LanceSearchTableFunctions {
       .orElse(optionalInt(parsed, "k"))
       .getOrElse(DefaultK)
     val offset = optionalInt(parsed, "offset").getOrElse(Integer.valueOf(0))
+    val requestedK =
+      try {
+        Math.addExact(k.intValue(), offset.intValue())
+      } catch {
+        case _: ArithmeticException =>
+          throw new IllegalArgumentException(
+            "HYBRID_SEARCH num_results + offset overflows an integer")
+      }
     val candidateK = optionalInt(parsed, "candidates")
       .orElse(optionalInt(parsed, "num_candidates"))
       .orElse(optionalInt(parsed, "candidate_count"))
-      .map(value => Integer.valueOf(math.max(value.intValue(), k.intValue() + offset.intValue())))
-      .getOrElse(Integer.valueOf(k.intValue() + offset.intValue()))
+      .map(value => Integer.valueOf(math.max(value.intValue(), requestedK)))
+      .getOrElse(Integer.valueOf(requestedK))
     val outputColumns = optionalStringArray(parsed, ColumnsArg).getOrElse(Seq.empty)
     val filter = optionalString(parsed, "filter").orNull
     val withRowId = effectiveWithRowId(parsed, outputColumns)
@@ -392,14 +475,21 @@ object LanceSearchTableFunctions {
   private def parseArgs(
       functionName: String,
       args: Seq[Expression],
-      positionalNames: Seq[String]): ParsedArgs = {
+      positionalNames: Seq[String],
+      allowedNames: Set[String],
+      aliasGroups: Seq[Seq[String]]): ParsedArgs = {
     val named = scala.collection.mutable.LinkedHashMap.empty[String, Expression]
     val positional = ArrayBuffer.empty[Expression]
 
     args.foreach { expr =>
       namedArgument(expr) match {
         case Some((key, value)) =>
-          named.put(normalizeName(key), value)
+          val normalized = normalizeName(key)
+          if (named.contains(normalized)) {
+            throw new IllegalArgumentException(
+              s"Duplicate $functionName argument: $normalized")
+          }
+          named.put(normalized, value)
         case None =>
           positional += expr
       }
@@ -410,6 +500,20 @@ object LanceSearchTableFunctions {
         s"$functionName does not support mixing named and positional arguments")
     }
     if (named.nonEmpty) {
+      val unknown = named.keys.filterNot(allowedNames).toSeq.sorted
+      if (unknown.nonEmpty) {
+        val suffix = if (unknown.size == 1) "" else "s"
+        throw new IllegalArgumentException(
+          s"Unknown $functionName argument$suffix: ${unknown.mkString(", ")}. " +
+            s"Allowed arguments: ${allowedNames.toSeq.sorted.mkString(", ")}")
+      }
+      aliasGroups.foreach { group =>
+        val present = group.filter(named.contains)
+        if (present.size > 1) {
+          throw new IllegalArgumentException(
+            s"$functionName arguments ${present.mkString("/")} are mutually exclusive")
+        }
+      }
       ParsedArgs(named.toMap)
     } else {
       if (positional.size > positionalNames.size) {
@@ -449,10 +553,21 @@ object LanceSearchTableFunctions {
     parsed.get(name).map(expr => literalArray(expr).map(toFloat))
 
   private def optionalInt(parsed: ParsedArgs, name: String): Option[Integer] =
-    parsed.get(name).map(value => Integer.valueOf(toNumber(literalValue(value)).intValue()))
+    parsed.get(name).map { value =>
+      val raw = literalValue(value)
+      val number = toExactLong(raw, name)
+      if (number < Int.MinValue || number > Int.MaxValue) {
+        throw new IllegalArgumentException(
+          s"$name must be an integer literal in Int range, got $raw")
+      }
+      Integer.valueOf(number.toInt)
+    }
 
   private def optionalLong(parsed: ParsedArgs, name: String): Option[java.lang.Long] =
-    parsed.get(name).map(value => java.lang.Long.valueOf(toNumber(literalValue(value)).longValue()))
+    parsed.get(name).map { value =>
+      val raw = literalValue(value)
+      java.lang.Long.valueOf(toExactLong(raw, name))
+    }
 
   private def optionalFloat(parsed: ParsedArgs, name: String): Option[java.lang.Float] =
     parsed.get(name).map(value => toFloat(literalValue(value)))
@@ -485,6 +600,34 @@ object LanceSearchTableFunctions {
     case number: Number => number
     case decimal: org.apache.spark.sql.types.Decimal => decimal.toJavaBigDecimal
     case other => throw new IllegalArgumentException(s"Expected numeric literal, got $other")
+  }
+
+  private def toExactLong(value: Any, name: String): Long = {
+    def invalid(cause: Throwable = null): IllegalArgumentException =
+      new IllegalArgumentException(s"$name must be an integer literal, got $value", cause)
+
+    val decimal =
+      try {
+        toNumber(value) match {
+          case number: java.math.BigDecimal => number
+          case number: java.math.BigInteger => new java.math.BigDecimal(number)
+          case number: Number => new java.math.BigDecimal(number.toString)
+        }
+      } catch {
+        case error: IllegalArgumentException =>
+          throw invalid(error)
+      }
+
+    try {
+      val exact = decimal.longValueExact()
+      if (decimal.compareTo(java.math.BigDecimal.valueOf(exact)) == 0) {
+        exact
+      } else {
+        throw invalid()
+      }
+    } catch {
+      case error: ArithmeticException => throw invalid(error)
+    }
   }
 
   private def toFloat(value: Any): java.lang.Float =
