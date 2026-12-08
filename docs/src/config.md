@@ -768,6 +768,12 @@ SELECT id, payload.size, payload.kind FROM lance.ns.tbl;
 
 A column is blob v2 when the Arrow field has `ARROW:extension:name = lance.blob.v2`.
 
+An array of blob v2 values is exposed as an array of descriptors:
+
+```sql
+SELECT id, transform(frames, f -> f.size) FROM lance.ns.tbl;
+```
+
 SQL filter pushdown is disabled on blob v2 tables; zonemap fragment pruning still runs. See [Blob v2 Writes](#blob-v2-writes) for copying blobs between tables.
 
 ## Blob v2 Writes
