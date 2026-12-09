@@ -590,7 +590,13 @@ public final class LanceRuntime {
       return null;
     }
     registerKnownNamespaceImpl(namespaceImpl);
-    String className = EXTERNAL_NAMESPACE_IMPLS.getOrDefault(namespaceImpl, namespaceImpl);
+    String className = LanceNamespace.NATIVE_IMPLS.get(namespaceImpl);
+    if (className == null) {
+      className = LanceNamespace.REGISTERED_IMPLS.get(namespaceImpl);
+    }
+    if (className == null) {
+      className = namespaceImpl;
+    }
     if (className.equals(EXTERNAL_NAMESPACE_IMPLS.get("hive2"))
         || className.equals(EXTERNAL_NAMESPACE_IMPLS.get("hive3"))) {
       try {

@@ -16,14 +16,43 @@ package org.lance.spark
 import org.apache.commons.lang3.SerializationUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.spark.sql.SparkSession
-import org.junit.jupiter.api.Assertions.{assertEquals, assertNotSame}
+import org.junit.jupiter.api.Assertions.{assertEquals, assertNotNull, assertNotSame}
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
-import org.lance.namespace.LanceNamespace
+import org.lance.namespace.{DirectoryNamespace, LanceNamespace}
 
+import java.nio.file.Path
 import java.util.HashMap
 
 class TestHiveNamespaceInitialization {
+  @Test
+  def preservesRegisteredHiveAlias(@TempDir root: Path): Unit = {
+    val impl = "hive2"
+    val previous = LanceNamespace.REGISTERED_IMPLS.get(impl)
+    try {
+      // Use an existing implementation without setHadoopConf to exercise the normal connect path.
+      LanceNamespace.registerNamespaceImpl(impl, classOf[DirectoryNamespace].getName)
+      val properties = new HashMap[String, String]()
+      properties.put("root", root.toString)
+      val namespace = LanceRuntime.getOrCreateNamespace(impl, properties)
+      try {
+        assertEquals(classOf[DirectoryNamespace], namespace.getClass)
+        // namespaceId requires the directory namespace to have been initialized.
+        assertNotNull(namespace.namespaceId())
+      } finally {
+        namespace.asInstanceOf[AutoCloseable].close()
+      }
+    } finally {
+      if (previous == null) {
+        LanceNamespace.unregisterNamespaceImpl(impl)
+      } else {
+        LanceNamespace.registerNamespaceImpl(impl, previous)
+      }
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(strings = Array(
     "hive2",
