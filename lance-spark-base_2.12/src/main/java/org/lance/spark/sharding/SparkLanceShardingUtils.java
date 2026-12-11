@@ -71,9 +71,19 @@ public final class SparkLanceShardingUtils {
     return fromSparkTransforms(transforms, null);
   }
 
+  /**
+   * Converts the partition transforms of a create or replace statement to a sharding spec. Every
+   * create and replace entry calls this before it commits anything, so more than one key or a
+   * transform other than bucket and identity fails the statement before the table is created or its
+   * data is replaced.
+   */
   public static ShardingSpec fromSparkTransforms(Transform[] transforms, LanceSchema schema) {
     if (transforms == null || transforms.length == 0) {
       return null;
+    }
+    if (transforms.length > 1) {
+      throw new UnsupportedOperationException(
+          "Lance MemWAL sharding supports one Spark sharding field, got: " + transforms.length);
     }
 
     List<ShardingField> fields = new ArrayList<>();
@@ -86,10 +96,6 @@ public final class SparkLanceShardingUtils {
   public static void initializeMemWal(Dataset dataset, ShardingSpec spec) {
     if (isEmpty(spec) || dataset.memWalIndexDetails().isPresent()) {
       return;
-    }
-    if (spec.fields().size() > 1) {
-      throw new UnsupportedOperationException(
-          "Lance MemWAL sharding supports one Spark sharding field, got: " + spec.fields().size());
     }
 
     LanceSchema schema = dataset.getLanceSchema();
