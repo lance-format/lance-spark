@@ -450,11 +450,13 @@ public class LanceScan
     // schema / zonemap stats. This avoids a second Dataset.open() at plan time.
     List<LanceSplit> prunedSplits =
         pruneForPlanning(
-            precomputedSplits, effectivePredicates, cachedSurvivingFragmentIds, rowIdIsRowAddress);
-
-    // Sharding keys are exact per-fragment values. Equality and IN predicates on the sharding
-    // source column can therefore remove fragments without consulting native index state.
-    prunedSplits = pruneByShardingFilters(prunedSplits, effectivePredicates);
+            precomputedSplits,
+            effectivePredicates,
+            cachedSurvivingFragmentIds,
+            rowIdIsRowAddress,
+            activeShardingExpression,
+            activeShardingColumn,
+            fragmentShardingKeys);
     prunedSplits = pruneByRuntimeZonemapStats(prunedSplits, runtimePredicatesSnapshot);
 
     // Limit-based split pruning: when a LIMIT is pushed down without filters or TopN sort,
@@ -534,15 +536,25 @@ public class LanceScan
    *
    * @param survivingFragmentIds fragment IDs kept by zonemap pruning, or null when the builder did
    *     not prune
+   * @param fragmentShardingKeys each fragment's sharding key, or null when no sharding field was
+   *     detected
    */
   static List<LanceSplit> pruneForPlanning(
       List<LanceSplit> allSplits,
       Predicate[] pushedPredicates,
       Set<Integer> survivingFragmentIds,
-      boolean rowIdIsRowAddress) {
-    return pruneByZonemapStats(
-        pruneByRowAddrFilters(allSplits, pushedPredicates, rowIdIsRowAddress),
-        survivingFragmentIds);
+      boolean rowIdIsRowAddress,
+      Expression shardingExpression,
+      String shardingColumn,
+      java.util.Map<Integer, Object> fragmentShardingKeys) {
+    return pruneByShardingFilters(
+        pruneByZonemapStats(
+            pruneByRowAddrFilters(allSplits, pushedPredicates, rowIdIsRowAddress),
+            survivingFragmentIds),
+        pushedPredicates,
+        shardingExpression,
+        shardingColumn,
+        fragmentShardingKeys);
   }
 
   /**
@@ -837,6 +849,12 @@ public class LanceScan
       if (literalFingerprints.add(literalFingerprint)) {
         literals.add(literal);
         estimatedBytes += literalFingerprint.getBytes(StandardCharsets.UTF_8).length;
+        // Over a budget on its own, the predicate can never be accepted: stop before normalizing
+        // the rest of its keys, which can number in the millions.
+        if (literals.size() > readOptions.getRuntimeFilterMaxKeys()
+            || estimatedBytes > readOptions.getRuntimeFilterMaxBytes()) {
+          return CanonicalRuntimePredicate.oversized(column, literals.size(), estimatedBytes);
+        }
       }
     }
 
@@ -890,15 +908,21 @@ public class LanceScan
     return false;
   }
 
-  private List<LanceSplit> pruneByShardingFilters(
-      List<LanceSplit> allSplits, Predicate[] effectivePredicates) {
-    if (activeShardingColumn == null
-        || activeShardingExpression == null
-        || fragmentShardingKeys == null) {
+  /**
+   * Sharding keys are exact per-fragment values. Equality and IN predicates on the sharding source
+   * column can therefore remove fragments without consulting native index state.
+   */
+  private static List<LanceSplit> pruneByShardingFilters(
+      List<LanceSplit> allSplits,
+      Predicate[] predicates,
+      Expression shardingExpression,
+      String shardingColumn,
+      java.util.Map<Integer, Object> fragmentShardingKeys) {
+    if (shardingColumn == null || shardingExpression == null || fragmentShardingKeys == null) {
       return allSplits;
     }
     java.util.Optional<Set<Object>> allowedKeys =
-        extractShardingKeys(effectivePredicates, activeShardingColumn);
+        extractShardingKeys(predicates, shardingColumn, shardingExpression);
     if (!allowedKeys.isPresent()) {
       return allSplits;
     }
@@ -918,11 +942,12 @@ public class LanceScan
         .collect(Collectors.toList());
   }
 
-  private java.util.Optional<Set<Object>> extractShardingKeys(
-      Predicate[] predicates, String shardingColumn) {
+  private static java.util.Optional<Set<Object>> extractShardingKeys(
+      Predicate[] predicates, String shardingColumn, Expression shardingExpression) {
     Set<Object> result = null;
     for (Predicate predicate : predicates) {
-      java.util.Optional<Set<Object>> keys = analyzeShardingPredicate(predicate, shardingColumn);
+      java.util.Optional<Set<Object>> keys =
+          analyzeShardingPredicate(predicate, shardingColumn, shardingExpression);
       if (keys.isPresent()) {
         if (result == null) {
           result = new HashSet<>(keys.get());
@@ -936,13 +961,13 @@ public class LanceScan
         : java.util.Optional.of(Collections.unmodifiableSet(result));
   }
 
-  private java.util.Optional<Set<Object>> analyzeShardingPredicate(
-      Predicate predicate, String shardingColumn) {
+  private static java.util.Optional<Set<Object>> analyzeShardingPredicate(
+      Predicate predicate, String shardingColumn, Expression shardingExpression) {
     if (predicate instanceof And) {
       java.util.Optional<Set<Object>> left =
-          analyzeShardingPredicate(((And) predicate).left(), shardingColumn);
+          analyzeShardingPredicate(((And) predicate).left(), shardingColumn, shardingExpression);
       java.util.Optional<Set<Object>> right =
-          analyzeShardingPredicate(((And) predicate).right(), shardingColumn);
+          analyzeShardingPredicate(((And) predicate).right(), shardingColumn, shardingExpression);
       if (left.isPresent() && right.isPresent()) {
         Set<Object> intersection = new HashSet<>(left.get());
         intersection.retainAll(right.get());
@@ -952,9 +977,9 @@ public class LanceScan
     }
     if (predicate instanceof Or) {
       java.util.Optional<Set<Object>> left =
-          analyzeShardingPredicate(((Or) predicate).left(), shardingColumn);
+          analyzeShardingPredicate(((Or) predicate).left(), shardingColumn, shardingExpression);
       java.util.Optional<Set<Object>> right =
-          analyzeShardingPredicate(((Or) predicate).right(), shardingColumn);
+          analyzeShardingPredicate(((Or) predicate).right(), shardingColumn, shardingExpression);
       if (left.isPresent() && right.isPresent()) {
         Set<Object> union = new HashSet<>(left.get());
         union.addAll(right.get());
@@ -981,15 +1006,15 @@ public class LanceScan
       }
       Object value = ((Literal<?>) children[i]).value();
       if (value != null) {
-        keys.add(toShardingKey(normalizeLiteral(value)));
+        keys.add(toShardingKey(normalizeLiteral(value), shardingExpression));
       }
     }
     return java.util.Optional.of(keys);
   }
 
-  private Object toShardingKey(Object value) {
-    if (activeShardingExpression instanceof BucketTransform) {
-      Object buckets = ((BucketTransform) activeShardingExpression).numBuckets().value();
+  private static Object toShardingKey(Object value, Expression shardingExpression) {
+    if (shardingExpression instanceof BucketTransform) {
+      Object buckets = ((BucketTransform) shardingExpression).numBuckets().value();
       return BucketHashUtil.computeBucketIdFromValue(value, ((Number) buckets).intValue());
     }
     return value;
@@ -1032,6 +1057,14 @@ public class LanceScan
       this.keyCount = keyCount;
       this.estimatedBytes = estimatedBytes;
       this.fingerprint = fingerprint;
+    }
+
+    /**
+     * A predicate over a budget by itself. It has no predicate or fingerprint, and the budget check
+     * in {@link LanceScan#filter} always rejects it.
+     */
+    static CanonicalRuntimePredicate oversized(String column, int keyCount, int estimatedBytes) {
+      return new CanonicalRuntimePredicate(null, column, keyCount, estimatedBytes, null);
     }
   }
 

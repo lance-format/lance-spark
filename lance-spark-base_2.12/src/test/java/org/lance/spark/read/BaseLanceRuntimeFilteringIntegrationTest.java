@@ -769,6 +769,51 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
     assertInstanceOf(KeyGroupedPartitioning.class, scan.outputPartitioning());
   }
 
+  @Test
+  public void testRuntimeFilterDoesNotRunBeforeAPushedOffset() {
+    // Spark keeps no Offset node once the offset is pushed, so a runtime filter would run in Lance
+    // before the offset and skip k = 1 instead of k = 0.
+    String fact = defaultCatalog + ".default.offset_fact_" + suffix();
+    String dim = defaultCatalog + ".default.offset_dim_" + suffix();
+    spark.sql("CREATE TABLE " + fact + " (k INT) USING lance");
+    // One fragment, as offset pushdown requires.
+    spark.sql(
+        "INSERT INTO " + fact + " SELECT /*+ COALESCE(1) */ * FROM VALUES (0), (1), (2) AS v(k)");
+    spark.sql("ALTER TABLE " + fact + " CREATE INDEX k_idx USING btree (k)");
+    spark.sql("CREATE TABLE " + dim + " (k INT, label STRING) USING lance");
+    spark.sql("INSERT INTO " + dim + " VALUES (1, 'match'), (2, 'match'), (0, 'other-long')");
+
+    Dataset<Row> joined =
+        spark.sql(
+            "SELECT f.k FROM (SELECT k FROM "
+                + fact
+                + " OFFSET 1) f JOIN "
+                + dim
+                + " d ON f.k = d.k WHERE length(d.label) = 5 ORDER BY f.k");
+    assertEquals(Arrays.asList(RowFactory.create(1), RowFactory.create(2)), joined.collectAsList());
+  }
+
+  @Test
+  public void testPushedCountStarAgreesWithShardingPruning() {
+    // The zonemap on x covers only the first fragment, so zonemap pruning keeps the second, while
+    // its sharding key k = 2 rules it out. Had the scan planned no partition, Spark would compute
+    // count(*) + 1 as 0.
+    String table = defaultCatalog + ".default.count_" + suffix();
+    spark.sql("CREATE TABLE " + table + " (k INT, x INT) USING lance PARTITIONED BY (k)");
+    spark.sql("INSERT INTO " + table + " VALUES (1, 1)");
+    spark.sql("ALTER TABLE " + table + " CREATE INDEX x_idx USING zonemap (x)");
+    spark.sql("INSERT INTO " + table + " VALUES (2, 2)");
+    spark.sql("ALTER TABLE " + table + " CREATE INDEX k_idx USING zonemap (k)");
+    assertEquals(
+        Collections.singletonList(RowFactory.create(1L)),
+        spark
+            .sql(
+                "SELECT count(*) + 1 FROM "
+                    + table
+                    + " WHERE (k = 7 AND x = 1) OR (k = 8 AND x = 2)")
+            .collectAsList());
+  }
+
   private Dataset<Row> joinOnCapturedRowIds(String fact) {
     return joinOnCapturedRowIds(fact, false);
   }
