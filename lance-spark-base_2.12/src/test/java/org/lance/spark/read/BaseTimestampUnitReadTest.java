@@ -331,6 +331,14 @@ public abstract class BaseTimestampUnitReadTest {
         LocalDateTime.ofInstant(Instant.ofEpochMilli(TS2_MILLIS), ZoneOffset.UTC);
     assertEquals(expected1, rows.get(0).<LocalDateTime>getAs(1));
     assertEquals(expected2, rows.get(1).<LocalDateTime>getAs(1));
+
+    // A pushed-down TimestampNTZ literal must compare as a zone-less timestamp, not its micros.
+    List<Row> filtered =
+        spark
+            .sql("SELECT id FROM ts_milli_ntz WHERE ts = TIMESTAMP_NTZ '1970-01-01 00:00:01'")
+            .collectAsList();
+    assertEquals(1, filtered.size());
+    assertEquals(2, filtered.get(0).getInt(0));
   }
 
   // ---- Null handling ----

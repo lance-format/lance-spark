@@ -587,12 +587,12 @@ public class LanceScanBuilderTest {
     Predicate[] equality =
         new Predicate[] {TestPredicates.isNotNull("category"), TestPredicates.eq("category", 5)};
     Optional<String> equalityFilter = LanceScanBuilder.compileExactLookupCountFilter(equality);
-    assertEquals(Optional.of("(category == 5)"), equalityFilter);
+    assertEquals(Optional.of("(`category` == 5)"), equalityFilter);
 
     Predicate[] inList =
         new Predicate[] {TestPredicates.isNotNull("category"), TestPredicates.in("category", 1, 2)};
     Optional<String> inFilter = LanceScanBuilder.compileExactLookupCountFilter(inList);
-    assertEquals(Optional.of("(category IN (1,2))"), inFilter);
+    assertEquals(Optional.of("(`category` IN (1,2))"), inFilter);
   }
 
   @Test
@@ -619,7 +619,7 @@ public class LanceScanBuilderTest {
     LanceScan scan = (LanceScan) builder.build();
     assertEquals(new StructType().add("count", DataTypes.LongType), scan.readSchema());
     LanceInputPartition partition = (LanceInputPartition) scan.planInputPartitions()[0];
-    assertEquals(Optional.of("(x > 0) AND (`b` IS NOT NULL)"), partition.getWhereCondition());
+    assertEquals(Optional.of("(`x` > 0) AND (`b` IS NOT NULL)"), partition.getWhereCondition());
     try (PartitionReader<?> reader = scan.createReaderFactory().createColumnarReader(partition)) {
       assertInstanceOf(LanceCountStarPartitionReader.class, reader);
     }

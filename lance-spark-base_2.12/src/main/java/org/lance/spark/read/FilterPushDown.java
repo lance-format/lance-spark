@@ -209,14 +209,15 @@ public class FilterPushDown {
 
   private static String columnName(Expression expr) {
     return java.util.Arrays.stream(((NamedReference) expr).fieldNames())
-        .map(FilterPushDown::quoteIdentifierIfNeeded)
+        .map(FilterPushDown::quoteIdentifier)
         .collect(Collectors.joining("."));
   }
 
-  private static String quoteIdentifierIfNeeded(String identifier) {
-    if (identifier.matches("[A-Za-z_][A-Za-z0-9_]*")) {
-      return identifier;
-    }
+  /**
+   * Quotes every name: unquoted, a name that spells a SQL keyword, such as {@code null} or {@code
+   * false}, would be read as that keyword.
+   */
+  private static String quoteIdentifier(String identifier) {
     return "`" + identifier.replace("`", "``") + "`";
   }
 
@@ -228,7 +229,9 @@ public class FilterPushDown {
     if (literal.dataType() == DataTypes.DateType && value instanceof Integer) {
       return "date '" + java.time.LocalDate.ofEpochDay((Integer) value) + "'";
     }
-    if (literal.dataType() == DataTypes.TimestampType && value instanceof Long) {
+    if ((literal.dataType() == DataTypes.TimestampType
+            || literal.dataType() == DataTypes.TimestampNTZType)
+        && value instanceof Long) {
       long micros = (Long) value;
       Instant instant =
           Instant.ofEpochSecond(
@@ -236,6 +239,8 @@ public class FilterPushDown {
       // Spark TimestampType is micros-since-epoch UTC. Render the UTC wall clock explicitly:
       // java.sql.Timestamp.toString() renders in the JVM default zone, which would shift the
       // pushed literal on non-UTC drivers and silently drop or include the wrong rows.
+      // TimestampNTZType is the wall clock's micros-since-epoch read as UTC, so the same rendering
+      // gives that wall clock; pushed as a bare number, Lance cannot compare it to a timestamp.
       return "timestamp '" + UTC_TIMESTAMP_FORMATTER.format(instant.atOffset(ZoneOffset.UTC)) + "'";
     }
     if (value instanceof Date) {
@@ -262,6 +267,8 @@ public class FilterPushDown {
   private static String formatDecimalCast(BigDecimal bd) {
     int scale = bd.scale();
     int precision = Math.max(bd.precision(), scale);
-    return "CAST(" + bd.toPlainString() + " AS DECIMAL(" + precision + ", " + scale + "))";
+    // Quoted: Lance reads an unquoted numeric literal as a double, which drops the digits past
+    // the 15th or so before the cast.
+    return "CAST('" + bd.toPlainString() + "' AS DECIMAL(" + precision + ", " + scale + "))";
   }
 }
