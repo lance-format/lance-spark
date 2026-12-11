@@ -14,6 +14,9 @@
 package org.lance.spark.branch;
 
 import org.lance.Ref;
+import org.lance.namespace.DirectoryNamespace;
+import org.lance.namespace.model.DescribeTableRequest;
+import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.spark.LanceDataset;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceSparkReadOptions;
@@ -41,6 +44,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -54,13 +58,14 @@ public abstract class BaseBranchDDLTest {
   protected SparkSession spark;
 
   @TempDir Path tempDir;
+  protected String testRoot;
   protected String tableDir;
 
   @BeforeEach
   public void setup() throws IOException {
     Path rootPath = tempDir.resolve(UUID.randomUUID().toString());
     Files.createDirectories(rootPath);
-    String testRoot = rootPath.toString();
+    testRoot = rootPath.toString();
     spark =
         SparkSession.builder()
             .appName("lance-branch-test")
@@ -510,21 +515,56 @@ public abstract class BaseBranchDDLTest {
             "alter table %s create branch audit as of version %d",
             fullTable, versions.firstInsertVersion));
 
-    String literalTable = fullTable + ".branch_audit";
-    spark.sql("create table " + literalTable + " (id int, text string) using lance");
-    spark.sql("insert into " + literalTable + " values (99, 'literal')");
+    // A directory namespace has no table named after another table's branch identifier: a table
+    // name is not a namespace that tables can be created in. Stand in for a namespace that has one
+    // by resolving that identifier to another table.
+    String literalName = tableName + "_literal";
+    spark.sql("create table " + fullTable + "_literal (id int, text string) using lance");
+    spark.sql("insert into " + fullTable + "_literal values (99, 'literal')");
+    String shadowCatalog = "lance_shadow";
+    String prefix = "spark.sql.catalog." + shadowCatalog;
+    spark.conf().set(prefix, "org.lance.spark.LanceNamespaceSparkCatalog");
+    spark.conf().set(prefix + ".impl", ShadowingDirectoryNamespace.class.getName());
+    spark.conf().set(prefix + ".root", testRoot);
+    spark.conf().set(prefix + ".single_level_ns", "true");
+    ShadowingDirectoryNamespace.ALIASES.put(
+        Arrays.asList(tableName, "branch_audit"), Arrays.asList(literalName));
+    try {
+      String literalTable = shadowCatalog + ".default." + tableName + ".branch_audit";
+      Assertions.assertEquals(1, spark.table(literalTable).count());
+      Assertions.assertEquals(99, spark.table(literalTable).collectAsList().get(0).getInt(0));
+      Assertions.assertEquals(
+          5,
+          spark
+              .read()
+              .option("branch", "audit")
+              .table(shadowCatalog + ".default." + tableName)
+              .count());
 
-    Assertions.assertEquals(1, spark.table(literalTable).count());
-    Assertions.assertEquals(99, spark.table(literalTable).collectAsList().get(0).getInt(0));
-    Assertions.assertEquals(5, spark.read().option("branch", "audit").table(fullTable).count());
+      TableCatalog catalog =
+          (TableCatalog) spark.sessionState().catalogManager().catalog(shadowCatalog);
+      LanceDataset table =
+          (LanceDataset)
+              catalog.loadTable(Identifier.of(new String[] {"default", tableName}, "branch_audit"));
+      LanceRef ref = table.readOptions().getRef();
+      Assertions.assertTrue(ref == null || ref.isMain());
+    } finally {
+      ShadowingDirectoryNamespace.ALIASES.clear();
+    }
+  }
 
-    TableCatalog catalog =
-        (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);
-    LanceDataset table =
-        (LanceDataset)
-            catalog.loadTable(Identifier.of(new String[] {"default", tableName}, "branch_audit"));
-    LanceRef ref = table.readOptions().getRef();
-    Assertions.assertTrue(ref == null || ref.isMain());
+  /** A directory namespace that resolves the table ids in {@link #ALIASES} to other tables. */
+  public static class ShadowingDirectoryNamespace extends DirectoryNamespace {
+    static final Map<List<String>, List<String>> ALIASES = new ConcurrentHashMap<>();
+
+    @Override
+    public DescribeTableResponse describeTable(DescribeTableRequest request) {
+      List<String> target = ALIASES.get(request.getId());
+      if (target != null) {
+        request.setId(target);
+      }
+      return super.describeTable(request);
+    }
   }
 
   @Test

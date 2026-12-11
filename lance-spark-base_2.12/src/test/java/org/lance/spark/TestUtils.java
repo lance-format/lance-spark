@@ -22,6 +22,9 @@ import org.lance.spark.utils.Optional;
 import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
+import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
@@ -37,6 +40,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 public class TestUtils {
   public static Map<String, String> readTransactionProperties(LanceSparkReadOptions readOptions) {
@@ -68,6 +72,8 @@ public class TestUtils {
             Arrays.asList(1L, 2L, 3L, -1L, 1L),
             Arrays.asList(2L, 4L, 6L, -2L, (1L << 32) + 0L),
             Arrays.asList(3L, 6L, 9L, -3L, (1L << 32) + 1L));
+    // For the copy written by writeWithStableRowIds: Lance reads the row version columns only from
+    // a table with stable row ids, which this table does not have.
     public static final List<List<Long>> expectedValuesWithCdfVersionColumns =
         Arrays.asList(
             Arrays.asList(0L, 0L, 0L, 0L, 1L, 1L),
@@ -112,6 +118,23 @@ public class TestUtils {
               null /* namespaceImpl */,
               null /* namespaceProperties */,
               null /* partitionKeyRow */);
+    }
+
+    /**
+     * Writes the rows of this table to {@code uri} in one commit with stable row ids, so every row
+     * is created and last updated at version 1.
+     */
+    public static void writeWithStableRowIds(SparkSession spark, String uri) {
+      List<Row> rows =
+          expectedValues.stream()
+              .map(values -> RowFactory.create(values.toArray()))
+              .collect(Collectors.toList());
+      spark
+          .createDataFrame(rows, schema)
+          .write()
+          .format(LanceDataSource.name)
+          .option(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS, "true")
+          .save(uri);
     }
   }
 
