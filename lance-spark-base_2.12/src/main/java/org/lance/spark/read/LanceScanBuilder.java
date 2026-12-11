@@ -231,8 +231,12 @@ public class LanceScanBuilder
       Set<String> columnsToLoad = extractReferencedColumns(pushedPredicates);
       Dataset dataset = getOrOpenDataset();
       LanceSchema lanceSchema = dataset.getLanceSchema();
+      // Spark keeps no Offset node once the offset is pushed, so a runtime filter would run in
+      // Lance before the offset and skip other rows.
       boolean advertiseRuntimeFilters =
-          !pushedAggregation.isPresent() && LanceScan.supportsRuntimeFiltering(readOptions);
+          !pushedAggregation.isPresent()
+              && !offset.isPresent()
+              && LanceScan.supportsRuntimeFiltering(readOptions);
       Set<String> exactEqualityIndexedColumns =
           advertiseRuntimeFilters
               ? exactEqualityIndexedColumns(dataset, lanceSchema, schema)
@@ -317,10 +321,17 @@ public class LanceScanBuilder
 
       // Spark re-runs a partially pushed COUNT(*) as SUM over this scan's per-partition counts, so
       // a scan that plans no partition leaves SUM with zero rows and it yields NULL instead of 0.
-      // Answering 0 is safe here: pruning never drops a fragment that could match.
+      // Answering 0 is safe here: pruning never drops a fragment that could match. It is the
+      // scan's own planning pruning, so the scan cannot plan zero partitions behind this check.
       if (isPushedCountStar()
           && LanceScan.pruneForPlanning(
-                  scanPlan.getSplits(), pushedPredicates, survivingFragmentIds, rowIdIsRowAddress)
+                  scanPlan.getSplits(),
+                  pushedPredicates,
+                  survivingFragmentIds,
+                  rowIdIsRowAddress,
+                  activeShardingExpression,
+                  activeShardingColumn,
+                  fragmentShardingKeys)
               .isEmpty()) {
         LOG.debug("All fragments pruned for a pushed COUNT(*); resolving the count to 0 locally");
         setLocalCount(0L);
