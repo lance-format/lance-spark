@@ -23,12 +23,14 @@ import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.Expressions;
 import org.apache.spark.sql.connector.expressions.FieldReference;
+import org.apache.spark.sql.connector.expressions.Literal;
 import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.expressions.aggregate.AggregateFunc;
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation;
 import org.apache.spark.sql.connector.expressions.aggregate.CountStar;
 import org.apache.spark.sql.connector.expressions.filter.Predicate;
 import org.apache.spark.sql.connector.read.InputPartition;
+import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
@@ -199,6 +201,33 @@ public abstract class BaseLanceRuntimeFilteringTest {
   }
 
   @Test
+  public void testOversizedRuntimeFilterStopsBeforeItsRemainingKeys() {
+    LanceSparkReadOptions oneKey =
+        LanceSparkReadOptions.builder()
+            .datasetUri(TestUtils.TestTable1Config.datasetUri)
+            .runtimeFilterMaxKeys(1)
+            .build();
+    LanceScan scan = newScan(new String[] {"x"}, oneKey, null, null, null, null);
+    // The second key already puts the predicate over budget, so the third is never read.
+    Literal<Integer> unread =
+        new Literal<Integer>() {
+          @Override
+          public Integer value() {
+            throw new AssertionError("read a runtime key past the budget");
+          }
+
+          @Override
+          public DataType dataType() {
+            return DataTypes.IntegerType;
+          }
+        };
+    Expression[] children = Arrays.copyOf(TestPredicates.in("x", 50, 150).children(), 4);
+    children[3] = unread;
+    scan.filter(new Predicate[] {new Predicate("IN", children)});
+    assertEquals(0, scan.pushedPredicates().length);
+  }
+
+  @Test
   public void testStaticAndRuntimeFiltersComposeOnWorkers() {
     Predicate staticPredicate = TestPredicates.gte("x", 100);
     LanceScan scan =
@@ -215,8 +244,8 @@ public abstract class BaseLanceRuntimeFilteringTest {
     assertEquals(2, partitions.length);
     for (InputPartition partition : partitions) {
       String where = ((LanceInputPartition) partition).getWhereCondition().get();
-      assertTrue(where.contains("x >= 100"));
-      assertTrue(where.contains("x IN (150,250)"));
+      assertTrue(where.contains("`x` >= 100"));
+      assertTrue(where.contains("`x` IN (150,250)"));
       assertTrue(where.contains("AND"));
     }
   }

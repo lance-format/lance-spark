@@ -232,8 +232,12 @@ public class LanceScanBuilder
       Set<String> columnsToLoad = extractReferencedColumns(pushedPredicates);
       Dataset dataset = getOrOpenDataset();
       LanceSchema lanceSchema = dataset.getLanceSchema();
+      // Spark keeps no Offset node once the offset is pushed, so a runtime filter would run in
+      // Lance before the offset and skip other rows.
       boolean advertiseRuntimeFilters =
-          !pushedAggregation.isPresent() && LanceScan.supportsRuntimeFiltering(readOptions);
+          !pushedAggregation.isPresent()
+              && !offset.isPresent()
+              && LanceScan.supportsRuntimeFiltering(readOptions);
       Set<String> exactEqualityIndexedColumns =
           advertiseRuntimeFilters
               ? exactEqualityIndexedColumns(dataset, lanceSchema, schema)
@@ -280,7 +284,9 @@ public class LanceScanBuilder
         }
         // Bucket keys hash zonemap values as the column's Spark type, as the bucket function does.
         DataType columnType =
-            columnType(SparkLanceShardingUtils.toClusteringRef(field, lanceSchema));
+            sparkType(
+                fullSchema,
+                SparkLanceShardingUtils.toClusteringRef(field, lanceSchema).fieldNames());
         if (columnType == null) {
           continue;
         }
@@ -324,10 +330,17 @@ public class LanceScanBuilder
 
       // Spark re-runs a partially pushed COUNT(*) as SUM over this scan's per-partition counts, so
       // a scan that plans no partition leaves SUM with zero rows and it yields NULL instead of 0.
-      // Answering 0 is safe here: pruning never drops a fragment that could match.
+      // Answering 0 is safe here: pruning never drops a fragment that could match. It is the
+      // scan's own planning pruning, so the scan cannot plan zero partitions behind this check.
       if (isPushedCountStar()
           && LanceScan.pruneForPlanning(
-                  scanPlan.getSplits(), pushedPredicates, survivingFragmentIds, rowIdIsRowAddress)
+                  scanPlan.getSplits(),
+                  pushedPredicates,
+                  survivingFragmentIds,
+                  rowIdIsRowAddress,
+                  activeShardingExpression,
+                  activeShardingColumn,
+                  fragmentShardingKeys)
               .isEmpty()) {
         LOG.debug("All fragments pruned for a pushed COUNT(*); resolving the count to 0 locally");
         setLocalCount(0L);
@@ -686,9 +699,15 @@ public class LanceScanBuilder
     } else {
       List<Predicate> pushedList = new ArrayList<>();
       List<Predicate> residualList = new ArrayList<>();
+      Set<String> residualColumns = residualFilterColumns;
+      Set<String> nonMicrosNtzColumns = nonMicrosTimestampNtzColumns(predicates);
+      if (!nonMicrosNtzColumns.isEmpty()) {
+        residualColumns = new HashSet<>(residualFilterColumns);
+        residualColumns.addAll(nonMicrosNtzColumns);
+      }
       for (Predicate predicate : predicates) {
         if (FilterPushDown.isPredicateSupported(predicate)
-            && !FilterPushDown.referencesAny(predicate, residualFilterColumns)) {
+            && !FilterPushDown.referencesAny(predicate, residualColumns)) {
           pushedList.add(predicate);
         } else {
           residualList.add(predicate);
@@ -705,6 +724,65 @@ public class LanceScanBuilder
   @Override
   public Predicate[] pushedPredicates() {
     return pushedPredicates;
+  }
+
+  /**
+   * Top-level columns of the TimestampNTZ columns the predicates reference that Lance does not
+   * store in microseconds. Spark reads such a column at microsecond precision, while Lance compares
+   * the stored unit with the literal, so a pushed comparison could disagree with Spark: Spark
+   * evaluates them instead. The dataset is opened only when a TimestampNTZ column is referenced.
+   */
+  private Set<String> nonMicrosTimestampNtzColumns(Predicate[] predicates) {
+    Set<String> result = new HashSet<>();
+    for (Predicate predicate : predicates) {
+      for (NamedReference ref : predicate.references()) {
+        String[] names = ref.fieldNames();
+        if (names.length == 0
+            || result.contains(names[0])
+            || sparkType(fullSchema, names) != DataTypes.TimestampNTZType) {
+          continue;
+        }
+        ArrowType stored = lanceType(getOrOpenDataset().getLanceSchema().fields(), names);
+        if (!(stored instanceof ArrowType.Timestamp)
+            || ((ArrowType.Timestamp) stored).getUnit() != TimeUnit.MICROSECOND) {
+          result.add(names[0]);
+        }
+      }
+    }
+    return result;
+  }
+
+  private static DataType sparkType(StructType schema, String[] names) {
+    DataType type = schema;
+    for (String name : names) {
+      if (!(type instanceof StructType)) {
+        return null;
+      }
+      StructField field =
+          Arrays.stream(((StructType) type).fields())
+              .filter(f -> f.name().equals(name))
+              .findFirst()
+              .orElse(null);
+      if (field == null) {
+        return null;
+      }
+      type = field.dataType();
+    }
+    return type;
+  }
+
+  private static ArrowType lanceType(List<LanceField> fields, String[] names) {
+    ArrowType type = null;
+    for (String name : names) {
+      LanceField field =
+          fields.stream().filter(f -> f.getName().equals(name)).findFirst().orElse(null);
+      if (field == null) {
+        return null;
+      }
+      type = field.getType();
+      fields = field.getChildren();
+    }
+    return type;
   }
 
   @Override
@@ -945,19 +1023,6 @@ public class LanceScanBuilder
       }
     }
     return null;
-  }
-
-  /** The type of a column in the table's Spark schema, or null if the schema has no such column. */
-  private DataType columnType(NamedReference column) {
-    DataType type = fullSchema;
-    for (String name : column.fieldNames()) {
-      if (!(type instanceof StructType)
-          || !Arrays.asList(((StructType) type).fieldNames()).contains(name)) {
-        return null;
-      }
-      type = ((StructType) type).apply(name).dataType();
-    }
-    return type;
   }
 
   /** Zone stats plus, per column, the dataset fragments those stats do not describe. */

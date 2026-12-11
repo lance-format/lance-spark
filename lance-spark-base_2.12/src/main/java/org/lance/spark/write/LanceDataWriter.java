@@ -360,6 +360,12 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
     }
 
     private ShardingBatchKeyEvaluator.ShardingBinding shardingBinding() {
+      // A write that is not pinned to a version creates or replaces the table (see
+      // LanceBatchWrite), and a spec without source ids is the statement's own. A table already at
+      // the location is the one being replaced, so its spec is not the one to shard the rows by.
+      if (writeOptions.getRef() == null && !shardingSpec.hasSourceIds()) {
+        return new ShardingBatchKeyEvaluator.ShardingBinding(shardingSpec.toShardingSpec(), null);
+      }
       try (Dataset dataset =
           Utils.openDatasetBuilder(
                   writeOptions.toBuilder()
@@ -377,8 +383,7 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
         if (shardingSpec.hasSourceIds()) {
           throw e;
         }
-        // Staged creates initialize MemWAL after data files are written, so there may not be
-        // dataset metadata to read yet. Fall back to an equivalent in-memory sharding binding.
+        // The spec is the statement's own, which needs no table metadata to be evaluated.
         LOG.warn("Falling back to in-memory sharding metadata for sharded write", e);
       }
       return new ShardingBatchKeyEvaluator.ShardingBinding(shardingSpec.toShardingSpec(), null);

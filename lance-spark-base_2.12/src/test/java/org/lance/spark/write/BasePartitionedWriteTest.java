@@ -131,6 +131,62 @@ public abstract class BasePartitionedWriteTest {
   }
 
   @Test
+  public void testSecondShardingKeyLeavesNoTableBehind() {
+    String table =
+        catalogName + ".default.two_keys_" + UUID.randomUUID().toString().replace("-", "");
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            spark.sql(
+                String.format(
+                    "CREATE TABLE %s (id INT, region STRING) USING lance PARTITIONED BY (id, region)",
+                    table)));
+    assertFalse(spark.catalog().tableExists(table));
+
+    spark.sql(String.format("CREATE TABLE %s (id INT, region STRING) USING lance", table));
+    spark.sql(String.format("INSERT INTO %s VALUES (1, 'east')", table));
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            spark.sql(
+                String.format(
+                    "CREATE OR REPLACE TABLE %s USING lance PARTITIONED BY (id, region) AS "
+                        + "SELECT 2 AS id, 'west' AS region",
+                    table)));
+    List<Row> rows = spark.table(table).collectAsList();
+    assertEquals(1, rows.size());
+    assertEquals(1, rows.get(0).getInt(0));
+    assertEquals("east", rows.get(0).getString(1));
+  }
+
+  @Test
+  public void testReplacedTableIsShardedByItsOwnKey() {
+    // A single write task receives every region, so only rolling a fragment at each change of the
+    // sharding key keeps one region per fragment.
+    spark.conf().set("spark.sql.shuffle.partitions", "1");
+    String table =
+        catalogName + ".default.replace_key_" + UUID.randomUUID().toString().replace("-", "");
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (id INT, kind STRING) USING lance PARTITIONED BY (kind)", table));
+    // The new table has no kind column, so its rows can only be sharded by its own key.
+    spark.sql(
+        String.format(
+            "CREATE OR REPLACE TABLE %s USING lance PARTITIONED BY (region) AS "
+                + "SELECT CAST(id AS INT) AS id, CONCAT('region_', id %% 4) AS region "
+                + "FROM range(40)",
+            table));
+    List<Row> fragments =
+        spark
+            .sql(
+                String.format(
+                    "SELECT _fragid, COUNT(DISTINCT region) FROM %s GROUP BY _fragid", table))
+            .collectAsList();
+    assertEquals(4, fragments.size());
+    fragments.forEach(fragment -> assertEquals(1L, fragment.getLong(1)));
+  }
+
+  @Test
   public void testWriteWithoutPartitionColumnNoDistribution() {
     String tableName = "no_part_write_" + UUID.randomUUID().toString().replace("-", "");
     String fullTable = catalogName + ".default." + tableName;
