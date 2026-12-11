@@ -450,6 +450,17 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
   }
 
   @Test
+  public void testPushedFilterOnAColumnNamedLikeAKeyword() {
+    // Unquoted, the column name would read as the NULL literal and the filter would match nothing.
+    String table = defaultCatalog + ".default.keyword_" + suffix();
+    spark.sql("CREATE TABLE " + table + " (id INT, `null` INT) USING lance");
+    spark.sql("INSERT INTO " + table + " VALUES (1, 1), (2, 2)");
+    assertEquals(
+        Collections.singletonList(RowFactory.create(1)),
+        spark.sql("SELECT id FROM " + table + " WHERE `null` = 1").collectAsList());
+  }
+
+  @Test
   public void testIndexedFloatingPointColumnsAreNotRuntimeFilterEligible() {
     String fact = defaultCatalog + ".default.float_fact_" + suffix();
     spark.sql(
@@ -522,6 +533,31 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
                 + " d ON f.x = d.x "
                 + "WHERE length(d.label) = 5");
     assertEquals(1, joined.collectAsList().size());
+    assertTrue(LanceScanTestHelper.hasLanceRuntimeFilters(joined));
+  }
+
+  @Test
+  public void testDecimalRuntimeKeyKeepsDigitsADoubleCannotHold() {
+    // 9007199254740992.01 has 18 significant digits; as a double it is 9007199254740992, which
+    // would match the other row instead.
+    String fact = defaultCatalog + ".default.wide_decimal_fact_" + suffix();
+    String dim = defaultCatalog + ".default.wide_decimal_dim_" + suffix();
+    spark.sql("CREATE TABLE " + fact + " (id INT, x DECIMAL(22,2)) USING lance");
+    spark.sql("INSERT INTO " + fact + " VALUES (1, 9007199254740992.00), (2, 9007199254740992.01)");
+    spark.sql("ALTER TABLE " + fact + " CREATE INDEX x_idx USING zonemap (x)");
+    spark.sql("CREATE TABLE " + dim + " (x DECIMAL(22,2), label STRING) USING lance");
+    spark.sql(
+        "INSERT INTO " + dim + " VALUES (9007199254740992.01, 'match'), (7.89, 'other-long')");
+
+    Dataset<Row> joined =
+        spark.sql(
+            "SELECT f.id FROM "
+                + fact
+                + " f JOIN "
+                + dim
+                + " d ON f.x = d.x "
+                + "WHERE length(d.label) = 5");
+    assertEquals(Collections.singletonList(RowFactory.create(2)), joined.collectAsList());
     assertTrue(LanceScanTestHelper.hasLanceRuntimeFilters(joined));
   }
 

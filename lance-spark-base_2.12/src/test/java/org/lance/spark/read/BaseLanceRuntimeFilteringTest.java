@@ -244,8 +244,8 @@ public abstract class BaseLanceRuntimeFilteringTest {
     assertEquals(2, partitions.length);
     for (InputPartition partition : partitions) {
       String where = ((LanceInputPartition) partition).getWhereCondition().get();
-      assertTrue(where.contains("x >= 100"));
-      assertTrue(where.contains("x IN (150,250)"));
+      assertTrue(where.contains("`x` >= 100"));
+      assertTrue(where.contains("`x` IN (150,250)"));
       assertTrue(where.contains("AND"));
     }
   }
