@@ -67,6 +67,7 @@ import org.apache.spark.sql.connector.read.SupportsPushDownOffset;
 import org.apache.spark.sql.connector.read.SupportsPushDownRequiredColumns;
 import org.apache.spark.sql.connector.read.SupportsPushDownTopN;
 import org.apache.spark.sql.connector.read.SupportsPushDownV2Filters;
+import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.DecimalType;
 import org.apache.spark.sql.types.StructField;
@@ -277,9 +278,15 @@ public class LanceScanBuilder
               field.transform().orElse(null));
           continue;
         }
+        // Bucket keys hash zonemap values as the column's Spark type, as the bucket function does.
+        DataType columnType =
+            columnType(SparkLanceShardingUtils.toClusteringRef(field, lanceSchema));
+        if (columnType == null) {
+          continue;
+        }
         java.util.Optional<Map<Integer, Object>> keys =
             SparkLanceShardingUtils.detectFragmentKeys(
-                field, lanceSchema, colStats, liveFragmentIds);
+                field, lanceSchema, columnType, colStats, liveFragmentIds);
         if (keys.isPresent()) {
           fragmentShardingKeys = keys.get();
           activeShardingExpression = SparkLanceShardingUtils.toSparkExpression(field, lanceSchema);
@@ -938,6 +945,19 @@ public class LanceScanBuilder
       }
     }
     return null;
+  }
+
+  /** The type of a column in the table's Spark schema, or null if the schema has no such column. */
+  private DataType columnType(NamedReference column) {
+    DataType type = fullSchema;
+    for (String name : column.fieldNames()) {
+      if (!(type instanceof StructType)
+          || !Arrays.asList(((StructType) type).fieldNames()).contains(name)) {
+        return null;
+      }
+      type = ((StructType) type).apply(name).dataType();
+    }
+    return type;
   }
 
   /** Zone stats plus, per column, the dataset fragments those stats do not describe. */

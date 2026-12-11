@@ -70,7 +70,10 @@ public final class LanceBucketFunction implements UnboundFunction {
 
     @Override
     public String canonicalName() {
-      return "iceberg.bucket(" + valueType.catalogString() + ")";
+      // Spark joins two tables' buckets without a shuffle only when their bucket functions share a
+      // canonical name. Lance hashes some types differently from Iceberg's bucket transform (an INT
+      // as an int, not a long; a string by Spark's Murmur3 variant), so it must not use that name.
+      return "lance.bucket(" + valueType.catalogString() + ")";
     }
 
     @Override

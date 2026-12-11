@@ -23,6 +23,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -168,5 +169,39 @@ public abstract class BaseBucketSpjTest {
         partialCoveragePlan.contains("Exchange"),
         "Partial zonemap coverage must disable SPJ and require a shuffle. Plan: "
             + partialCoveragePlan);
+  }
+
+  @Test
+  public void testIntBucketJoinWithShuffledPlainSide() {
+    String suffix = UUID.randomUUID().toString().replace("-", "");
+    String bucketed = catalogName + ".default.bkt_int_" + suffix;
+    String plain = catalogName + ".default.plain_int_" + suffix;
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (uid INT, v INT) USING lance PARTITIONED BY (bucket(4, uid))",
+            bucketed));
+    // One insert per uid, so that each fragment holds a single uid (zonemap min == max).
+    for (int uid = 0; uid < 8; uid++) {
+      spark.sql(
+          String.format(
+              "INSERT INTO %s VALUES (%d, %d), (%d, %d)", bucketed, uid, uid, uid, uid + 8));
+    }
+    spark.sql(String.format("ALTER TABLE %s CREATE INDEX uid_idx USING zonemap (uid)", bucketed));
+    spark.sql(String.format("CREATE TABLE %s (uid INT, v INT) USING lance", plain));
+    spark.sql(
+        String.format(
+            "INSERT INTO %s SELECT CAST(id %% 8 AS INT), CAST(id AS INT) FROM range(32)", plain));
+
+    String joinSql =
+        String.format(
+            "SELECT b.uid, b.v, p.v FROM %s b JOIN %s p ON b.uid = p.uid ORDER BY 1, 2, 3",
+            bucketed, plain);
+    List<Row> expected = spark.sql(joinSql).collectAsList();
+    assertEquals(8 * 2 * 4, expected.size());
+
+    // Spark 4 shuffles the plain side by the bucket function to match the bucketed side's
+    // partitions, so the bucket of each zonemap value must agree with the bucket function's.
+    spark.conf().set("spark.sql.sources.v2.bucketing.shuffle.enabled", "true");
+    assertEquals(expected, spark.sql(joinSql).collectAsList());
   }
 }

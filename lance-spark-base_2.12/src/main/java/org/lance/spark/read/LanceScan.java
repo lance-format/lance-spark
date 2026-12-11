@@ -981,18 +981,22 @@ public class LanceScan
       }
       Object value = ((Literal<?>) children[i]).value();
       if (value != null) {
-        keys.add(toShardingKey(normalizeLiteral(value)));
+        keys.add(toShardingKey(value));
       }
     }
     return java.util.Optional.of(keys);
   }
 
+  /**
+   * The fragment key of a literal. A bucket hashes the literal as Spark holds it, as the bucket
+   * function does; an identity key compares in the zonemap form of the fragment keys.
+   */
   private Object toShardingKey(Object value) {
     if (activeShardingExpression instanceof BucketTransform) {
       Object buckets = ((BucketTransform) activeShardingExpression).numBuckets().value();
       return BucketHashUtil.computeBucketIdFromValue(value, ((Number) buckets).intValue());
     }
-    return value;
+    return normalizeLiteral(value);
   }
 
   private static Object normalizeLiteral(Object value) {
