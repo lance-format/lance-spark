@@ -297,9 +297,9 @@ public abstract class BaseArrowBatchReadTest {
 
   @Test
   public void readsMetadataColumnsAsArrowBatches() throws Exception {
-    String uri =
-        TestUtils.getDatasetUri(
-            TestUtils.TestTable1Config.dbPath, TestUtils.TestTable1Config.datasetName);
+    // Lance reads the row version columns only from a table with stable row ids.
+    String uri = tempDir.resolve("metadata-columns.lance").toString();
+    TestUtils.TestTable1Config.writeWithStableRowIds(spark, uri);
     // Metadata columns resolve through the DataFrame API.
     Function<Dataset<Row>, Dataset<Row>> query =
         df ->

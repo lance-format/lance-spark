@@ -115,6 +115,7 @@ public abstract class BaseLanceReadMetricsIntegrationTest {
   }
 
   private void prepareDataset() {
+    spark.sql("CREATE NAMESPACE IF NOT EXISTS lance.default");
     spark.sql(String.format("CREATE TABLE %s (id INT, text STRING) USING LANCE;", fullTable));
     spark.sql(
         String.format(
