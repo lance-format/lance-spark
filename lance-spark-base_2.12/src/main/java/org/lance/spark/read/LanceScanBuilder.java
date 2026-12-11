@@ -67,6 +67,7 @@ import org.apache.spark.sql.connector.read.SupportsPushDownOffset;
 import org.apache.spark.sql.connector.read.SupportsPushDownRequiredColumns;
 import org.apache.spark.sql.connector.read.SupportsPushDownTopN;
 import org.apache.spark.sql.connector.read.SupportsPushDownV2Filters;
+import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.DecimalType;
 import org.apache.spark.sql.types.StructField;
@@ -679,9 +680,15 @@ public class LanceScanBuilder
     } else {
       List<Predicate> pushedList = new ArrayList<>();
       List<Predicate> residualList = new ArrayList<>();
+      Set<String> residualColumns = residualFilterColumns;
+      Set<String> nonMicrosNtzColumns = nonMicrosTimestampNtzColumns(predicates);
+      if (!nonMicrosNtzColumns.isEmpty()) {
+        residualColumns = new HashSet<>(residualFilterColumns);
+        residualColumns.addAll(nonMicrosNtzColumns);
+      }
       for (Predicate predicate : predicates) {
         if (FilterPushDown.isPredicateSupported(predicate)
-            && !FilterPushDown.referencesAny(predicate, residualFilterColumns)) {
+            && !FilterPushDown.referencesAny(predicate, residualColumns)) {
           pushedList.add(predicate);
         } else {
           residualList.add(predicate);
@@ -698,6 +705,65 @@ public class LanceScanBuilder
   @Override
   public Predicate[] pushedPredicates() {
     return pushedPredicates;
+  }
+
+  /**
+   * Top-level columns of the TimestampNTZ columns the predicates reference that Lance does not
+   * store in microseconds. Spark reads such a column at microsecond precision, while Lance compares
+   * the stored unit with the literal, so a pushed comparison could disagree with Spark: Spark
+   * evaluates them instead. The dataset is opened only when a TimestampNTZ column is referenced.
+   */
+  private Set<String> nonMicrosTimestampNtzColumns(Predicate[] predicates) {
+    Set<String> result = new HashSet<>();
+    for (Predicate predicate : predicates) {
+      for (NamedReference ref : predicate.references()) {
+        String[] names = ref.fieldNames();
+        if (names.length == 0
+            || result.contains(names[0])
+            || sparkType(fullSchema, names) != DataTypes.TimestampNTZType) {
+          continue;
+        }
+        ArrowType stored = lanceType(getOrOpenDataset().getLanceSchema().fields(), names);
+        if (!(stored instanceof ArrowType.Timestamp)
+            || ((ArrowType.Timestamp) stored).getUnit() != TimeUnit.MICROSECOND) {
+          result.add(names[0]);
+        }
+      }
+    }
+    return result;
+  }
+
+  private static DataType sparkType(StructType schema, String[] names) {
+    DataType type = schema;
+    for (String name : names) {
+      if (!(type instanceof StructType)) {
+        return null;
+      }
+      StructField field =
+          Arrays.stream(((StructType) type).fields())
+              .filter(f -> f.name().equals(name))
+              .findFirst()
+              .orElse(null);
+      if (field == null) {
+        return null;
+      }
+      type = field.dataType();
+    }
+    return type;
+  }
+
+  private static ArrowType lanceType(List<LanceField> fields, String[] names) {
+    ArrowType type = null;
+    for (String name : names) {
+      LanceField field =
+          fields.stream().filter(f -> f.getName().equals(name)).findFirst().orElse(null);
+      if (field == null) {
+        return null;
+      }
+      type = field.getType();
+      fields = field.getChildren();
+    }
+    return type;
   }
 
   @Override

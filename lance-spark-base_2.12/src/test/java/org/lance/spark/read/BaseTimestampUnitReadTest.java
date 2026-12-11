@@ -339,6 +339,44 @@ public abstract class BaseTimestampUnitReadTest {
             .collectAsList();
     assertEquals(1, filtered.size());
     assertEquals(2, filtered.get(0).getInt(0));
+    // Lance would truncate a finer literal to the column's unit and match the row at one second.
+    assertTrue(
+        spark
+            .sql(
+                "SELECT id FROM ts_milli_ntz WHERE ts = TIMESTAMP_NTZ '1970-01-01 00:00:01.000001'")
+            .collectAsList()
+            .isEmpty());
+  }
+
+  @Test
+  public void testTimestampNanoNTZFilterMatchesSparkPrecision() throws Exception {
+    String uri = tempDir.resolve("ts_nano_ntz_filter.lance").toString();
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null),
+                new Field(
+                    "ts",
+                    FieldType.nullable(new ArrowType.Timestamp(TimeUnit.NANOSECOND, null)),
+                    null)));
+    writeLanceDataset(
+        uri,
+        schema,
+        root -> {
+          ((IntVector) root.getVector("id")).setSafe(0, 1);
+          ((IntVector) root.getVector("id")).setSafe(1, 2);
+          ((TimeStampVector) root.getVector("ts")).setSafe(0, 1_000_000_123L);
+          ((TimeStampVector) root.getVector("ts")).setSafe(1, 2_000_000_123L);
+        });
+
+    spark.read().format(LanceDataSource.name).load(uri).createOrReplaceTempView("ts_nano_ntz");
+    // Spark reads 1_000_000_123 ns as exactly one second; Lance compares the nanoseconds.
+    List<Row> filtered =
+        spark
+            .sql("SELECT id FROM ts_nano_ntz WHERE ts = TIMESTAMP_NTZ '1970-01-01 00:00:01'")
+            .collectAsList();
+    assertEquals(1, filtered.size());
+    assertEquals(1, filtered.get(0).getInt(0));
   }
 
   // ---- Null handling ----
