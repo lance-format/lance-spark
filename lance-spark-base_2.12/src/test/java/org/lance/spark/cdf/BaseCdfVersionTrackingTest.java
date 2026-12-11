@@ -53,6 +53,7 @@ public abstract class BaseCdfVersionTrackingTest {
             .config("spark.sql.catalog." + catalogName + ".impl", "dir")
             .config("spark.sql.catalog." + catalogName + ".root", tempDir.toString())
             .getOrCreate();
+    spark.sql("CREATE NAMESPACE IF NOT EXISTS " + catalogName + ".default");
 
     catalog = (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);
   }

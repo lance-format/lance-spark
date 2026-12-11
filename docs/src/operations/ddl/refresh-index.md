@@ -52,8 +52,8 @@ are accepted as well, and are applied to the segments this command builds. See
 ### Refresh after compacting
 
 [OPTIMIZE](./optimize.md) replaces compacted fragments with new ones. A `zonemap` or `bloomfilter`
-index records physical row addresses, which a rewrite invalidates, so its coverage drops and a
-refresh restores it:
+index loses its coverage of the replaced fragments, and an `rtree` index can too; a refresh restores
+it:
 
 === "SQL"
     ```sql
@@ -169,22 +169,19 @@ rebuild is the fix there.
   has no fragment bitmap, so its coverage cannot be determined. `REFRESH INDEX` rejects such an
   index rather than silently rebuilding the whole table; rebuild it with `CREATE INDEX`.
 - **Multi-Field Indexes**: an index keyed on more than one field, or carrying columns beyond its key,
-  is rejected — a refreshed segment would declare only the key. Rebuild it with `CREATE INDEX`.
+  is rejected — a refreshed segment would declare only the key. Rebuilding it with `CREATE INDEX`
+  replaces it with an index on one column that carries no other columns.
 - **System Indexes**: Lance-maintained indexes, including fragment-reuse and MemWAL indexes, cannot
   be refreshed.
 - **Compaction**: [OPTIMIZE](./optimize.md) replaces the fragments it compacts with new ones. Whether
   that costs the index its coverage depends on what the index stores. `zonemap` and `bloomfilter`
   record physical row addresses, which the rewrite invalidates, so they lose coverage and need a
-  refresh afterwards. `btree`, `bitmap`, `label_list`, `ngram`, `rtree` and `fts` record row ids,
-  which follow their rows, or, for `btree` on tables with stable row ids, row addresses that
-  compaction remaps, so compaction carries their coverage over and a refresh reports
-  `fragments_indexed = 0`.
-- **Upgrading `btree` Indexes on Stable-Row-ID Tables to Lance 14+**: on tables with
-  `enable_stable_row_ids = true`, BTree segments built before Lance 14 store row ids while Lance 14+
-  segments store physical row addresses. Existing indexes remain readable, but `REFRESH INDEX` fails
-  with `mixes row-ID and row-address segments`. Rebuild each such index once under the same name with
-  [CREATE INDEX](./create-index.md) (which scans the entire table) before resuming incremental
-  `REFRESH INDEX`.
+  refresh afterwards, and `rtree` can too. The other methods keep their coverage, and a refresh
+  reports `fragments_indexed = 0`.
+- **Upgrading Indexes on Stable-Row-ID Tables**: on tables with `enable_stable_row_ids = true`,
+  refreshing a `btree` index built before Lance 14, or a `bitmap`, `label_list`, `ngram` or `rtree`
+  index built before Lance 15, fails with `mixes row-ID and row-address segments`. Rebuild it once
+  under the same name with [CREATE INDEX](./create-index.md), which scans the entire table.
 - **Stale `zonemap` Coverage**: a partially covered `zonemap` index falls back to scanning uncovered
   fragments in full, so query results stay complete but filtered queries do more I/O than a fully
   covered index. Refresh after appending or compacting to restore selective reads.
@@ -196,12 +193,8 @@ rebuild is the fix there.
   will either fail with a version conflict or succeed and add duplicate segment coverage over the same
   fragments. `SHOW INDEXES` makes duplicate coverage visible via `num_segments`; merge segments with
   [OPTIMIZE INDEX](./optimize-index.md) or rebuild with [CREATE INDEX](./create-index.md).
-- **Concurrent `DROP INDEX`**: do not drop an index while a refresh of it is in flight. The refresh
-  re-resolves its target immediately before committing and fails if it is gone, but the check and the
-  commit are separate transactions and Lance does not currently treat a concurrent same-name drop as
-  a conflict. A `DROP INDEX` landing in that window is undone: the index reappears covering only the
-  fragments the refresh built. Tracked upstream in
-  [lance#6806](https://github.com/lance-format/lance/pull/6806).
+- **Concurrent `DROP INDEX`**: do not drop or re-create an index while a refresh of it is in
+  flight. If the index is dropped and not re-created, the refresh fails without committing.
 - **Segment Growth**: each refresh adds segments to the index, and Lance can only compact fragments
   that are covered by the identical set of index segments. So accumulated refreshes progressively
   narrow what [OPTIMIZE](./optimize.md) can group: run `OPTIMIZE` before `REFRESH INDEX` rather than
