@@ -19,6 +19,7 @@ import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.TestUtils;
 import org.lance.spark.internal.ArrowBatchAdapter;
 import org.lance.spark.utils.BlobUtils;
+import org.lance.spark.utils.LargeVarBinaryUtils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
@@ -54,6 +55,7 @@ import org.apache.spark.sql.connector.read.PartitionReader;
 import org.apache.spark.sql.execution.SparkPlan;
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec;
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec;
+import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.MetadataBuilder;
@@ -75,8 +77,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -800,5 +804,89 @@ public abstract class BaseArrowBatchReadTest {
       }
     }
     assertEquals(before, root.getAllocatedMemory());
+  }
+
+  /**
+   * Regression for lance-spark#689. A pushed filter with OFFSET makes Lance return sliced var-width
+   * arrays whose first offset is not zero, which Arrow Java before 18.3.0 imports with a data
+   * buffer too small for the offsets, so Spark's bounds-checked binary reads threw.
+   */
+  @Test
+  public void readsSlicedVarWidthColumnsAsArrowBatches() {
+    Metadata large =
+        new MetadataBuilder()
+            .putString(LargeVarBinaryUtils.ARROW_LARGE_VAR_BINARY_KEY, "true")
+            .build();
+    assertReadsSlicedValues("sliced-string", DataTypes.StringType, Metadata.empty(), "value");
+    assertReadsSlicedValues("sliced-binary", DataTypes.BinaryType, Metadata.empty(), "value");
+    assertReadsSlicedValues("sliced-large-binary", DataTypes.BinaryType, large, "value");
+    assertReadsSlicedValues(
+        "sliced-struct",
+        new StructType().add("b", DataTypes.BinaryType),
+        Metadata.empty(),
+        "value.b");
+  }
+
+  /**
+   * Writes 61 rows with a {@code value} column of {@code type} and asserts that a pushed filter
+   * with OFFSET reads 60 of them through Arrow batches.
+   */
+  private static void assertReadsSlicedValues(
+      String name, DataType type, Metadata metadata, String valueExpr) {
+    String value =
+        "CASE WHEN id = 0 THEN repeat('p', 522262) WHEN id < 60 THEN repeat('x', 2654)"
+            + " ELSE repeat('y', 2052) END";
+    String typed =
+        type instanceof StructType
+            ? "named_struct('b', CAST(" + value + " AS BINARY))"
+            : "CAST(" + value + " AS " + type.sql() + ")";
+    StructType schema =
+        new StructType()
+            .add("id", DataTypes.LongType, false)
+            .add("keep", DataTypes.IntegerType, false)
+            .add("score", DataTypes.DoubleType, true)
+            .add("value", type, true, metadata);
+    Dataset<Row> source =
+        spark.sql(
+            "SELECT id, 1 AS keep, CAST(NULL AS DOUBLE) AS score, "
+                + typed
+                + " AS value FROM range(0, 61, 1, 1)");
+    String uri = tempDir.resolve(name + ".lance").toString();
+    spark.createDataFrame(source.javaRDD(), schema).write().format(LanceDataSource.name).save(uri);
+
+    read(uri, true).createOrReplaceTempView("t");
+    // No ORDER BY: it would stop Spark from pushing OFFSET down.
+    Dataset<Row> df =
+        spark.sql(
+            "SELECT id, "
+                + valueExpr
+                + " FROM (SELECT id, value FROM t"
+                + " WHERE keep = 1 AND score IS NULL AND value IS NOT NULL OFFSET 1)");
+    if (!lanceScan(df).readOptions().isArrowBatchReadsEnabled()) {
+      // Spark 3.4 has no Arrow reader for large binary, so that scan reads as usual.
+      assertTrue(spark.version().startsWith("3.4"), name);
+      return;
+    }
+    List<Row> rows = df.collectAsList();
+    assertEquals(60, rows.size(), name);
+    Set<Long> ids = new HashSet<>();
+    for (Row row : rows) {
+      long id = row.getLong(0);
+      assertTrue(ids.add(id), name + ": duplicate id " + id);
+      String expected =
+          id == 0 ? repeat('p', 522262) : id < 60 ? repeat('x', 2654) : repeat('y', 2052);
+      Object actual = row.get(1);
+      String text =
+          actual instanceof byte[]
+              ? new String((byte[]) actual, StandardCharsets.UTF_8)
+              : (String) actual;
+      assertEquals(expected, text, name + ": value of id " + id);
+    }
+  }
+
+  private static String repeat(char c, int n) {
+    char[] chars = new char[n];
+    Arrays.fill(chars, c);
+    return new String(chars);
   }
 }
