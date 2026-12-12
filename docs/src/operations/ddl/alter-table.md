@@ -66,12 +66,20 @@ Concurrent column additions can cause a commit conflict. Retry only if the colum
 the schema or encoding properties still do not exist; otherwise, SET is rejected.
 
 The `enable_stable_row_ids` property also can only be set at table creation;
-both SET and UNSET through `ALTER TABLE` are rejected.
+both SET and UNSET through `ALTER TABLE` are rejected. Reading the `_row_created_at_version`
+and `_row_last_updated_at_version` metadata columns requires stable row IDs, so set it when
+creating a table whose row versions you will read.
 
 ```sql
 -- Correct: set at creation time
 CREATE TABLE users (id BIGINT, name STRING)
     TBLPROPERTIES ('enable_stable_row_ids' = 'true');
+
+-- Existing table: copy it into a new one, whose
+-- row versions start over with the copy
+CREATE TABLE users_v2
+    TBLPROPERTIES ('enable_stable_row_ids' = 'true')
+    AS SELECT * FROM users;
 
 -- Rejected: this property is creation-only
 ALTER TABLE users SET TBLPROPERTIES ('enable_stable_row_ids' = 'true');
@@ -91,14 +99,19 @@ Rename a table to a different namespace:
 ALTER TABLE ns1.users RENAME TO ns2.new_users;
 ```
 
+The target name is resolved relative to the catalog, so do not prefix it with
+the catalog name.
+
 !!! note
-Rename is only supported when using a namespace-based catalog (`impl=rest`).
-Directory-based catalogs do not support table renames.
+    Rename requires a namespace-based catalog. Directory catalogs support rename
+    only in manifest mode, and with the default settings not for root-level
+    tables, such as tables of a `single_level_ns` catalog. Path-based tables
+    cannot be renamed.
 
 ## Error Behavior
 
 | Scenario | Error |
 |----------|-------|
 | Source table does not exist | `TABLE_OR_VIEW_NOT_FOUND` |
-| Target table name already exists | `TABLE_ALREADY_EXISTS` |
-| Directory-based catalog | `UnsupportedOperationException` |
+| Target table name already exists | `TABLE_OR_VIEW_ALREADY_EXISTS` |
+| Catalog or table does not support rename | `UnsupportedOperationException` |

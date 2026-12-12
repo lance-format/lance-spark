@@ -167,11 +167,13 @@ case class RefreshIndexExec(
       throw new IllegalStateException(
         s"Index '$indexName' declares no indexed field; rebuild it with CREATE INDEX")
     }
-    if (fieldIds.size() != 1) {
+    // Since Lance 15, fields() may hold only the key and coveringFields() the carried columns.
+    if (fieldIds.size() != 1 || segments.exists(!_.coveringFields().isEmpty)) {
       throw new UnsupportedOperationException(
-        s"REFRESH INDEX does not support index '$indexName': it declares ${fieldIds.size()} " +
-          "fields, and a refreshed segment would only cover the column it is keyed on. Rebuild it " +
-          "with ALTER TABLE ... CREATE INDEX instead.")
+        s"REFRESH INDEX does not support index '$indexName': it declares more than one field, " +
+          "and a refreshed segment would only cover the column it is keyed on. ALTER TABLE ... " +
+          "CREATE INDEX would replace it with an index on one column that carries no other " +
+          "columns.")
     }
     val fieldId = fieldIds.get(0)
     val column = Option(FieldPathUtils.pathByFieldId(ds.getLanceSchema, fieldId)).getOrElse {

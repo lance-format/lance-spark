@@ -18,6 +18,7 @@ import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
+import org.lance.operation.CreateIndex;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.utils.Utils;
 
@@ -31,7 +32,6 @@ import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -346,6 +346,52 @@ public abstract class BaseRefreshIndexTest {
         "Expected a system-index rejection, got: " + causeChain(error));
   }
 
+  /**
+   * A refreshed segment carries only the key, so an index that carries other columns, which Lance
+   * 15 may list only in coveringFields, is rejected before anything is built.
+   */
+  @Test
+  public void testRefreshRejectsIndexWithCoveringFields() {
+    createTable();
+    appendFragment(0, 10);
+    spark.sql(String.format("alter table %s create index idx_id using btree (id)", fullTable));
+    List<Index> keyOnly = segments();
+    try (org.lance.Dataset dataset =
+        Utils.openDatasetBuilder(LanceSparkReadOptions.from(tableDir)).build()) {
+      int textFieldId =
+          dataset.getLanceSchema().fields().stream()
+              .filter(field -> "text".equals(field.getName()))
+              .findFirst()
+              .get()
+              .getId();
+      List<Index> withCovering =
+          keyOnly.stream()
+              .map(segment -> withCoveringField(segment, textFieldId))
+              .collect(Collectors.toList());
+      dataset
+          .newTransactionBuilder()
+          .operation(
+              CreateIndex.builder()
+                  .withNewIndices(withCovering)
+                  .withRemovedIndices(keyOnly)
+                  .build())
+          .build()
+          .commit()
+          .close();
+    }
+    // Retire every fragment the index covers, so no segment is left that Lance could compare a
+    // refreshed segment's fields with.
+    spark.sql(String.format("delete from %s where id < 10", fullTable));
+    appendFragment(10, 20);
+    long versionBefore = datasetVersion();
+
+    Exception error = Assertions.assertThrows(Exception.class, () -> refresh(""));
+    Assertions.assertTrue(
+        causeChain(error).contains("declares more than one field"),
+        "Expected a multi-field rejection, got: " + causeChain(error));
+    Assertions.assertEquals(versionBefore, datasetVersion(), "A rejected refresh must not commit");
+  }
+
   /** Options that only apply to a full rebuild are rejected rather than silently ignored. */
   @ParameterizedTest
   @ValueSource(
@@ -645,14 +691,11 @@ public abstract class BaseRefreshIndexTest {
   }
 
   /**
-   * A stale segment commit must not resurrect an index that was dropped during the build. Exercises
-   * the core primitive directly: any connector-side check has the same race.
+   * A stale segment commit must not resurrect an index that was dropped during the build: Lance
+   * rejects it as a commit conflict. Exercises the core primitive directly: any connector-side
+   * check has the same race.
    */
   @Test
-  @Disabled(
-      "blocked on Lance core: rebase does not treat a concurrent same-name index drop as a"
-          + " conflict. Fixed upstream by lance-format/lance#6806; enable once that is released and"
-          + " pinned.")
   public void testStaleSegmentCommitDoesNotResurrectDroppedIndex() {
     createTable();
     appendFragment(0, 10);
@@ -681,7 +724,15 @@ public abstract class BaseRefreshIndexTest {
       }
       Assertions.assertTrue(segments().isEmpty(), "The drop should have taken effect");
 
-      commitDataset.commitExistingIndexSegments("idx_id", "id", Collections.singletonList(segment));
+      Exception error =
+          Assertions.assertThrows(
+              Exception.class,
+              () ->
+                  commitDataset.commitExistingIndexSegments(
+                      "idx_id", "id", Collections.singletonList(segment)));
+      Assertions.assertTrue(
+          causeChain(error).contains("commit conflict"),
+          "Expected a commit conflict, got: " + causeChain(error));
     }
 
     Assertions.assertTrue(
@@ -769,6 +820,27 @@ public abstract class BaseRefreshIndexTest {
           .filter(index -> indexName.equals(index.name()))
           .collect(Collectors.toList());
     }
+  }
+
+  /** A copy of {@code segment} that also carries the field {@code coveringFieldId}. */
+  private static Index withCoveringField(Index segment, int coveringFieldId) {
+    return Index.builder()
+        .uuid(segment.uuid())
+        .fields(segment.fields())
+        .coveringFields(Collections.singletonList(coveringFieldId))
+        .name(segment.name())
+        .datasetVersion(segment.datasetVersion())
+        .fragments(segment.fragments().orElse(null))
+        .indexDetails(segment.indexDetails().orElse(null))
+        .indexVersion(segment.indexVersion())
+        .createdAt(segment.createdAt().orElse(null))
+        .baseId(segment.baseId().orElse(null))
+        .sizeBytes(segment.getSizeBytes().orElse(null))
+        .files(segment.getFiles().orElse(null))
+        .indexType(segment.indexType())
+        .clusteringId(segment.clusteringId().orElse(null))
+        .metadata(segment.metadata())
+        .build();
   }
 
   private int liveFragmentCount() {

@@ -13,12 +13,20 @@
  */
 package org.apache.spark.sql.util;
 
+import org.lance.index.Index;
+
 import org.junit.jupiter.api.Test;
 
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -65,6 +73,51 @@ public class LanceSerializeUtilTest {
     assertEquals(java.util.Map.of("k", "v"), roundtrip(java.util.Map.of("k", "v")));
     assertEquals(
         java.util.Map.of("a", "b", "c", "d"), roundtrip(java.util.Map.of("a", "b", "c", "d")));
+  }
+
+  // The Collections.unmodifiableList/Map views fail the same way: Objenesis skips their
+  // constructor, so the decoded view wraps null. Unlike the immutable collections, a view may hold
+  // null, and its element order must survive the rebuild.
+  @Test
+  public void roundtripsUnmodifiableViews() {
+    for (List<Long> src :
+        Arrays.asList(
+            Collections.unmodifiableList(new ArrayList<Long>()),
+            Collections.unmodifiableList(new ArrayList<>(Arrays.asList(3L, null, 1L))),
+            Collections.unmodifiableList(new LinkedList<>(Arrays.asList(5L, 4L))))) {
+      List<Long> decoded = roundtrip(src);
+      assertEquals(src, decoded);
+      assertThrows(UnsupportedOperationException.class, () -> decoded.add(0L));
+    }
+
+    assertTrue(roundtrip(Collections.unmodifiableMap(new HashMap<String, String>())).isEmpty());
+    Map<String, String> entries = new LinkedHashMap<>();
+    entries.put("k", "v");
+    entries.put("n", null);
+    entries.put("a", "b");
+    Map<String, String> decodedMap = roundtrip(Collections.unmodifiableMap(entries));
+    assertEquals(entries, decodedMap);
+    assertEquals(new ArrayList<>(entries.keySet()), new ArrayList<>(decodedMap.keySet()));
+    assertThrows(UnsupportedOperationException.class, () -> decodedMap.put("c", "d"));
+  }
+
+  // The failing path in practice: the segmented CREATE INDEX build ships each index segment from an
+  // executor back to the driver, where lance-core reads Index.metadata (an unmodifiable map) while
+  // committing the segments.
+  @Test
+  public void roundtripsIndexMetadata() {
+    Index src =
+        Index.builder()
+            .uuid(UUID.randomUUID())
+            .name("idx")
+            .fields(List.of(1))
+            .fragments(List.of(0, 1))
+            .metadata(Map.of("k", "v"))
+            .build();
+    Index decoded = roundtrip(src);
+    assertEquals(src.metadata(), decoded.metadata());
+    assertEquals(src.fragments(), decoded.fragments());
+    assertTrue(roundtrip(Index.builder().name("idx").build()).metadata().isEmpty());
   }
 
   // Mirrors the failing path in practice: a Serializable value object (e.g. a compaction task's
@@ -142,6 +195,11 @@ public class LanceSerializeUtilTest {
     assertSame(decodedMap.get(0), decodedMap.get(1));
     assertEquals(sharedMap, decodedMap.get(0));
     assertThrows(UnsupportedOperationException.class, () -> decodedMap.get(0).put("c", 3L));
+
+    List<Long> sharedView = Collections.unmodifiableList(new ArrayList<>(Arrays.asList(1L, 2L)));
+    List<List<Long>> decodedView = roundtrip(List.of(sharedView, sharedView));
+    assertSame(decodedView.get(0), decodedView.get(1));
+    assertEquals(sharedView, decodedView.get(0));
   }
 
   // A cycle can only form through a mutable object in the loop (an immutable collection cannot
