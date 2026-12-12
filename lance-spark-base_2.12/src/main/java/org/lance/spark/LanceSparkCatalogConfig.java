@@ -97,6 +97,7 @@ public class LanceSparkCatalogConfig {
         nativeOptions.put(fullKey, value);
       }
     }
+    LanceSparkReadOptions.rejectSamplingCatalogDefaults(nativeOptions);
 
     // Extract known table options
     String stableRowIds = catalogOptions.get(TABLE_OPT_ENABLE_STABLE_ROW_IDS);
