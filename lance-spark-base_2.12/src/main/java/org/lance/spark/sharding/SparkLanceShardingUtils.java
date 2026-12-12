@@ -147,10 +147,14 @@ public final class SparkLanceShardingUtils {
    * <p>Zones are grouped by fragment in one pass, so the cost is linear in the number of zones. A
    * per-fragment scan of the whole zone list costs fragments times zones, which for hundreds of
    * thousands of fragments keeps the driver planning for hours.
+   *
+   * <p>A bucket key hashes the zonemap value as a value of {@code columnType}, as the bucket
+   * function does when Spark shuffles another table to match this one's partitions.
    */
   public static Optional<Map<Integer, Object>> detectFragmentKeys(
       ShardingField field,
       LanceSchema schema,
+      DataType columnType,
       List<ZoneStats> zones,
       Set<Integer> liveFragmentIds) {
     columnName(field, schema);
@@ -171,7 +175,7 @@ public final class SparkLanceShardingUtils {
 
     Map<Integer, Object> result = new HashMap<>();
     for (Map.Entry<Integer, List<ZoneStats>> fragment : zonesByFragment.entrySet()) {
-      Optional<Object> key = fragmentKeyFromZones(field, schema, fragment.getValue());
+      Optional<Object> key = fragmentKeyFromZones(field, schema, columnType, fragment.getValue());
       if (!key.isPresent()) {
         return Optional.empty();
       }
@@ -187,6 +191,11 @@ public final class SparkLanceShardingUtils {
 
   /** Converts a zonemap value to the boxed representation Spark expects for a partition key. */
   public static InternalRow partitionKeyRow(Object value, DataType dataType) {
+    return new GenericInternalRow(new Object[] {toSparkValue(value, dataType)});
+  }
+
+  /** A zonemap value as Spark holds a value of the type; zonemap stats widen INT to Long. */
+  private static Object toSparkValue(Object value, DataType dataType) {
     Object sparkValue = value;
     if (value instanceof Number) {
       Number number = (Number) value;
@@ -206,7 +215,7 @@ public final class SparkLanceShardingUtils {
     } else if (value instanceof String && dataType == DataTypes.StringType) {
       sparkValue = UTF8String.fromString((String) value);
     }
-    return new GenericInternalRow(new Object[] {sparkValue});
+    return sparkValue;
   }
 
   public static String columnName(ShardingField field, LanceSchema schema) {
@@ -282,12 +291,13 @@ public final class SparkLanceShardingUtils {
 
   /** The key all of one fragment's zones resolve to, if they resolve to exactly one. */
   private static Optional<Object> fragmentKeyFromZones(
-      ShardingField field, LanceSchema schema, List<ZoneStats> fragmentZones) {
+      ShardingField field, LanceSchema schema, DataType columnType, List<ZoneStats> fragmentZones) {
     Comparable<?> value = null;
     for (ZoneStats zone : fragmentZones) {
       Comparable<?> min = zone.getMin();
       Comparable<?> max = zone.getMax();
-      if (min == null || max == null || !min.equals(max)) {
+      // A zone that also holds NULLs holds two keys, whatever its min and max are.
+      if (min == null || max == null || !min.equals(max) || zone.getNullCount() > 0) {
         return Optional.empty();
       }
       if (value != null && !value.equals(min)) {
@@ -299,7 +309,9 @@ public final class SparkLanceShardingUtils {
       return Optional.empty();
     }
     if ("bucket".equals(field.transform().orElse(null))) {
-      return Optional.of(BucketHashUtil.computeBucketIdFromValue(value, numBuckets(field)));
+      return Optional.of(
+          BucketHashUtil.computeBucketIdFromValue(
+              toSparkValue(value, columnType), numBuckets(field)));
     }
     if ("identity".equals(field.transform().orElse(null))) {
       return Optional.of(value);

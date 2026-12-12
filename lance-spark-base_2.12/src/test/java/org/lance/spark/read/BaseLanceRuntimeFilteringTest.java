@@ -310,9 +310,9 @@ public abstract class BaseLanceRuntimeFilteringTest {
   @Test
   public void testExactBucketShardingPruning() {
     Map<Integer, Object> keys = new HashMap<>();
-    keys.put(0, BucketHashUtil.computeBucketIdFromValue(10L, 4));
-    keys.put(1, BucketHashUtil.computeBucketIdFromValue(20L, 4));
-    keys.put(2, BucketHashUtil.computeBucketIdFromValue(30L, 4));
+    keys.put(0, BucketHashUtil.computeBucketIdFromValue(10, 4));
+    keys.put(1, BucketHashUtil.computeBucketIdFromValue(20, 4));
+    keys.put(2, BucketHashUtil.computeBucketIdFromValue(30, 4));
     LanceScan scan =
         newScan(
             new String[] {"region"},
@@ -327,8 +327,10 @@ public abstract class BaseLanceRuntimeFilteringTest {
     scan.filter(new Predicate[] {TestPredicates.in("region", 20)});
 
     Set<Integer> expectedBucket =
-        Collections.singleton(BucketHashUtil.computeBucketIdFromValue(20L, 4));
-    for (InputPartition partition : scan.planInputPartitions()) {
+        Collections.singleton(BucketHashUtil.computeBucketIdFromValue(20, 4));
+    InputPartition[] partitions = scan.planInputPartitions();
+    assertTrue(partitions.length > 0, "The fragment holding 20 must not be pruned");
+    for (InputPartition partition : partitions) {
       assertTrue(expectedBucket.contains(keys.get(fragmentId(partition))));
     }
   }

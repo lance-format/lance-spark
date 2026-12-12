@@ -282,9 +282,17 @@ public class LanceScanBuilder
               field.transform().orElse(null));
           continue;
         }
+        // Bucket keys hash zonemap values as the column's Spark type, as the bucket function does.
+        DataType columnType =
+            sparkType(
+                fullSchema,
+                SparkLanceShardingUtils.toClusteringRef(field, lanceSchema).fieldNames());
+        if (columnType == null) {
+          continue;
+        }
         java.util.Optional<Map<Integer, Object>> keys =
             SparkLanceShardingUtils.detectFragmentKeys(
-                field, lanceSchema, colStats, liveFragmentIds);
+                field, lanceSchema, columnType, colStats, liveFragmentIds);
         if (keys.isPresent()) {
           fragmentShardingKeys = keys.get();
           activeShardingExpression = SparkLanceShardingUtils.toSparkExpression(field, lanceSchema);

@@ -16,11 +16,16 @@ package org.lance.spark.sharding;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.memwal.ShardingField;
 import org.lance.memwal.ShardingSpec;
+import org.lance.spark.function.LanceBucketFunction;
 
+import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
+import org.apache.spark.sql.connector.catalog.functions.ScalarFunction;
 import org.apache.spark.sql.connector.expressions.Expressions;
 import org.apache.spark.sql.connector.expressions.FieldReference;
 import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -160,7 +165,8 @@ public class SparkLanceShardingUtilsTest {
             new ZoneStats(0, 0, 10, "east", "east", 0), new ZoneStats(1, 0, 10, "west", "west", 0));
 
     Optional<Map<Integer, Object>> keys =
-        SparkLanceShardingUtils.detectFragmentKeys(field, null, zones, Set.of(0, 1));
+        SparkLanceShardingUtils.detectFragmentKeys(
+            field, null, DataTypes.StringType, zones, Set.of(0, 1));
 
     assertTrue(keys.isPresent());
     assertEquals(Map.of(0, "east", 1, "west"), keys.get());
@@ -176,7 +182,8 @@ public class SparkLanceShardingUtilsTest {
     List<ZoneStats> zones = Collections.singletonList(new ZoneStats(0, 0, 10, "east", "east", 0));
 
     Optional<Map<Integer, Object>> keys =
-        SparkLanceShardingUtils.detectFragmentKeys(field, null, zones, Set.of(0, 1));
+        SparkLanceShardingUtils.detectFragmentKeys(
+            field, null, DataTypes.StringType, zones, Set.of(0, 1));
 
     assertFalse(keys.isPresent());
   }
@@ -194,7 +201,8 @@ public class SparkLanceShardingUtilsTest {
             new ZoneStats(9, 0, 10, "retired", "retired", 0));
 
     Optional<Map<Integer, Object>> keys =
-        SparkLanceShardingUtils.detectFragmentKeys(field, null, zones, Set.of(0));
+        SparkLanceShardingUtils.detectFragmentKeys(
+            field, null, DataTypes.StringType, zones, Set.of(0));
 
     assertTrue(keys.isPresent());
     assertEquals(Collections.singletonMap(0, "east"), keys.get());
@@ -210,7 +218,56 @@ public class SparkLanceShardingUtilsTest {
     List<ZoneStats> zones = Collections.singletonList(new ZoneStats(0, 0, 10, "east", "west", 0));
 
     Optional<Map<Integer, Object>> keys =
-        SparkLanceShardingUtils.detectFragmentKeys(field, null, zones, Set.of(0));
+        SparkLanceShardingUtils.detectFragmentKeys(
+            field, null, DataTypes.StringType, zones, Set.of(0));
+
+    assertFalse(keys.isPresent());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testDetectFragmentKeysHashesBucketLikeBucketFunction() {
+    ShardingField field =
+        SparkLanceShardingUtils.fromSparkTransforms(new Transform[] {Expressions.bucket(4, "uid")})
+            .fields()
+            .get(0);
+    // Zonemap stats hold INT values as Long; Spark passes the bucket function an Integer.
+    List<ZoneStats> zones = new ArrayList<>();
+    for (int uid = 0; uid < 8; uid++) {
+      zones.add(new ZoneStats(uid, 0, 10, (long) uid, (long) uid, 0));
+    }
+    ScalarFunction<Integer> bucket =
+        (ScalarFunction<Integer>)
+            new LanceBucketFunction()
+                .bind(
+                    new StructType()
+                        .add("numBuckets", DataTypes.IntegerType)
+                        .add("uid", DataTypes.IntegerType));
+
+    Map<Integer, Object> keys =
+        SparkLanceShardingUtils.detectFragmentKeys(
+                field, null, DataTypes.IntegerType, zones, Set.of(0, 1, 2, 3, 4, 5, 6, 7))
+            .get();
+
+    for (int uid = 0; uid < 8; uid++) {
+      assertEquals(
+          bucket.produceResult(new GenericInternalRow(new Object[] {4, uid})), keys.get(uid));
+    }
+  }
+
+  @Test
+  public void testDetectFragmentKeysRejectsFragmentWithNulls() {
+    ShardingField field =
+        SparkLanceShardingUtils.fromSparkTransforms(
+                new Transform[] {Expressions.identity("region")})
+            .fields()
+            .get(0);
+    // min == max, but the zone also holds NULLs, so the fragment holds two keys.
+    List<ZoneStats> zones = Collections.singletonList(new ZoneStats(0, 0, 10, "east", "east", 3));
+
+    Optional<Map<Integer, Object>> keys =
+        SparkLanceShardingUtils.detectFragmentKeys(
+            field, null, DataTypes.StringType, zones, Set.of(0));
 
     assertFalse(keys.isPresent());
   }
@@ -228,7 +285,8 @@ public class SparkLanceShardingUtilsTest {
             new ZoneStats(0, 10, 10, "west", "west", 0));
 
     Optional<Map<Integer, Object>> keys =
-        SparkLanceShardingUtils.detectFragmentKeys(field, null, zones, Set.of(0));
+        SparkLanceShardingUtils.detectFragmentKeys(
+            field, null, DataTypes.StringType, zones, Set.of(0));
 
     assertFalse(keys.isPresent());
   }
@@ -255,7 +313,7 @@ public class SparkLanceShardingUtilsTest {
     }
 
     Optional<Map<Integer, Object>> keys =
-        SparkLanceShardingUtils.detectFragmentKeys(field, null, zones, live);
+        SparkLanceShardingUtils.detectFragmentKeys(field, null, DataTypes.StringType, zones, live);
 
     assertTrue(keys.isPresent());
     assertEquals(expected, keys.get());
@@ -283,7 +341,9 @@ public class SparkLanceShardingUtilsTest {
     Optional<Map<Integer, Object>> keys =
         assertTimeoutPreemptively(
             Duration.ofSeconds(30),
-            () -> SparkLanceShardingUtils.detectFragmentKeys(field, null, zones, live));
+            () ->
+                SparkLanceShardingUtils.detectFragmentKeys(
+                    field, null, DataTypes.StringType, zones, live));
 
     assertTrue(keys.isPresent());
     assertEquals(fragments, keys.get().size());
