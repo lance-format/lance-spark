@@ -490,4 +490,64 @@ public class LanceSparkReadOptionsSerializationTest {
 
     Assertions.assertFalse(deserializedOptions.isUseScalarIndex());
   }
+
+  @Test
+  public void testScalarIndexMaxSegmentFragmentsParsingOverridesAndSerialization()
+      throws IOException, ClassNotFoundException {
+    LanceSparkReadOptions defaults =
+        LanceSparkReadOptions.builder().datasetUri("s3://bucket/path").build();
+    Assertions.assertEquals(
+        LanceSparkReadOptions.DEFAULT_SCALAR_INDEX_MAX_SEGMENT_FRAGMENTS,
+        defaults.getScalarIndexMaxSegmentFragments());
+
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            LanceSparkReadOptions.builder()
+                .datasetUri("s3://bucket/path")
+                .scalarIndexMaxSegmentFragments(0));
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            LanceSparkReadOptions.builder()
+                .datasetUri("s3://bucket/path")
+                .scalarIndexMaxSegmentFragments(-2));
+
+    Map<String, String> catalogOpts = new HashMap<>();
+    catalogOpts.put(LanceSparkReadOptions.CONFIG_SCALAR_INDEX_MAX_SEGMENT_FRAGMENTS, "32");
+    LanceSparkCatalogConfig catalogConfig = LanceSparkCatalogConfig.from(catalogOpts);
+
+    LanceSparkReadOptions fromCatalog =
+        LanceSparkReadOptions.builder()
+            .datasetUri("s3://bucket/path")
+            .withCatalogDefaults(catalogConfig)
+            .build();
+    Assertions.assertEquals(32, fromCatalog.getScalarIndexMaxSegmentFragments());
+
+    Map<String, String> perRead = new HashMap<>(catalogConfig.getStorageOptions());
+    perRead.put("ScAlAr_InDeX_mAx_SeGmEnT_fRaGmEnTs", "-1");
+    LanceSparkReadOptions unlimited =
+        LanceSparkReadOptions.builder()
+            .datasetUri("s3://bucket/path")
+            .withCatalogDefaults(catalogConfig)
+            .fromOptions(perRead)
+            .build();
+    Assertions.assertEquals(-1, unlimited.getScalarIndexMaxSegmentFragments());
+
+    LanceSparkReadOptions pinned = unlimited.withRef(LanceRef.ofMain(9));
+    Assertions.assertEquals(-1, pinned.getScalarIndexMaxSegmentFragments());
+
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+      oos.writeObject(pinned);
+    }
+    LanceSparkReadOptions deserialized;
+    try (ObjectInputStream ois =
+        new ObjectInputStream(new ByteArrayInputStream(baos.toByteArray()))) {
+      deserialized = (LanceSparkReadOptions) ois.readObject();
+    }
+    Assertions.assertEquals(pinned, deserialized);
+    Assertions.assertEquals(pinned.hashCode(), deserialized.hashCode());
+    Assertions.assertEquals(-1, deserialized.getScalarIndexMaxSegmentFragments());
+  }
 }

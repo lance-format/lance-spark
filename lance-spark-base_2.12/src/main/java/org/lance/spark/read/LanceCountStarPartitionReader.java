@@ -87,7 +87,7 @@ public class LanceCountStarPartitionReader implements PartitionReader<ColumnarBa
       metricsTracker.addNumFragmentsScanned(fragmentIds.size());
 
       ScanOptions.Builder scanOptionsBuilder = new ScanOptions.Builder();
-      scanOptionsBuilder.useScalarIndex(readOptions.isUseScalarIndex());
+      scanOptionsBuilder.useScalarIndex(inputPartition.isUseScalarIndex());
       if (inputPartition.getWhereCondition().isPresent()) {
         scanOptionsBuilder.filter(inputPartition.getWhereCondition().get());
       }

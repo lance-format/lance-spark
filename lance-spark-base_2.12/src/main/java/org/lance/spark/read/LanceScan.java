@@ -168,6 +168,10 @@ public class LanceScan
    */
   private final java.util.Map<String, Long> unsignedRuntimeKeyMax;
 
+  private final List<ScalarIndexSegmentCoverage> scalarIndexSegments;
+
+  private final String countFilterColumn;
+
   /**
    * The constructor from before runtime filtering, kept so existing callers still compile. The scan
    * advertises no runtime filter columns and treats {@code _rowid} as distinct from {@code
@@ -296,6 +300,66 @@ public class LanceScan
       boolean rowIdIsRowAddress,
       java.util.Map<String, Long> unsignedRuntimeKeyMax,
       ArrowBatchAdapter.Plan arrowBatchPlan) {
+    this(
+        schema,
+        readOptions,
+        whereConditions,
+        limit,
+        offset,
+        topNSortOrders,
+        pushedAggregation,
+        pushedPredicates,
+        statistics,
+        survivingFragmentIds,
+        zonemapStats,
+        uncoveredFragmentsByColumn,
+        runtimeFilterAttributes,
+        precomputedSplits,
+        precomputedFragmentRowCounts,
+        activeShardingExpression,
+        activeShardingColumn,
+        fragmentShardingKeys,
+        initialStorageOptions,
+        namespaceImpl,
+        namespaceProperties,
+        rowIdIsRowAddress,
+        unsignedRuntimeKeyMax,
+        arrowBatchPlan,
+        null,
+        null);
+  }
+
+  /**
+   * @param arrowBatchPlan the Arrow batches the scan can emit (see {@link #arrowBatchSchema()}), or
+   *     null if it has none
+   */
+  public LanceScan(
+      StructType schema,
+      LanceSparkReadOptions readOptions,
+      Optional<String> whereConditions,
+      Optional<Integer> limit,
+      Optional<Integer> offset,
+      Optional<List<ColumnOrdering>> topNSortOrders,
+      Optional<Aggregation> pushedAggregation,
+      Predicate[] pushedPredicates,
+      LanceStatistics statistics,
+      Set<Integer> survivingFragmentIds,
+      java.util.Map<String, List<ZoneStats>> zonemapStats,
+      java.util.Map<String, Set<Integer>> uncoveredFragmentsByColumn,
+      NamedReference[] runtimeFilterAttributes,
+      List<LanceSplit> precomputedSplits,
+      java.util.Map<Integer, Long> precomputedFragmentRowCounts,
+      Expression activeShardingExpression,
+      String activeShardingColumn,
+      java.util.Map<Integer, Object> fragmentShardingKeys,
+      java.util.Map<String, String> initialStorageOptions,
+      String namespaceImpl,
+      java.util.Map<String, String> namespaceProperties,
+      boolean rowIdIsRowAddress,
+      java.util.Map<String, Long> unsignedRuntimeKeyMax,
+      ArrowBatchAdapter.Plan arrowBatchPlan,
+      List<ScalarIndexSegmentCoverage> scalarIndexSegments,
+      String countFilterColumn) {
     this.schema = schema;
     this.arrowBatchPlan =
         arrowBatchPlan != null
@@ -346,6 +410,8 @@ public class LanceScan
     this.rowIdIsRowAddress = rowIdIsRowAddress;
     this.unsignedRuntimeKeyMax =
         unsignedRuntimeKeyMax != null ? unsignedRuntimeKeyMax : Collections.emptyMap();
+    this.scalarIndexSegments = scalarIndexSegments;
+    this.countFilterColumn = countFilterColumn;
   }
 
   /**
@@ -418,7 +484,9 @@ public class LanceScan
             namespaceProperties,
             rowIdIsRowAddress,
             unsignedRuntimeKeyMax,
-            arrowBatchPlan);
+            arrowBatchPlan,
+            scalarIndexSegments,
+            countFilterColumn);
     synchronized (runtimeFilterLock) {
       copy.runtimePredicates.addAll(runtimePredicates);
       copy.runtimePredicateFingerprints.addAll(runtimePredicateFingerprints);
@@ -474,6 +542,14 @@ public class LanceScan
         runtimePredicatesSnapshot.length == 0
             ? whereConditions
             : FilterPushDown.compileFiltersToSqlWhereClause(effectivePredicates);
+    final boolean[] partitionUseScalarIndex =
+        ScalarIndexScanPlanner.planPartitionUseScalarIndex(
+            readOptions,
+            effectiveWhereCondition,
+            effectivePredicates,
+            countFilterColumn,
+            scalarIndexSegments,
+            finalSplits);
 
     // readOptions is already pinned to the resolved version by LanceScanBuilder for
     // snapshot isolation across all workers.
@@ -504,7 +580,8 @@ public class LanceScan
                       initialStorageOptions,
                       namespaceImpl,
                       namespaceProperties,
-                      partKeyRow);
+                      partKeyRow,
+                      partitionUseScalarIndex[i]);
                 })
             .toArray(InputPartition[]::new);
 

@@ -765,6 +765,24 @@ version columns are exposed as signed 64-bit integers.
 Native vectors may be reused on `next()`, while converted vectors are released. Consumers must
 copy or transfer data they need to keep before advancing.
 
+## Scalar Index Read Options
+
+Scalar-index filter execution in distributed per-fragment scans is controlled via read or catalog-level (`spark.sql.catalog.{name}.<option>`) options:
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `use_scalar_index` | Boolean | `true` | Enable scalar-index filter evaluation on covered fragments. Set to `false` to bypass scalar indexes across all fragment tasks. |
+| `scalar_index_max_segment_fragments` | Integer | `16` | Maximum live-fragment span (and touched split count) of a scalar index segment before distributed per-fragment scans skip repeated global segment evaluation. Set to `-1` for no fanout limit. |
+
+```python
+df = spark.read \
+    .option("use_scalar_index", "true") \
+    .option("scalar_index_max_segment_fragments", "32") \
+    .table("lance.default.events")
+```
+
+See [Performance Tuning - Scalar Index Fanout in Per-Fragment Scans](performance.md#scalar-index-fanout-in-per-fragment-scans) for details.
+
 ## Memory Configuration
 
 Lance Spark uses Arrow for data transfer between native code and Spark, and maintains caches for improved performance.
