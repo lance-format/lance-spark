@@ -859,5 +859,9 @@ df.writeTo("lance.ns.users") \
     .create()
 ```
 
+A `file_format_version` write option, such as `.option("file_format_version", "2.1")`, overrides
+the table's version for the create. If it is below `2.2` while the blob columns are blob v2, the
+create is rejected before any data is written.
+
 Setting only `file_format_version` does not enable blob encoding. Without
 `<column>.lance.encoding = blob`, the column is written as plain `BINARY`.
