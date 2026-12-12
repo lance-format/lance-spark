@@ -41,6 +41,8 @@ import org.apache.arrow.vector.complex.LargeListVector;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.MapVector;
 import org.apache.arrow.vector.complex.StructVector;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.Decimal;
 import org.apache.spark.sql.types.StructField;
@@ -101,7 +103,9 @@ public class LanceArrowColumnVector extends ColumnVector {
       fixedSizeBinaryAccessor = new FixedSizeBinaryAccessor((FixedSizeBinaryVector) vector);
     } else if (vector instanceof FixedSizeListVector) {
       fixedSizeListAccessor = new FixedSizeListAccessor((FixedSizeListVector) vector);
-    } else if (vector instanceof StructVector && BlobUtils.isBlobV2SparkField(sparkField)) {
+    } else if (vector instanceof StructVector
+        && (BlobUtils.isBlobV2SparkField(sparkField)
+            || BlobUtils.isBlobV2DescriptorArrowField(vector.getField()))) {
       structAccessor = new LanceStructAccessor((StructVector) vector);
     } else if (vector instanceof StructVector && BlobUtils.isBlobArrowField(vector.getField())) {
       blobStructAccessor = new BlobStructAccessor((StructVector) vector);
@@ -575,6 +579,16 @@ public class LanceArrowColumnVector extends ColumnVector {
   }
 
   private static DataType computeDataType(ValueVector vector) {
+    // Lance returns blob v2 values at any depth as descriptors, not binary.
+    if (BlobUtils.isBlobV2DescriptorArrowField(vector.getField())) {
+      return BlobUtils.BLOB_DESCRIPTOR_STRUCT;
+    }
+    if (vector instanceof ListVector || vector instanceof LargeListVector) {
+      Field element = vector.getField().getChildren().get(0);
+      if (BlobUtils.isBlobV2DescriptorArrowField(element)) {
+        return new ArrayType(BlobUtils.BLOB_DESCRIPTOR_STRUCT, element.isNullable());
+      }
+    }
     return LanceArrowUtils.fromArrowField(vector.getField());
   }
 
