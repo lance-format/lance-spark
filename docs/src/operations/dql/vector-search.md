@@ -86,6 +86,15 @@ with a `filter` fails during planning instead of silently changing the result. `
 `upper_bound` are not supported either. Disable distributed execution to run any of these through
 the namespace.
 
+## Caching search results
+
+On Spark 4.1, cached search results can still return old rows after the source
+table changes, even if you refresh the source table.
+
+- For a search view cached with `CACHE TABLE`, run `REFRESH TABLE view_name` to
+  recompute the results on the next query.
+- For a search DataFrame cached with `cache()`, call `unpersist()` and rerun the search.
+
 ## Validation
 
 The Docker integration suite covers `VECTOR_SEARCH` against the directory namespace and a REST namespace backed by a directory namespace. The `Spark Search Docker` GitHub Actions workflow runs both backends for pull requests.
