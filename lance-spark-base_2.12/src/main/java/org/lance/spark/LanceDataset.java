@@ -231,6 +231,9 @@ public class LanceDataset
   /** The table's scheme, loaded on first use; a plain table has {@link ClusteringScheme#NONE}. */
   private ClusteringScheme clusteringScheme;
 
+  /** The name of the provider the scheme comes from; null for a plain table. */
+  private String clusteringSchemeProvider;
+
   /**
    * Creates a Lance dataset.
    *
@@ -329,15 +332,19 @@ public class LanceDataset
     if (clusteringScheme == null) {
       // Kept only once loaded: a failed load fails this call again, not later writes silently.
       ClusteringScheme loaded = ClusteringScheme.NONE;
+      String provider = null;
       if (stagedCommit == null) {
         try (Dataset dataset =
             Utils.openDatasetBuilder(readOptions)
                 .initialStorageOptions(initialStorageOptions)
                 .runtimeNamespace(namespaceImpl, namespaceProperties, readOptions.getTableId())
                 .build()) {
-          loaded = ClusteringSchemes.load(tableContext(), dataset);
+          ClusteringSchemes.Resolved resolved = ClusteringSchemes.resolve(tableContext(), dataset);
+          loaded = resolved.scheme();
+          provider = resolved.providerName();
         }
       }
+      clusteringSchemeProvider = provider;
       clusteringScheme = loaded;
     }
     return clusteringScheme;
@@ -460,10 +467,7 @@ public class LanceDataset
       partitionKeys = new Transform[0];
     }
     if (partitionKeys.length > 0) {
-      // Only the built-in provider loads an existing table; see ClusteringSchemes#load.
-      props.put(
-          LanceSparkCatalogConfig.TABLE_OPT_CLUSTERING_SCHEME,
-          ClusteringSchemes.defaultProvider().name());
+      props.put(LanceSparkCatalogConfig.TABLE_OPT_CLUSTERING_SCHEME, clusteringSchemeProvider);
       props.put(ClusteringKeys.PARTITION_BY, ClusteringKeys.render(partitionKeys));
     }
     return props;

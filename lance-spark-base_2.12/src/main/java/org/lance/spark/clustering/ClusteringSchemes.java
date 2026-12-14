@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.ServiceLoader;
 
 /** The clustering scheme providers available to lance-spark. */
@@ -67,12 +68,46 @@ public final class ClusteringSchemes {
     return found;
   }
 
-  /**
-   * Returns the scheme of an existing table, as the built-in provider loads it: a table with a
-   * MemWAL sharding spec has the sharding scheme, any other is plain.
-   */
+  /** Returns the scheme of an existing table; see {@link #resolve}. */
   public static ClusteringScheme load(TableContext table, Dataset snapshot) {
-    return DEFAULT.load(table, snapshot).orElse(ClusteringScheme.NONE);
+    return resolve(table, snapshot).scheme();
+  }
+
+  /**
+   * Returns how an existing table is organized: by the first installed provider whose {@code load}
+   * returns a scheme for it, else by the built-in provider (a table with a MemWAL sharding spec),
+   * else as a plain table.
+   */
+  public static Resolved resolve(TableContext table, Dataset snapshot) {
+    for (ClusteringSchemeProvider provider : installed()) {
+      Optional<ClusteringScheme> scheme = provider.load(table, snapshot);
+      if (scheme.isPresent()) {
+        return new Resolved(provider.name(), scheme.get());
+      }
+    }
+    return DEFAULT
+        .load(table, snapshot)
+        .map(scheme -> new Resolved(DEFAULT.name(), scheme))
+        .orElse(new Resolved(null, ClusteringScheme.NONE));
+  }
+
+  /** The scheme of a table and the name of the provider it comes from; null for a plain table. */
+  public static final class Resolved {
+    private final String providerName;
+    private final ClusteringScheme scheme;
+
+    private Resolved(String providerName, ClusteringScheme scheme) {
+      this.providerName = providerName;
+      this.scheme = scheme;
+    }
+
+    public String providerName() {
+      return providerName;
+    }
+
+    public ClusteringScheme scheme() {
+      return scheme;
+    }
   }
 
   /**

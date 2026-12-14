@@ -38,8 +38,9 @@ public interface ClusteringSchemeProvider {
       StructType schema, Transform[] partitioning, Map<String, String> properties);
 
   /**
-   * Returns the scheme of an existing table, or empty when this provider does not organize it. The
-   * snapshot is borrowed and stays open.
+   * Returns the scheme of an existing table, or empty when this provider does not organize it. It
+   * is asked whenever lance-spark opens a table, so it should be cheap. The snapshot is borrowed
+   * and stays open.
    */
   Optional<ClusteringScheme> load(TableContext table, Dataset snapshot);
 }

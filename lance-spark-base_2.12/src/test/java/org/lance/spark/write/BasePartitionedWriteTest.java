@@ -299,6 +299,40 @@ public abstract class BasePartitionedWriteTest {
   }
 
   @Test
+  public void testNamedProviderKeepsOrganizingItsTable() {
+    String table = catalogName + ".default.owned_" + UUID.randomUUID().toString().replace("-", "");
+    String shufflePartitions = spark.conf().get("spark.sql.shuffle.partitions");
+    spark.conf().set("spark.sql.shuffle.partitions", "1");
+    try {
+      spark.sql(
+          "CREATE TABLE "
+              + table
+              + " USING lance PARTITIONED BY (region) TBLPROPERTIES ('clustering_scheme' = '"
+              + TestProvider.NAME
+              + "') AS SELECT * FROM VALUES (1, 'east'), (2, 'west') AS v(id, region)");
+      TestProvider.LOAD_CALLS.set(0);
+      // One task writes both regions; the provider's layout still gives each its own fragments.
+      spark.sql(
+          "INSERT INTO "
+              + table
+              + " SELECT CAST(id AS INT), IF(id % 2 = 0, 'east', 'west') FROM range(4, 8, 1, 1)");
+      assertTrue(TestProvider.LOAD_CALLS.get() > 0);
+      assertEquals(
+          0,
+          spark
+              .sql(
+                  "SELECT _fragid FROM "
+                      + table
+                      + " GROUP BY _fragid HAVING count(DISTINCT region) > 1")
+              .count());
+      assertEquals(TestProvider.NAME, shownProperties(table).get("clustering_scheme"));
+      assertEquals("region", shownProperties(table).get("partition_by"));
+    } finally {
+      spark.conf().set("spark.sql.shuffle.partitions", shufflePartitions);
+    }
+  }
+
+  @Test
   public void testPartitionKeysAreSetOnlyWhenATableIsCreated() {
     String table = catalogName + ".default.keys_" + UUID.randomUUID().toString().replace("-", "");
     spark.sql(

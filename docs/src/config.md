@@ -187,6 +187,30 @@ Because each task scores over the committed index segments it sees, enabling the
 change `_score` values and ranking on a query-capable namespace; see
 [Index coverage affects relevance scores](operations/dql/fts.md#index-coverage-affects-relevance-scores).
 
+## Clustering Scheme
+
+How a table's data is organized by its partition keys is decided by a clustering scheme provider.
+The built-in provider `org.lance.spark.sharding` turns one partition key into a MemWAL sharding
+spec. Other providers implement `org.lance.spark.clustering.ClusteringSchemeProvider` and are
+installed by listing them in `META-INF/services/org.lance.spark.clustering.ClusteringSchemeProvider`
+of a jar on the classpath, including jars added with `--jars` or `ADD JAR`.
+
+A statement that creates or replaces a table with keys uses the provider named by the table
+property `clustering_scheme`, else the catalog option `spark.sql.catalog.{name}.clustering_scheme`,
+else the session conf `spark.sql.lance.clustering.scheme`, else the built-in one. The table
+property `partition_by` is another way to write `PARTITIONED BY`:
+
+```sql
+CREATE TABLE t (id BIGINT, dt STRING) USING lance PARTITIONED BY (dt);
+CREATE TABLE t (id BIGINT, dt STRING) USING lance TBLPROPERTIES ('partition_by' = 'dt');
+```
+
+An existing table is organized by the first installed provider that recognizes it, else by the
+built-in one when it has a MemWAL sharding spec, else it is a plain table.
+`clustering_scheme` and `partition_by` can only be given when a table is created or replaced; they
+are not stored as table properties, and `SHOW TBLPROPERTIES` and `SHOW CREATE TABLE` show the
+table's provider and keys under these names.
+
 ## Cache Backends
 
 Each Spark catalog owns an isolated Lance `Session`. Select registered native cache backends for

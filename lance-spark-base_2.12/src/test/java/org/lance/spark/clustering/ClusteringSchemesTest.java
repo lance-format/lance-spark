@@ -14,6 +14,7 @@
 package org.lance.spark.clustering;
 
 import org.lance.Dataset;
+import org.lance.operation.UpdateConfig;
 import org.lance.spark.LanceSparkWriteOptions;
 
 import org.apache.spark.sql.catalyst.InternalRow;
@@ -34,8 +35,10 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -69,7 +72,10 @@ public class ClusteringSchemesTest {
     }
   }
 
-  /** Registered in the test {@code META-INF/services}. It lays out writes by its first key. */
+  /**
+   * Registered in the test {@code META-INF/services}. It lays out writes by its first key, and
+   * marks the tables it creates with that key's column in their config so that it loads them.
+   */
   public static class TestProvider implements ClusteringSchemeProvider {
     public static final String NAME = "org.lance.spark.clustering.test";
 
@@ -78,6 +84,12 @@ public class ClusteringSchemesTest {
 
     /** Whether a definition of this provider has been registered on a table. */
     public static volatile boolean registered;
+
+    /** The config entry that marks its tables, holding the key column. */
+    public static final String KEY_COLUMN = "test.clustering.key_column";
+
+    /** How many times {@link #load} has been asked about a table. */
+    public static final AtomicInteger LOAD_CALLS = new AtomicInteger();
 
     @Override
     public String name() {
@@ -93,7 +105,9 @@ public class ClusteringSchemesTest {
 
     @Override
     public Optional<ClusteringScheme> load(TableContext table, Dataset snapshot) {
-      return Optional.empty();
+      LOAD_CALLS.incrementAndGet();
+      String column = snapshot.getConfig().get(KEY_COLUMN);
+      return column == null ? Optional.empty() : Optional.of(new Scheme(column));
     }
   }
 
@@ -114,23 +128,55 @@ public class ClusteringSchemesTest {
       this.keys = keys;
     }
 
-    /** Sorted by the first key's column, with a new fragment for each of its values. */
     @Override
     public WriteLayout layoutForWrite(StructType writeSchema, Map<String, String> writeOptions) {
-      NamedReference column = keys[0].references()[0];
-      return new WriteLayout(
-          new Expression[] {column},
-          new SortOrder[] {Expressions.sort(column, SortDirection.ASCENDING)},
-          true,
-          0L,
-          new ColumnKey(column.fieldNames()[0]));
+      return layoutBy(keys[0].references()[0]);
     }
 
     @Override
     public Dataset register(TableContext table, Dataset current) {
       TestProvider.registered = true;
-      return current;
+      String column = keys[0].references()[0].fieldNames()[0];
+      return table.commit(
+          current,
+          UpdateConfig.builder()
+              .upsertValues(Collections.singletonMap(TestProvider.KEY_COLUMN, column))
+              .build());
     }
+  }
+
+  private static final class Scheme implements ClusteringScheme {
+    private final String column;
+
+    Scheme(String column) {
+      this.column = column;
+    }
+
+    @Override
+    public Transform[] partitionKeys() {
+      return new Transform[] {Expressions.identity(column)};
+    }
+
+    @Override
+    public WriteLayout layoutForWrite(
+        StructType writeSchema, WriteKind kind, Map<String, String> writeOptions) {
+      return kind == WriteKind.INSERT ? layoutBy(Expressions.column(column)) : null;
+    }
+
+    @Override
+    public FragmentPartitions fragmentPartitions(Dataset snapshot) {
+      return new FragmentPartitions(Collections.emptyList());
+    }
+  }
+
+  /** Sorted by {@code column}, with a new fragment for each of its values. */
+  private static WriteLayout layoutBy(NamedReference column) {
+    return new WriteLayout(
+        new Expression[] {column},
+        new SortOrder[] {Expressions.sort(column, SortDirection.ASCENDING)},
+        true,
+        0L,
+        new ColumnKey(column.fieldNames()[0]));
   }
 
   private static final class ColumnKey implements FragmentKeyFunction {
