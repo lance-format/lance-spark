@@ -15,7 +15,9 @@ package org.lance.spark.write;
 
 import org.lance.Dataset;
 import org.lance.spark.LanceRuntime;
+import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.TestUtils;
+import org.lance.spark.clustering.TableContext;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -44,6 +46,10 @@ public class StagedCommitTest {
               new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null),
               new Field("name", FieldType.nullable(ArrowType.Utf8.INSTANCE), null)));
 
+  private static TableContext table(String datasetUri) {
+    return new TableContext(LanceSparkReadOptions.from(datasetUri), null, null, null, false);
+  }
+
   private String createDataset(String name) {
     String datasetUri = TestUtils.getDatasetUri(tempDir.toString(), name);
     try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
@@ -61,7 +67,7 @@ public class StagedCommitTest {
             ARROW_SCHEMA,
             datasetUri,
             StagedCommitOptions.pathBased(Collections.emptyMap(), false, null));
-    commit.commit();
+    commit.commit(table(datasetUri));
     try (Dataset dataset =
         Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build()) {
       assertEquals(0, dataset.countRows());
@@ -77,7 +83,7 @@ public class StagedCommitTest {
             dataset,
             ARROW_SCHEMA,
             StagedCommitOptions.pathBased(Collections.emptyMap(), false, null));
-    commit.commit();
+    commit.commit(table(datasetUri));
     try (Dataset reopened =
         Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build()) {
       assertEquals(0, reopened.countRows());
@@ -177,7 +183,7 @@ public class StagedCommitTest {
             ARROW_SCHEMA,
             datasetUri,
             StagedCommitOptions.pathBased(Collections.emptyMap(), false, "2.1"));
-    commit.commit();
+    commit.commit(table(datasetUri));
     try (Dataset dataset =
         Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build()) {
       assertEquals("2.1", dataset.getLanceFileFormatVersion());
@@ -194,7 +200,7 @@ public class StagedCommitTest {
             datasetUri,
             StagedCommitOptions.pathBased(Collections.emptyMap(), false, "2.0"));
     commit.setFileFormatVersion("2.1");
-    commit.commit();
+    commit.commit(table(datasetUri));
     try (Dataset dataset =
         Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build()) {
       assertEquals("2.1", dataset.getLanceFileFormatVersion());

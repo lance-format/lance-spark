@@ -11,13 +11,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.lance.spark.write;
+package org.lance.spark.sharding;
 
 import org.lance.memwal.ShardingEvaluator;
 import org.lance.memwal.ShardingSpec;
 import org.lance.schema.LanceSchema;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
+import org.lance.spark.clustering.FragmentKeyFunction;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.FieldVector;
@@ -36,7 +37,7 @@ import java.util.Arrays;
 import java.util.List;
 
 /** Buffers Spark rows into Arrow batches and evaluates MemWAL sharding keys natively. */
-final class ShardingBatchKeyEvaluator implements AutoCloseable {
+final class ShardingBatchKeyEvaluator implements FragmentKeyFunction.Evaluator {
   private final StructType sparkSchema;
   private final Schema arrowSchema;
   private final ShardingBinding binding;
@@ -61,7 +62,8 @@ final class ShardingBatchKeyEvaluator implements AutoCloseable {
     allocateBatch();
   }
 
-  void write(InternalRow row, RowConsumer consumer) throws IOException {
+  @Override
+  public void write(InternalRow row, FragmentKeyFunction.RowConsumer consumer) throws IOException {
     InternalRow copied = row.copy();
     pendingRows.add(copied);
     arrowWriter.write(copied);
@@ -71,7 +73,8 @@ final class ShardingBatchKeyEvaluator implements AutoCloseable {
     }
   }
 
-  void flush(RowConsumer consumer) throws IOException {
+  @Override
+  public void flush(FragmentKeyFunction.RowConsumer consumer) throws IOException {
     if (pendingRows.isEmpty()) {
       return;
     }
@@ -158,10 +161,6 @@ final class ShardingBatchKeyEvaluator implements AutoCloseable {
   public void close() {
     closeBatch();
     allocator.close();
-  }
-
-  interface RowConsumer {
-    void accept(InternalRow row, Object key) throws IOException;
   }
 
   static final class ShardingBinding {

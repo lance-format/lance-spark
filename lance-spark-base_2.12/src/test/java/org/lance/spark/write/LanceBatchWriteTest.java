@@ -21,8 +21,10 @@ import org.lance.WriteParams.WriteMode;
 import org.lance.fragment.DataFile;
 import org.lance.schema.LanceField;
 import org.lance.spark.LanceRuntime;
+import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.LanceSparkWriteOptions;
 import org.lance.spark.TestUtils;
+import org.lance.spark.clustering.TableContext;
 
 import org.apache.arrow.dataset.scanner.Scanner;
 import org.apache.arrow.memory.BufferAllocator;
@@ -507,7 +509,7 @@ public class LanceBatchWriteTest {
             LanceBatchWrite.taskCommit(
                 writeFragments(allocator, datasetUri, schema, WriteMode.OVERWRITE, 100, 25))
           });
-      stagedCommit.commit();
+      stagedCommit.commit(table(datasetUri));
 
       assertEquals(expectedRows(100, 25), readRows(allocator, datasetUri));
     }
@@ -541,7 +543,7 @@ public class LanceBatchWriteTest {
             LanceBatchWrite.taskCommit(
                 writeFragments(allocator, datasetUri, schema, WriteMode.OVERWRITE, 0, 25))
           });
-      stagedCommit.commit();
+      stagedCommit.commit(table(datasetUri));
 
       assertEquals(expectedRows(0, 25), readRows(allocator, datasetUri));
     }
@@ -655,7 +657,7 @@ public class LanceBatchWriteTest {
       List<FragmentMetadata> fragments = writeFragments(allocator, spec, schema, 0, 25);
       assertFileFormatVersion("2.1", fragments);
       batchWrite.commit(new WriterCommitMessage[] {LanceBatchWrite.taskCommit(fragments)});
-      stagedCommit.commit();
+      stagedCommit.commit(table(datasetUri));
 
       assertEquals(expectedRows(0, 25), readRows(allocator, datasetUri));
       try (Dataset dataset = Dataset.open().uri(datasetUri).allocator(allocator).build()) {
@@ -799,6 +801,10 @@ public class LanceBatchWriteTest {
     return rows;
   }
 
+  private static TableContext table(String datasetUri) {
+    return new TableContext(LanceSparkReadOptions.from(datasetUri), null, null, null, false);
+  }
+
   /** Reads the table as {@code a -> c}; a column with mismatched field ids reads back as null. */
   private static Map<Integer, Integer> readRows(BufferAllocator allocator, String datasetUri)
       throws Exception {
@@ -889,7 +895,7 @@ public class LanceBatchWriteTest {
     assertEquals("AKIA-from-namespace", stagedCommit.getStorageOptions().get("access_key_id"));
 
     // The merged options must not break the subsequent commit.
-    stagedCommit.commit();
+    stagedCommit.commit(table(datasetUri));
     try (Dataset dataset =
         Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build()) {
       assertEquals(0, dataset.countRows());

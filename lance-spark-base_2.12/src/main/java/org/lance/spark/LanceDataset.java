@@ -14,7 +14,13 @@
 package org.lance.spark;
 
 import org.lance.Dataset;
-import org.lance.memwal.ShardingSpec;
+import org.lance.spark.clustering.ClusteringDefinition;
+import org.lance.spark.clustering.ClusteringKeys;
+import org.lance.spark.clustering.ClusteringScheme;
+import org.lance.spark.clustering.ClusteringSchemes;
+import org.lance.spark.clustering.TableContext;
+import org.lance.spark.clustering.WriteKind;
+import org.lance.spark.clustering.WriteLayout;
 import org.lance.spark.internal.TransactionPropertiesWriteTable;
 import org.lance.spark.read.LanceScanBuilder;
 import org.lance.spark.utils.BlobSourceContext;
@@ -35,6 +41,7 @@ import org.apache.spark.sql.connector.catalog.SupportsMetadataColumns;
 import org.apache.spark.sql.connector.catalog.SupportsRead;
 import org.apache.spark.sql.connector.catalog.Table;
 import org.apache.spark.sql.connector.catalog.TableCapability;
+import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.connector.read.ScanBuilder;
 import org.apache.spark.sql.connector.write.LogicalWriteInfo;
 import org.apache.spark.sql.connector.write.WriteBuilder;
@@ -218,8 +225,11 @@ public class LanceDataset
   /** Table properties from the Lance dataset config, exposed via {@link #properties()}. */
   private final Map<String, String> tableProperties;
 
-  /** In-memory sharding spec for newly staged tables before MemWAL metadata can be read. */
-  private final ShardingSpec shardingSpec;
+  /** The definition of a table this statement creates or replaces; null for any other table. */
+  private final ClusteringDefinition clusteringDefinition;
+
+  /** The table's scheme, loaded on first use; a plain table has {@link ClusteringScheme#NONE}. */
+  private ClusteringScheme clusteringScheme;
 
   /**
    * Creates a Lance dataset.
@@ -265,7 +275,7 @@ public class LanceDataset
    * @param stagedCommit the eagerly created staged commit, or null for non-staged tables
    * @param fileFormatVersion the file format version for writes, or null to use default
    * @param tableProperties table properties from Lance dataset config
-   * @param shardingSpec in-memory sharding spec for newly staged tables
+   * @param clusteringDefinition the definition of a table this statement creates or replaces
    */
   public LanceDataset(
       LanceSparkReadOptions readOptions,
@@ -277,7 +287,7 @@ public class LanceDataset
       StagedCommit stagedCommit,
       String fileFormatVersion,
       Map<String, String> tableProperties,
-      ShardingSpec shardingSpec) {
+      ClusteringDefinition clusteringDefinition) {
     this.readOptions = readOptions;
     this.sparkSchema = sparkSchema;
     this.initialStorageOptions = initialStorageOptions;
@@ -287,7 +297,7 @@ public class LanceDataset
     this.stagedCommit = stagedCommit;
     this.fileFormatVersion = fileFormatVersion;
     this.tableProperties = Collections.unmodifiableMap(new HashMap<>(tableProperties));
-    this.shardingSpec = shardingSpec;
+    this.clusteringDefinition = clusteringDefinition;
   }
 
   public LanceSparkReadOptions readOptions() {
@@ -314,6 +324,40 @@ public class LanceDataset
     return fileFormatVersion;
   }
 
+  /** The scheme at the loaded version; NONE for a plain table or one being created or replaced. */
+  synchronized ClusteringScheme clusteringScheme() {
+    if (clusteringScheme == null) {
+      // Kept only once loaded: a failed load fails this call again, not later writes silently.
+      ClusteringScheme loaded = ClusteringScheme.NONE;
+      if (stagedCommit == null) {
+        try (Dataset dataset =
+            Utils.openDatasetBuilder(readOptions)
+                .initialStorageOptions(initialStorageOptions)
+                .runtimeNamespace(namespaceImpl, namespaceProperties, readOptions.getTableId())
+                .build()) {
+          loaded = ClusteringSchemes.load(tableContext(), dataset);
+        }
+      }
+      clusteringScheme = loaded;
+    }
+    return clusteringScheme;
+  }
+
+  /** Layout of an INSERT: by the definition of a new table, else by the table's scheme. */
+  private WriteLayout insertLayout(StructType writeSchema, Map<String, String> writeOptions) {
+    WriteLayout layout =
+        clusteringDefinition != null
+            ? clusteringDefinition.layoutForWrite(writeSchema, writeOptions)
+            : clusteringScheme().layoutForWrite(writeSchema, WriteKind.INSERT, writeOptions);
+    return layout != null ? layout : WriteLayout.defaultFor(WriteKind.INSERT);
+  }
+
+  /** This table, for the clustering scheme provider that organizes it. */
+  TableContext tableContext() {
+    return new TableContext(
+        readOptions, initialStorageOptions, namespaceImpl, namespaceProperties, managedVersioning);
+  }
+
   @Override
   public ScanBuilder newScanBuilder(CaseInsensitiveStringMap scanMap) {
     LanceSparkReadOptions scanOptions = mergeScanOptions(scanMap);
@@ -335,7 +379,7 @@ public class LanceDataset
         initialStorageOptions,
         namespaceImpl,
         namespaceProperties,
-        shardingSpec);
+        managedVersioning);
   }
 
   private LanceSparkReadOptions mergeScanOptions(CaseInsensitiveStringMap scanMap) {
@@ -397,8 +441,36 @@ public class LanceDataset
     return BlobUtils.applyBlobV2DescriptorSchema(sparkSchema);
   }
 
+  /**
+   * The table's properties, with the keys it is organized by as {@code clustering_scheme} and
+   * {@code partition_by}. These come from the table's clustering scheme; config entries of the same
+   * names are not shown.
+   */
   @Override
   public Map<String, String> properties() {
+    Map<String, String> props = configProperties();
+    props.remove(LanceSparkCatalogConfig.TABLE_OPT_CLUSTERING_SCHEME);
+    props.remove(ClusteringKeys.PARTITION_BY);
+    Transform[] partitionKeys;
+    try {
+      partitionKeys = clusteringScheme().partitionKeys();
+    } catch (RuntimeException e) {
+      // A key Spark cannot express, as another Lance client may write, is not shown.
+      LOG.warn("Cannot show the partition keys of {}", readOptions.getDatasetUri(), e);
+      partitionKeys = new Transform[0];
+    }
+    if (partitionKeys.length > 0) {
+      // Only the built-in provider loads an existing table; see ClusteringSchemes#load.
+      props.put(
+          LanceSparkCatalogConfig.TABLE_OPT_CLUSTERING_SCHEME,
+          ClusteringSchemes.defaultProvider().name());
+      props.put(ClusteringKeys.PARTITION_BY, ClusteringKeys.render(partitionKeys));
+    }
+    return props;
+  }
+
+  /** The properties without the keys, which {@link #properties()} opens the table to add. */
+  public Map<String, String> configProperties() {
     // Spark's DescribeTableExec iterates TABLE_RESERVED_PROPERTIES and emits a capitalized row for
     // each key present here (e.g. "location" -> col_name "Location"). Without this entry the
     // physical URI is invisible to DESCRIBE EXTENDED and to any tooling that relies on it.
@@ -525,7 +597,7 @@ public class LanceDataset
             namespaceProperties,
             readOptions.getTableId(),
             managedVersioning,
-            shardingSpec,
+            insertLayout(sparkSchema, writeOptions.getStorageOptions()),
             blobSourceContexts);
 
     if (stagedCommit != null) {
@@ -601,7 +673,7 @@ public class LanceDataset
     }
 
     try {
-      stagedCommit.commit();
+      stagedCommit.commit(tableContext());
     } finally {
       stagedCommit.close();
     }

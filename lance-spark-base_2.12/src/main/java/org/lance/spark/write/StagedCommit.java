@@ -17,14 +17,14 @@ import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.FragmentMetadata;
 import org.lance.Transaction;
-import org.lance.memwal.ShardingSpec;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.model.DeregisterTableRequest;
 import org.lance.operation.Operation;
 import org.lance.operation.Overwrite;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.TransactionProperties;
-import org.lance.spark.sharding.SparkLanceShardingUtils;
+import org.lance.spark.clustering.ClusteringDefinition;
+import org.lance.spark.clustering.TableContext;
 import org.lance.spark.utils.FileFormatVersionResolver;
 
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -65,7 +65,7 @@ public class StagedCommit {
 
   private List<FragmentMetadata> fragments;
   private Schema schema;
-  private ShardingSpec shardingSpec;
+  private ClusteringDefinition clusteringDefinition;
 
   /** Dataset for existing tables. Empty for new tables (staged create). */
   private final Optional<Dataset> dataset;
@@ -130,8 +130,9 @@ public class StagedCommit {
     this.fileFormatVersion = fileFormatVersion;
   }
 
-  public void setShardingSpec(ShardingSpec shardingSpec) {
-    this.shardingSpec = shardingSpec;
+  /** Sets the definition to register once the table is committed; null when it has none. */
+  public void setClusteringDefinition(ClusteringDefinition clusteringDefinition) {
+    this.clusteringDefinition = clusteringDefinition;
   }
 
   /**
@@ -169,16 +170,19 @@ public class StagedCommit {
     return FileFormatVersionResolver.resolveForDataFiles(schema, existingDatasetFileFormatVersion);
   }
 
-  /** Performs the actual commit using the stored dataset and fragments. */
-  public void commit() {
+  /**
+   * Performs the actual commit using the stored dataset and fragments, then registers the
+   * clustering definition on {@code table}.
+   */
+  public void commit(final TableContext table) {
     if (dataset.isEmpty()) {
-      commitNewTable();
+      commitNewTable(table);
     } else {
-      commitExistingTable();
+      commitExistingTable(table);
     }
   }
 
-  private void commitNewTable() {
+  private void commitNewTable(final TableContext table) {
     final Overwrite operation = Overwrite.builder().fragments(fragments).schema(schema).build();
     final CommitBuilder builder =
         new CommitBuilder(datasetUri, LanceRuntime.allocator()).writeParams(storageOptions);
@@ -195,11 +199,11 @@ public class StagedCommit {
                 .transactionProperties(transactionProperties)
                 .build();
         Dataset committed = builder.execute(txn)) {
-      SparkLanceShardingUtils.initializeMemWal(committed, shardingSpec);
+      registerClusteringDefinition(table, committed);
     }
   }
 
-  private void commitExistingTable() {
+  private void commitExistingTable(final TableContext table) {
     final Dataset ds = dataset.get();
     final String uri = ds.uri();
     final long version = ds.version();
@@ -214,7 +218,16 @@ public class StagedCommit {
     }
     applyManagedVersioning(builder);
     try (Dataset committed = commitOperation(builder, version, operation, transactionProperties)) {
-      SparkLanceShardingUtils.initializeMemWal(committed, shardingSpec);
+      registerClusteringDefinition(table, committed);
+    }
+  }
+
+  private void registerClusteringDefinition(final TableContext table, final Dataset committed) {
+    if (clusteringDefinition != null) {
+      final Dataset registered = clusteringDefinition.register(table, committed);
+      if (registered != committed) {
+        registered.close();
+      }
     }
   }
 

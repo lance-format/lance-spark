@@ -17,9 +17,13 @@ import org.lance.Dataset;
 import org.lance.WriteParams;
 import org.lance.memwal.InitializeMemWalParams;
 import org.lance.namespace.LanceNamespace;
+import org.lance.spark.LanceDataset;
 import org.lance.spark.LanceRef;
+import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.LanceSparkWriteOptions;
 import org.lance.spark.TestUtils;
+import org.lance.spark.clustering.WriteKind;
+import org.lance.spark.clustering.WriteLayout;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -31,8 +35,10 @@ import org.apache.spark.sql.connector.distributions.ClusteredDistribution;
 import org.apache.spark.sql.connector.distributions.Distribution;
 import org.apache.spark.sql.connector.expressions.SortOrder;
 import org.apache.spark.sql.connector.write.BatchWrite;
+import org.apache.spark.sql.connector.write.LogicalWriteInfo;
 import org.apache.spark.sql.connector.write.Write;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 import org.apache.spark.sql.util.LanceArrowUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
@@ -85,7 +91,7 @@ public class SparkWriteTest {
         Collections.emptyMap(),
         Arrays.asList("default", "test_table"),
         false,
-        null,
+        WriteLayout.defaultFor(WriteKind.INSERT),
         Collections.emptyMap());
   }
 
@@ -127,7 +133,7 @@ public class SparkWriteTest {
             Collections.emptyMap(),
             null,
             false,
-            null,
+            WriteLayout.defaultFor(WriteKind.INSERT),
             Collections.emptyMap());
     assertSame(builder, builder.truncate());
     BatchWrite batchWrite = builder.build().toBatch();
@@ -169,7 +175,7 @@ public class SparkWriteTest {
             Collections.emptyMap(),
             null,
             false,
-            null,
+            WriteLayout.defaultFor(WriteKind.INSERT),
             Collections.emptyMap());
     builder.truncate();
     SparkWrite sparkWrite = (SparkWrite) builder.build();
@@ -204,20 +210,35 @@ public class SparkWriteTest {
 
   // --- requiredDistribution / requiredOrdering tests ---
 
+  /** The write of an INSERT into the table, built as Spark builds it: by the table. */
   private SparkWrite createWrite(String datasetUri) {
-    LanceSparkWriteOptions writeOptions = LanceSparkWriteOptions.from(datasetUri);
-    SparkWrite.SparkWriteBuilder builder =
-        new SparkWrite.SparkWriteBuilder(
+    LanceDataset table =
+        new LanceDataset(
+            LanceSparkReadOptions.from(datasetUri),
             SPARK_SCHEMA,
-            writeOptions,
             Collections.emptyMap(),
             null,
             Collections.emptyMap(),
-            Arrays.asList("default", "test_table"),
             false,
-            null,
-            Collections.emptyMap());
-    return (SparkWrite) builder.build();
+            null);
+    LogicalWriteInfo info =
+        new LogicalWriteInfo() {
+          @Override
+          public String queryId() {
+            return "test-query";
+          }
+
+          @Override
+          public StructType schema() {
+            return SPARK_SCHEMA;
+          }
+
+          @Override
+          public CaseInsensitiveStringMap options() {
+            return CaseInsensitiveStringMap.empty();
+          }
+        };
+    return (SparkWrite) table.newWriteBuilder(info).build();
   }
 
   @Test

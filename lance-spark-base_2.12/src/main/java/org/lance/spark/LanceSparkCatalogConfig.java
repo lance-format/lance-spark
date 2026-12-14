@@ -36,6 +36,7 @@ import java.util.Objects;
  * <ul>
  *   <li>{@code enable_stable_row_ids} - Enable stable row IDs and CDF support (default: false)
  *   <li>{@code file_format_version} - File format version for new tables
+ *   <li>{@code clustering_scheme} - Clustering scheme provider of new tables that are given keys
  * </ul>
  */
 public class LanceSparkCatalogConfig {
@@ -46,6 +47,9 @@ public class LanceSparkCatalogConfig {
   public static final String TABLE_OPT_ENABLE_STABLE_ROW_IDS = "enable_stable_row_ids";
 
   public static final String TABLE_OPT_FILE_FORMAT_VERSION = "file_format_version";
+
+  /** Provider of new keyed tables; a statement's TBLPROPERTIES may name its own. */
+  public static final String TABLE_OPT_CLUSTERING_SCHEME = "clustering_scheme";
 
   /** Catalog option selecting the registered index cache backend by URI. */
   public static final String CACHE_OPT_INDEX_BACKEND = "index_cache_backend";
@@ -107,6 +111,10 @@ public class LanceSparkCatalogConfig {
     if (fileFormatVersion != null) {
       tableOpts.put(TABLE_OPT_FILE_FORMAT_VERSION, fileFormatVersion);
     }
+    String clusteringScheme = catalogOptions.get(TABLE_OPT_CLUSTERING_SCHEME);
+    if (clusteringScheme != null) {
+      tableOpts.put(TABLE_OPT_CLUSTERING_SCHEME, clusteringScheme);
+    }
 
     return builder()
         .storageOptions(nativeOptions)
@@ -119,6 +127,7 @@ public class LanceSparkCatalogConfig {
   private static boolean isConnectorOption(String key) {
     return TABLE_OPT_ENABLE_STABLE_ROW_IDS.equals(key)
         || TABLE_OPT_FILE_FORMAT_VERSION.equals(key)
+        || TABLE_OPT_CLUSTERING_SCHEME.equals(key)
         || CACHE_OPT_INDEX_BACKEND.equals(key)
         || CACHE_OPT_METADATA_BACKEND.equals(key);
   }
@@ -183,6 +192,11 @@ public class LanceSparkCatalogConfig {
    */
   public String getFileFormatVersion() {
     return tableOptions.get(TABLE_OPT_FILE_FORMAT_VERSION);
+  }
+
+  /** Returns the provider name from catalog-level table options, or null if not specified. */
+  public String getClusteringScheme() {
+    return tableOptions.get(TABLE_OPT_CLUSTERING_SCHEME);
   }
 
   @Override

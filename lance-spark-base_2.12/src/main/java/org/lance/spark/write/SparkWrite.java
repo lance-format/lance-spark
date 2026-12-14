@@ -13,19 +13,14 @@
  */
 package org.lance.spark.write;
 
-import org.lance.Dataset;
 import org.lance.WriteParams;
-import org.lance.memwal.ShardingSpec;
-import org.lance.schema.LanceSchema;
 import org.lance.spark.LanceSparkWriteOptions;
-import org.lance.spark.sharding.SparkLanceShardingUtils;
+import org.lance.spark.clustering.WriteKind;
+import org.lance.spark.clustering.WriteLayout;
 import org.lance.spark.utils.BlobSourceContext;
-import org.lance.spark.utils.Utils;
 import org.lance.spark.write.metric.LanceWriteMetrics;
 
 import org.apache.spark.sql.connector.distributions.Distribution;
-import org.apache.spark.sql.connector.distributions.Distributions;
-import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.expressions.SortOrder;
 import org.apache.spark.sql.connector.metric.CustomMetric;
 import org.apache.spark.sql.connector.write.BatchWrite;
@@ -43,9 +38,9 @@ import java.util.Map;
 /**
  * Spark write implementation for Lance tables.
  *
- * <p>When a Lance sharding spec is configured, this write asks Spark to cluster input data by the
- * sharding columns before writing and rolls fragments on sharding-key boundaries. This keeps each
- * Lance fragment within one sharding key, which is the prerequisite for Storage-Partitioned Joins
+ * <p>When the table is partitioned, this write asks Spark to distribute and sort the input rows by
+ * the table's {@link WriteLayout} and rolls fragments where the layout's key changes. This keeps
+ * each Lance fragment within one partition, which is the prerequisite for Storage-Partitioned Joins
  * (SPJ) on the read path.
  */
 public class SparkWrite implements Write, RequiresDistributionAndOrdering {
@@ -72,10 +67,8 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
   private final List<String> tableId;
   private final boolean managedVersioning;
   private final StagedCommit stagedCommit;
-  private final ShardingSpec initialShardingSpec;
-  private ShardingSpec cachedShardingSpec;
-  private LanceSchema cachedLanceSchema;
-  private boolean cachedShardingSpecLoaded;
+
+  private final WriteLayout layout;
 
   /** Per-source blob credential/open contexts keyed by source dataset URI. */
   private final Map<String, BlobSourceContext> blobSourceContexts;
@@ -90,7 +83,7 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
       List<String> tableId,
       boolean managedVersioning,
       StagedCommit stagedCommit,
-      ShardingSpec initialShardingSpec,
+      WriteLayout layout,
       Map<String, BlobSourceContext> blobSourceContexts) {
     this.schema = schema;
     this.writeOptions = writeOptions;
@@ -101,52 +94,29 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
     this.tableId = tableId;
     this.managedVersioning = managedVersioning;
     this.stagedCommit = stagedCommit;
-    this.initialShardingSpec = initialShardingSpec;
+    this.layout = layout;
     this.blobSourceContexts =
         blobSourceContexts == null ? Collections.emptyMap() : blobSourceContexts;
   }
 
-  private ShardingSpec shardingSpec() {
-    if (!cachedShardingSpecLoaded) {
-      if (stagedCommit != null || !SparkLanceShardingUtils.isEmpty(initialShardingSpec)) {
-        cachedShardingSpec = initialShardingSpec;
-      } else {
-        try (Dataset dataset =
-            Utils.openDatasetBuilder(writeOptions)
-                .initialStorageOptions(initialStorageOptions)
-                .runtimeNamespace(namespaceImpl, namespaceProperties, tableId)
-                .build()) {
-          cachedLanceSchema = dataset.getLanceSchema();
-          cachedShardingSpec = SparkLanceShardingUtils.firstShardingSpec(dataset);
-        }
-      }
-      cachedShardingSpecLoaded = true;
-    }
-    return cachedShardingSpec;
-  }
-
   @Override
   public Distribution requiredDistribution() {
-    ShardingSpec spec = shardingSpec();
-    if (SparkLanceShardingUtils.isEmpty(spec)) {
-      return Distributions.unspecified();
-    }
-    NamedReference[] refs =
-        SparkLanceShardingUtils.fields(spec).stream()
-            .map(field -> SparkLanceShardingUtils.toClusteringRef(field, cachedLanceSchema))
-            .toArray(NamedReference[]::new);
-    return Distributions.clustered(refs);
+    return layout.distribution();
   }
 
   @Override
   public SortOrder[] requiredOrdering() {
-    ShardingSpec spec = shardingSpec();
-    if (SparkLanceShardingUtils.isEmpty(spec)) {
-      return new SortOrder[0];
-    }
-    return SparkLanceShardingUtils.fields(spec).stream()
-        .map(field -> SparkLanceShardingUtils.toSortOrder(field, cachedLanceSchema))
-        .toArray(SortOrder[]::new);
+    return layout.ordering();
+  }
+
+  @Override
+  public boolean distributionStrictlyRequired() {
+    return layout.distributionStrictlyRequired();
+  }
+
+  /** Not {@code @Override}: also compiled against Spark 3.4, which lacks this method. */
+  public long advisoryPartitionSizeInBytes() {
+    return layout.advisoryPartitionSizeInBytes();
   }
 
   @Override
@@ -156,7 +126,6 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
 
   @Override
   public BatchWrite toBatch() {
-    ShardingSpec spec = shardingSpec();
     return new LanceBatchWrite(
         schema,
         writeOptions,
@@ -167,7 +136,7 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
         tableId,
         managedVersioning,
         stagedCommit,
-        spec,
+        layout.keyFunction(),
         blobSourceContexts);
   }
 
@@ -195,9 +164,10 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
     private final Map<String, String> namespaceProperties;
     private final List<String> tableId;
     private final boolean managedVersioning;
-    private final ShardingSpec shardingSpec;
+    private final WriteLayout layout;
     private final Map<String, BlobSourceContext> blobSourceContexts;
 
+    /** Default INSERT layout without reading the table; clustered-table callers pass theirs. */
     public SparkWriteBuilder(
         StructType schema,
         LanceSparkWriteOptions writeOptions,
@@ -214,7 +184,7 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
           namespaceProperties,
           tableId,
           managedVersioning,
-          null,
+          WriteLayout.defaultFor(WriteKind.INSERT),
           Collections.emptyMap());
     }
 
@@ -226,7 +196,7 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
         Map<String, String> namespaceProperties,
         List<String> tableId,
         boolean managedVersioning,
-        ShardingSpec shardingSpec,
+        WriteLayout layout,
         Map<String, BlobSourceContext> blobSourceContexts) {
       this.schema = schema;
       this.writeOptions = writeOptions;
@@ -235,7 +205,7 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
       this.namespaceProperties = namespaceProperties;
       this.tableId = tableId;
       this.managedVersioning = managedVersioning;
-      this.shardingSpec = shardingSpec;
+      this.layout = layout;
       this.blobSourceContexts =
           blobSourceContexts == null ? Collections.emptyMap() : blobSourceContexts;
     }
@@ -261,7 +231,7 @@ public class SparkWrite implements Write, RequiresDistributionAndOrdering {
           tableId,
           managedVersioning,
           stagedCommit,
-          shardingSpec,
+          layout,
           blobSourceContexts);
     }
 
