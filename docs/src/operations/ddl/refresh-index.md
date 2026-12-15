@@ -161,9 +161,8 @@ rebuild is the fix there.
   `ngram`, `bloomfilter`, `rtree`, and `fts` (or `inverted`). A vector index cannot be created from
   Spark SQL either, so refreshing one is rejected and pointed at the Lance SDK rather than at
   `CREATE INDEX`, which could not build it.
-- **Full-Build Options**: `train`, `build_mode`, and `rows_per_range` are rejected. Range-mode
-  `btree` redistributes and sorts the whole table, which an incremental refresh does not do — use
-  `CREATE INDEX` to rebuild that way.
+- `REFRESH INDEX` rejects `train`, `build_mode`, and `rows_per_range`. Use `num_segments` to
+  control how many segments to build for the uncovered fragments.
 - **Method Options Are Not Inherited**: see [Index Method Options](#index-method-options).
 - **Indexes Created Before Coverage Tracking**: a segment that predates fragment coverage tracking
   has no fragment bitmap, so its coverage cannot be determined. `REFRESH INDEX` rejects such an
