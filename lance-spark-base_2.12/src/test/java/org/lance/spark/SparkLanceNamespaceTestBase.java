@@ -964,7 +964,7 @@ public abstract class SparkLanceNamespaceTestBase {
             () -> {
               catalog.alterTable(ident, TableChange.renameColumn(new String[] {"name"}, "renamed"));
             });
-    assertTrue(ex.getMessage().contains("Only ADD COLUMNS and SET/UNSET TBLPROPERTIES"));
+    assertTrue(ex.getMessage().contains("Unsupported table change type: RenameColumn"));
   }
 
   @Test
@@ -1038,6 +1038,11 @@ public abstract class SparkLanceNamespaceTestBase {
     assertThrows(
         UnsupportedOperationException.class,
         () -> catalog.alterTable(ident, valid, TableChange.setProperty("key", "value")));
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            catalog.alterTable(
+                ident, valid, TableChange.deleteColumn(new String[] {"data"}, false)));
     assertEquals(version, getLatestVersion(tableName).getId());
     assertArrayEquals(new String[] {"id", "data"}, spark.table(fullName).columns());
     assertFalse(getTableConfig(tableName).containsKey("key"));
