@@ -21,6 +21,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Tests for {@link LanceSparkCatalogConfig}. */
@@ -189,5 +190,15 @@ public class LanceSparkCatalogConfigTest {
     LanceSparkCatalogConfig config = LanceSparkCatalogConfig.from(catalogOptions);
 
     assertEquals("LEGACY", config.getFileFormatVersion());
+  }
+
+  @Test
+  public void testFromRejectsSamplingCatalogDefaults() {
+    IllegalArgumentException error =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> LanceSparkCatalogConfig.from(Map.of("sample_size", "1")));
+
+    assertTrue(error.getMessage().contains("per read"));
   }
 }

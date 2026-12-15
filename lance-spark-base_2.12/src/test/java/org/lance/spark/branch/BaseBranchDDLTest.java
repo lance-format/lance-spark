@@ -503,6 +503,31 @@ public abstract class BaseBranchDDLTest {
   }
 
   @Test
+  public void testExactSampleUsesPinnedBranchIdentifierWithoutVersionOption() throws Exception {
+    DatasetVersions versions = prepareDatasetWithHistory();
+    spark.sql(
+        String.format(
+            "alter table %s create branch audit as of version %d",
+            fullTable, versions.firstInsertVersion));
+
+    String branchTable = fullTable + ".branch_audit";
+    Dataset<Row> sampled =
+        spark.read().option("sample_size", "5").option("sample_seed", "42").table(branchTable);
+    Assertions.assertEquals(
+        Arrays.asList(0, 1, 2, 3, 4),
+        sampled.orderBy("id").collectAsList().stream()
+            .map(row -> row.getInt(0))
+            .collect(Collectors.toList()));
+
+    TableCatalog catalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);
+    LanceDataset table =
+        (LanceDataset)
+            catalog.loadTable(Identifier.of(new String[] {"default", tableName}, "branch_audit"));
+    Assertions.assertTrue(table.readOptions().getRef().getVersionNumber().isPresent());
+  }
+
+  @Test
   public void testExistingTableWinsOverBranchIdentifier() throws Exception {
     DatasetVersions versions = prepareDatasetWithHistory();
     spark.sql(
