@@ -125,9 +125,7 @@ case class RefreshIndexExec(
     Seq("build_mode", "rows_per_range").foreach { option =>
       args.find(_.name == option).foreach { _ =>
         throw new IllegalArgumentException(
-          s"$option is not supported for REFRESH INDEX: range mode redistributes and sorts the " +
-            "whole table, which an incremental refresh does not do. Use CREATE INDEX to rebuild " +
-            "with build_mode = 'range'.")
+          s"$option is not supported for REFRESH INDEX. Use num_segments to control build parallelism.")
       }
     }
     args.find(_.name == "num_segments").map(IndexUtils.parseNumSegments)

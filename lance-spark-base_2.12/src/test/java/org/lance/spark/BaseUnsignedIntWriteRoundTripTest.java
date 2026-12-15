@@ -287,18 +287,12 @@ public abstract class BaseUnsignedIntWriteRoundTripTest {
   }
 
   @Test
-  public void testRangeBTreeIndexOnUnsignedColumns() throws Exception {
+  public void testBTreeIndexOnUnsignedColumns() throws Exception {
     createUnsignedDataset(tempDir.resolve("uint_index.lance").toString());
     String table = "unsigned_ns.default.uint_index";
     for (String column : new String[] {"u8", "u32"}) {
       spark.sql(
-          "ALTER TABLE "
-              + table
-              + " CREATE INDEX "
-              + column
-              + "_idx USING btree ("
-              + column
-              + ") WITH (build_mode = 'range')");
+          "ALTER TABLE " + table + " CREATE INDEX " + column + "_idx USING btree (" + column + ")");
     }
 
     List<Row> expected = Collections.singletonList(RowFactory.create(1));
@@ -338,10 +332,7 @@ public abstract class BaseUnsignedIntWriteRoundTripTest {
         .mode(SaveMode.Append)
         .save(uint64Uri);
     String uint64Table = "unsigned_ns.default.uint64_index";
-    spark.sql(
-        "ALTER TABLE "
-            + uint64Table
-            + " CREATE INDEX u64_idx USING btree (u64) WITH (build_mode = 'range')");
+    spark.sql("ALTER TABLE " + uint64Table + " CREATE INDEX u64_idx USING btree (u64)");
     assertEquals(
         Collections.singletonList(RowFactory.create(2)),
         spark.sql("SELECT id FROM " + uint64Table + " WHERE u64 = 2").collectAsList());
