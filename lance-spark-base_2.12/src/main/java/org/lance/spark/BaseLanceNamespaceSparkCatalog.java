@@ -1094,6 +1094,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
             Optional.of(tableIdList),
             name);
 
+    Map<String, String> userProperties = copyUserTableProperties(properties);
     Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
     Map<String, String> merged =
         LanceRuntime.mergeStorageOptions(catalogConfig.getStorageOptions(), initialStorageOptions);
@@ -1105,7 +1106,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
                 namespace,
                 tableIdList,
                 managedVersioning)
-            .withTableProperties(copyUserTableProperties(properties));
+            .withTableProperties(userProperties);
     StagedCommit stagedCommit = StagedCommit.forNewTable(arrowSchema, location, commitOptions);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
@@ -1117,7 +1118,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
         managedVersioning,
         stagedCommit,
         fileFormatVersion,
-        copyUserTableProperties(properties),
+        userProperties,
         shardingSpec);
   }
 
@@ -1136,13 +1137,14 @@ public abstract class BaseLanceNamespaceSparkCatalog
         createReadOptions(
             datasetUri, catalogConfig, Optional.empty(), Optional.empty(), Optional.empty(), name);
 
+    Map<String, String> userProperties = copyUserTableProperties(properties);
     Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
     final StagedCommitOptions commitOptions =
         StagedCommitOptions.pathBased(
                 catalogConfig.getStorageOptions(),
                 catalogConfig.isEnableStableRowIds(properties),
                 fileFormatVersion)
-            .withTableProperties(copyUserTableProperties(properties));
+            .withTableProperties(userProperties);
     StagedCommit stagedCommit = StagedCommit.forNewTable(arrowSchema, datasetUri, commitOptions);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
@@ -1154,7 +1156,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
         false,
         stagedCommit,
         fileFormatVersion,
-        copyUserTableProperties(properties),
+        userProperties,
         shardingSpec);
   }
 
@@ -1176,8 +1178,9 @@ public abstract class BaseLanceNamespaceSparkCatalog
     boolean managedVersioning = Boolean.TRUE.equals(describeResponse.getManagedVersioning());
 
     Dataset ds = Utils.openDatasetBuilder(resolved.readOptions).build();
+    Map<String, String> userProperties = copyUserTableProperties(properties);
     Map<String, String> tableProperties = new HashMap<>(ds.getConfig());
-    tableProperties.putAll(copyUserTableProperties(properties));
+    tableProperties.putAll(userProperties);
     CreateTableSpec spec = resolveReplaceSpec(schema, properties, ds);
     StructType processedSchema = spec.schema();
     Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
@@ -1191,7 +1194,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
                 namespace,
                 resolved.tableIdList,
                 managedVersioning)
-            .withTableProperties(copyUserTableProperties(properties));
+            .withTableProperties(userProperties);
     StagedCommit stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
@@ -1227,8 +1230,9 @@ public abstract class BaseLanceNamespaceSparkCatalog
       throw new NoSuchTableException(ident);
     }
 
+    Map<String, String> userProperties = copyUserTableProperties(properties);
     Map<String, String> tableProperties = new HashMap<>(ds.getConfig());
-    tableProperties.putAll(copyUserTableProperties(properties));
+    tableProperties.putAll(userProperties);
     CreateTableSpec spec = resolveReplaceSpec(schema, properties, ds);
     StructType processedSchema = spec.schema();
     Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
@@ -1237,7 +1241,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
                 catalogConfig.getStorageOptions(),
                 catalogConfig.isEnableStableRowIds(properties),
                 spec.fileFormatVersion())
-            .withTableProperties(copyUserTableProperties(properties));
+            .withTableProperties(userProperties);
     StagedCommit stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
@@ -1313,6 +1317,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
 
     Map<String, String> merged =
         LanceRuntime.mergeStorageOptions(catalogConfig.getStorageOptions(), initialStorageOptions);
+    Map<String, String> userProperties = copyUserTableProperties(properties);
     Map<String, String> tableProperties = new HashMap<>();
     CreateTableSpec spec;
     StagedCommit stagedCommit;
@@ -1329,7 +1334,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
                   namespace,
                   tableIdList,
                   managedVersioning)
-              .withTableProperties(copyUserTableProperties(properties));
+              .withTableProperties(userProperties);
       stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
     } else {
       spec = createSpec;
@@ -1342,10 +1347,10 @@ public abstract class BaseLanceNamespaceSparkCatalog
                   namespace,
                   tableIdList,
                   managedVersioning)
-              .withTableProperties(copyUserTableProperties(properties));
+              .withTableProperties(userProperties);
       stagedCommit = StagedCommit.forNewTable(arrowSchema, location, commitOptions);
     }
-    tableProperties.putAll(copyUserTableProperties(properties));
+    tableProperties.putAll(userProperties);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
         readOptions,
@@ -1373,6 +1378,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
             datasetUri, catalogConfig, Optional.empty(), Optional.empty(), Optional.empty(), name);
 
     boolean exists = tableExistsAtPath(ident);
+    Map<String, String> userProperties = copyUserTableProperties(properties);
     Map<String, String> tableProperties = new HashMap<>();
     CreateTableSpec spec;
     StagedCommit stagedCommit;
@@ -1386,7 +1392,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
                   catalogConfig.getStorageOptions(),
                   catalogConfig.isEnableStableRowIds(properties),
                   spec.fileFormatVersion())
-              .withTableProperties(copyUserTableProperties(properties));
+              .withTableProperties(userProperties);
       stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
     } else {
       spec = resolveCreateSpec(schema, properties);
@@ -1396,10 +1402,10 @@ public abstract class BaseLanceNamespaceSparkCatalog
                   catalogConfig.getStorageOptions(),
                   catalogConfig.isEnableStableRowIds(properties),
                   spec.fileFormatVersion())
-              .withTableProperties(copyUserTableProperties(properties));
+              .withTableProperties(userProperties);
       stagedCommit = StagedCommit.forNewTable(arrowSchema, datasetUri, commitOptions);
     }
-    tableProperties.putAll(copyUserTableProperties(properties));
+    tableProperties.putAll(userProperties);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
         readOptions,
