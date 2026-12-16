@@ -490,4 +490,54 @@ public class LanceSparkReadOptionsSerializationTest {
 
     Assertions.assertFalse(deserializedOptions.isUseScalarIndex());
   }
+
+  @Test
+  public void testSplitSizingOptionsParsingCatalogOverrideAndSerialization()
+      throws IOException, ClassNotFoundException {
+    LanceSparkReadOptions defaults =
+        LanceSparkReadOptions.builder().datasetUri("s3://bucket/path").build();
+    Assertions.assertNull(defaults.getTargetSplitSize());
+    Assertions.assertNull(defaults.getOpenCostInBytes());
+    Assertions.assertNull(defaults.getMaxRowsPerSplit());
+
+    Map<String, String> catalogOpts = new HashMap<>();
+    catalogOpts.put(LanceSparkReadOptions.CONFIG_TARGET_SPLIT_SIZE, "67108864");
+    catalogOpts.put(LanceSparkReadOptions.CONFIG_OPEN_COST_IN_BYTES, "1048576");
+    catalogOpts.put(LanceSparkReadOptions.CONFIG_MAX_ROWS_PER_SPLIT, "50000");
+    LanceSparkCatalogConfig catalogConfig = LanceSparkCatalogConfig.from(catalogOpts);
+
+    Map<String, String> perRead = new HashMap<>(catalogConfig.getStorageOptions());
+    perRead.put("TaRgEt_SpLiT_sIzE", "33554432");
+    perRead.put(LanceSparkReadOptions.CONFIG_OPEN_COST_IN_BYTES, "0");
+
+    LanceSparkReadOptions options =
+        LanceSparkReadOptions.builder()
+            .datasetUri("s3://bucket/path")
+            .withCatalogDefaults(catalogConfig)
+            .fromOptions(perRead)
+            .build();
+    Assertions.assertEquals(33_554_432L, options.getTargetSplitSize());
+    Assertions.assertEquals(0L, options.getOpenCostInBytes());
+    Assertions.assertEquals(50_000L, options.getMaxRowsPerSplit());
+
+    LanceSparkReadOptions pinned = options.withRef(LanceRef.ofMain(5));
+    Assertions.assertEquals(33_554_432L, pinned.getTargetSplitSize());
+    Assertions.assertEquals(0L, pinned.getOpenCostInBytes());
+    Assertions.assertEquals(50_000L, pinned.getMaxRowsPerSplit());
+
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+      oos.writeObject(pinned);
+    }
+    LanceSparkReadOptions deserialized;
+    try (ObjectInputStream ois =
+        new ObjectInputStream(new ByteArrayInputStream(baos.toByteArray()))) {
+      deserialized = (LanceSparkReadOptions) ois.readObject();
+    }
+    Assertions.assertEquals(pinned, deserialized);
+    Assertions.assertEquals(pinned.hashCode(), deserialized.hashCode());
+    Assertions.assertEquals(33_554_432L, deserialized.getTargetSplitSize());
+    Assertions.assertEquals(0L, deserialized.getOpenCostInBytes());
+    Assertions.assertEquals(50_000L, deserialized.getMaxRowsPerSplit());
+  }
 }

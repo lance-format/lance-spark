@@ -60,13 +60,16 @@ public class LanceColumnarPartitionReader implements PartitionReader<ColumnarBat
         toClose.close();
       }
       initializeExecutorNamespace();
+      LanceSplit split = inputPartition.getLanceSplit();
       fragmentReader =
           LanceFragmentColumnarBatchScanner.create(
-              inputPartition.getLanceSplit().getFragments().get(fragmentIndex), inputPartition);
+              split.getFragments().get(fragmentIndex), inputPartition);
       fragmentIndex++;
 
       currentScanStatsAdded = false;
-      metricsTracker.addNumFragmentsScanned(1);
+      if (!split.hasRowRange() || split.getStartOffset() == 0L) {
+        metricsTracker.addNumFragmentsScanned(1);
+      }
       metricsTracker.addDatasetOpenTimeNs(fragmentReader.getDatasetOpenTimeNs());
       metricsTracker.addScannerCreateTimeNs(fragmentReader.getScannerCreateTimeNs());
 

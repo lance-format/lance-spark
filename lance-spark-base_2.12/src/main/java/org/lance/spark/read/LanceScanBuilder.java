@@ -378,6 +378,22 @@ public class LanceScanBuilder
             summary.getTotalRows());
       }
 
+      LanceStatistics fullProjectedStatistics =
+          LanceStatistics.estimateProjected(
+              summary.getTotalRows(), summary.getTotalFilesSize(), fullSchema, schema);
+      Map<Integer, Long> fragmentProjectedBytes =
+          LanceSplit.estimateFragmentProjectedBytes(
+              lanceSchema,
+              schema,
+              pushedPredicates,
+              scanPlan.getFragmentDataFiles(),
+              scanPlan.getFragmentRowCounts(),
+              fullProjectedStatistics.sizeInBytes().orElse(0L));
+      Set<Integer> legacyV1Fragments =
+          "0.1".equals(dataset.getLanceFileFormatVersion())
+              ? new HashSet<>(liveFragmentIds)
+              : LanceSplit.findLegacyV1Fragments(scanPlan.getFragmentDataFiles());
+
       // Plan Arrow batches from the dataset schema already loaded here. A scan that cannot emit
       // them reads as usual, also when the arrow_batch_reads read option asks for them.
       ArrowBatchAdapter.Plan arrowBatchPlan =
@@ -413,6 +429,9 @@ public class LanceScanBuilder
               .toArray(NamedReference[]::new),
           scanPlan.getSplits(),
           scanPlan.getFragmentRowCounts(),
+          scanPlan.getFragmentPhysicalRows(),
+          fragmentProjectedBytes,
+          legacyV1Fragments,
           activeShardingExpression,
           activeShardingColumn,
           fragmentShardingKeys,

@@ -306,4 +306,31 @@ public abstract class BaseLanceReadMetricsIntegrationTest {
         metrics.getOrDefault(LanceCustomMetrics.NUM_INDEX_COMPARISONS, 0L) >= 0,
         "numIndexComparisons should be >= 0 for COUNT(*)");
   }
+
+  @Test
+  void testSubFragmentSplitsCountPhysicalFragmentsOnceInMetrics() throws Exception {
+    String twoFragTable = "lance.default.sub_fragment_metrics_test";
+    spark.sql(String.format("CREATE TABLE %s (id INT, text STRING) USING LANCE", twoFragTable));
+    spark.sql(
+        String.format(
+            "INSERT INTO %s VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f')",
+            twoFragTable));
+    spark.sql(
+        String.format(
+            "INSERT INTO %s VALUES (7, 'g'), (8, 'h'), (9, 'i'), (10, 'j'), (11, 'k'), (12, 'l')",
+            twoFragTable));
+
+    metricsListener.reset();
+    Dataset<Row> df = spark.read().option("max_rows_per_split", "2").table(twoFragTable);
+    assertEquals(6, df.rdd().getNumPartitions());
+    assertEquals(12, df.collectAsList().size());
+    spark.sparkContext().listenerBus().waitUntilEmpty(5000);
+
+    Map<String, Long> metrics = metricsListener.getMetricValues();
+    assertEquals(
+        2L,
+        metrics.get(LanceCustomMetrics.NUM_FRAGMENTS_SCANNED),
+        "Sub-fragment row-range slices should count each physical fragment once");
+    assertEquals(12L, metrics.get(LanceCustomMetrics.NUM_ROWS_SCANNED));
+  }
 }

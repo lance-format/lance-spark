@@ -146,6 +146,29 @@ df.write \
 
 ## Read Performance
 
+### Sub-Fragment Split Sizing
+
+By default, scan planning sizes splits adaptively from the projected on-disk bytes of surviving fragments using the same byte-budget formula as Spark's `FilePartition.maxSplitBytes`:
+
+$$\text{effectiveSplitBytes} = \min\left(\text{target\_split\_size},\ \max\left(\text{open\_cost\_in\_bytes},\ \frac{\text{totalProjectedBytes}}{\text{minPartitionNum}}\right)\right)$$
+
+- `target_split_size`: target byte size per split (defaults to `spark.sql.files.maxPartitionBytes`, `128 MiB`).
+- `open_cost_in_bytes`: estimated byte cost of opening a fragment scanner (defaults to `spark.sql.files.openCostInBytes`, `4 MiB`).
+- `minPartitionNum`: minimum target parallelism from `spark.sql.files.minPartitionNum`, `spark.default.parallelism`, or the active `SparkContext.defaultParallelism`.
+- `max_rows_per_split` (optional): firm upper bound on rows per split (bounding each slice to at most `max_rows_per_split` physical row slots when a fragment's live rows exceed the cap, so uneven deletions never exceed the per-task row bound; compacting heavily deleted fragments avoids sparse slices).
+
+Untouched `.lance` column files are excluded from per-fragment byte estimation, so narrow scalar projections keep whole-fragment splits without task explosion while wide binary, vector, or struct scans automatically subdivide oversized fragments into parallel row-range splits:
+
+```python
+df = spark.read \
+    .format("lance") \
+    .option("target_split_size", "67108864") \
+    .load("/path/to/dataset.lance")
+```
+
+- V2 fragments execute sub-fragment splits natively through `ScanOptions.fragmentSlices(...)` (`FragmentSlice`), preserving exact physical `(fragment_id, row_offset)` bounds across filters, deletion vectors, stable row IDs, and Arrow batch reads.
+- Legacy V1 datasets, ordered (`TopN`), sharded (`KeyGroupedPartitioning`), `LIMIT`, `OFFSET`, full-text search, and pushed aggregation scans automatically keep whole-fragment splits.
+
 ### I/O Threads
 
 Set via environment variable `LANCE_IO_THREADS` (default: 64).

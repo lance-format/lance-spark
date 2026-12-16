@@ -669,4 +669,30 @@ public abstract class BaseSparkConnectorReadTest {
     assertEquals("val4", secondElement.getString(0));
     assertEquals(4, secondElement.getStruct(1).getInt(0));
   }
+
+  @Test
+  public void testSubFragmentSplitReadOptionsEndToEnd() {
+    String splitTablePath = tempDir.resolve("sub_fragment_e2e.lance").toString();
+    spark
+        .range(0, 200, 1, 2)
+        .selectExpr("id", "CASE WHEN id % 2 = 0 THEN 'even' ELSE 'odd' END AS cat")
+        .write()
+        .format(LanceDataSource.name)
+        .save(splitTablePath);
+
+    Dataset<Row> slicedDf =
+        spark
+            .read()
+            .format(LanceDataSource.name)
+            .option(LanceSparkReadOptions.CONFIG_MAX_ROWS_PER_SPLIT, "35")
+            .option(LanceSparkReadOptions.CONFIG_TARGET_SPLIT_SIZE, "65536")
+            .load(splitTablePath);
+    assertEquals(6, slicedDf.rdd().getNumPartitions());
+
+    List<Row> filteredRows =
+        slicedDf.filter("cat = 'even' AND id >= 20").select("id").orderBy("id").collectAsList();
+    assertEquals(90, filteredRows.size());
+    assertEquals(20L, filteredRows.get(0).getLong(0));
+    assertEquals(198L, filteredRows.get(filteredRows.size() - 1).getLong(0));
+  }
 }
