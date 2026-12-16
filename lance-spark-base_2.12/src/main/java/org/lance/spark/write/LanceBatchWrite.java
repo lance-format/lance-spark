@@ -18,7 +18,6 @@ import org.lance.Dataset;
 import org.lance.FragmentMetadata;
 import org.lance.Transaction;
 import org.lance.WriteParams;
-import org.lance.memwal.ShardingSpec;
 import org.lance.namespace.LanceNamespace;
 import org.lance.operation.Append;
 import org.lance.operation.Operation;
@@ -26,6 +25,7 @@ import org.lance.operation.Overwrite;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
+import org.lance.spark.clustering.FragmentKeyFunction;
 import org.lance.spark.utils.BlobSourceContext;
 import org.lance.spark.utils.Utils;
 
@@ -69,8 +69,8 @@ public class LanceBatchWrite implements BatchWrite {
 
   private final StagedCommit stagedCommit;
 
-  /** Sharding spec controlling how data is distributed across fragments. */
-  private final ShardingSpec shardingSpec;
+  /** Decides where a write task starts a new fragment; null to never start one by key. */
+  private final FragmentKeyFunction keyFunction;
 
   /**
    * Per-source blob credential/open contexts keyed by source dataset URI, captured on the driver
@@ -112,7 +112,7 @@ public class LanceBatchWrite implements BatchWrite {
       List<String> tableId,
       boolean managedVersioning,
       StagedCommit stagedCommit,
-      ShardingSpec shardingSpec,
+      FragmentKeyFunction keyFunction,
       Map<String, BlobSourceContext> blobSourceContexts) {
     this.overwrite = overwrite;
     this.initialStorageOptions = initialStorageOptions;
@@ -121,7 +121,7 @@ public class LanceBatchWrite implements BatchWrite {
     this.tableId = tableId;
     this.managedVersioning = managedVersioning;
     this.stagedCommit = stagedCommit;
-    this.shardingSpec = shardingSpec;
+    this.keyFunction = keyFunction;
     this.blobSourceContexts =
         blobSourceContexts == null ? java.util.Collections.emptyMap() : blobSourceContexts;
 
@@ -149,7 +149,7 @@ public class LanceBatchWrite implements BatchWrite {
         namespaceImpl,
         namespaceProperties,
         tableId,
-        shardingSpec,
+        keyFunction,
         blobSourceContexts);
   }
 
