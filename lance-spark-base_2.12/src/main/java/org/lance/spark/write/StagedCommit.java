@@ -73,6 +73,7 @@ public class StagedCommit {
   // For new tables - info needed to create the dataset at commit time
   private final String datasetUri;
   private final Map<String, String> storageOptions;
+  private final Map<String, String> tableProperties;
 
   private final boolean isNewTable;
   private final LanceNamespace namespace;
@@ -104,6 +105,7 @@ public class StagedCommit {
     this.datasetUri = datasetUri;
     this.storageOptions = new HashMap<>(options.getStorageOptions());
     this.storageOptions.keySet().removeIf(TransactionProperties::isOption);
+    this.tableProperties = options.getTableProperties();
     this.isNewTable = datasetUri != null;
     this.enableStableRowIds = options.isEnableStableRowIds();
     this.fileFormatVersion = options.getFileFormatVersion();
@@ -175,15 +177,32 @@ public class StagedCommit {
    * clustering definition on {@code table}.
    */
   public void commit(final TableContext table) {
-    if (dataset.isEmpty()) {
-      commitNewTable(table);
-    } else {
-      commitExistingTable(table);
+    final Dataset committed;
+    try {
+      committed = dataset.isEmpty() ? commitNewTable() : commitExistingTable();
+    } catch (IllegalArgumentException e) {
+      if (fileFormatVersion == null) {
+        throw e;
+      }
+      throw new IllegalArgumentException(
+          "Failed to commit table with file_format_version '"
+              + fileFormatVersion
+              + "': "
+              + e.getMessage(),
+          e);
+    }
+    try (Dataset ignored = committed) {
+      registerClusteringDefinition(table, committed);
     }
   }
 
-  private void commitNewTable(final TableContext table) {
-    final Overwrite operation = Overwrite.builder().fragments(fragments).schema(schema).build();
+  private Dataset commitNewTable() {
+    final Overwrite operation =
+        Overwrite.builder()
+            .fragments(fragments)
+            .schema(schema)
+            .configUpsertValues(tableProperties)
+            .build();
     final CommitBuilder builder =
         new CommitBuilder(datasetUri, LanceRuntime.allocator()).writeParams(storageOptions);
     if (enableStableRowIds) {
@@ -194,22 +213,26 @@ public class StagedCommit {
     }
     applyManagedVersioning(builder);
     try (Transaction txn =
-            new Transaction.Builder()
-                .operation(operation)
-                .transactionProperties(transactionProperties)
-                .build();
-        Dataset committed = builder.execute(txn)) {
-      registerClusteringDefinition(table, committed);
+        new Transaction.Builder()
+            .operation(operation)
+            .transactionProperties(transactionProperties)
+            .build()) {
+      return builder.execute(txn);
     }
   }
 
-  private void commitExistingTable(final TableContext table) {
+  private Dataset commitExistingTable() {
     final Dataset ds = dataset.get();
     final String uri = ds.uri();
     final long version = ds.version();
     ds.close();
 
-    final Overwrite operation = Overwrite.builder().fragments(fragments).schema(schema).build();
+    final Overwrite operation =
+        Overwrite.builder()
+            .fragments(fragments)
+            .schema(schema)
+            .configUpsertValues(tableProperties)
+            .build();
     final CommitBuilder builder =
         new CommitBuilder(uri, LanceRuntime.allocator()).writeParams(storageOptions);
     builder.useStableRowIds(enableStableRowIds);
@@ -217,9 +240,7 @@ public class StagedCommit {
       builder.storageFormat(fileFormatVersion);
     }
     applyManagedVersioning(builder);
-    try (Dataset committed = commitOperation(builder, version, operation, transactionProperties)) {
-      registerClusteringDefinition(table, committed);
-    }
+    return commitOperation(builder, version, operation, transactionProperties);
   }
 
   private void registerClusteringDefinition(final TableContext table, final Dataset committed) {
