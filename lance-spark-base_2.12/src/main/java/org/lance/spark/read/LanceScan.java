@@ -95,6 +95,7 @@ public class LanceScan
   private final LanceSparkReadOptions readOptions;
   private final Optional<String> whereConditions;
   private final Optional<Integer> limit;
+  private final boolean preserveSplitOrder;
   private final Optional<Integer> offset;
   private final Optional<List<ColumnOrdering>> topNSortOrders;
   private final Optional<Aggregation> pushedAggregation;
@@ -296,6 +297,60 @@ public class LanceScan
       boolean rowIdIsRowAddress,
       java.util.Map<String, Long> unsignedRuntimeKeyMax,
       ArrowBatchAdapter.Plan arrowBatchPlan) {
+    this(
+        schema,
+        readOptions,
+        whereConditions,
+        limit,
+        offset,
+        topNSortOrders,
+        pushedAggregation,
+        pushedPredicates,
+        statistics,
+        survivingFragmentIds,
+        zonemapStats,
+        uncoveredFragmentsByColumn,
+        runtimeFilterAttributes,
+        precomputedSplits,
+        precomputedFragmentRowCounts,
+        activeShardingExpression,
+        activeShardingColumn,
+        fragmentShardingKeys,
+        initialStorageOptions,
+        namespaceImpl,
+        namespaceProperties,
+        rowIdIsRowAddress,
+        unsignedRuntimeKeyMax,
+        arrowBatchPlan,
+        false);
+  }
+
+  LanceScan(
+      StructType schema,
+      LanceSparkReadOptions readOptions,
+      Optional<String> whereConditions,
+      Optional<Integer> limit,
+      Optional<Integer> offset,
+      Optional<List<ColumnOrdering>> topNSortOrders,
+      Optional<Aggregation> pushedAggregation,
+      Predicate[] pushedPredicates,
+      LanceStatistics statistics,
+      Set<Integer> survivingFragmentIds,
+      java.util.Map<String, List<ZoneStats>> zonemapStats,
+      java.util.Map<String, Set<Integer>> uncoveredFragmentsByColumn,
+      NamedReference[] runtimeFilterAttributes,
+      List<LanceSplit> precomputedSplits,
+      java.util.Map<Integer, Long> precomputedFragmentRowCounts,
+      Expression activeShardingExpression,
+      String activeShardingColumn,
+      java.util.Map<Integer, Object> fragmentShardingKeys,
+      java.util.Map<String, String> initialStorageOptions,
+      String namespaceImpl,
+      java.util.Map<String, String> namespaceProperties,
+      boolean rowIdIsRowAddress,
+      java.util.Map<String, Long> unsignedRuntimeKeyMax,
+      ArrowBatchAdapter.Plan arrowBatchPlan,
+      boolean preserveSplitOrder) {
     this.schema = schema;
     this.arrowBatchPlan =
         arrowBatchPlan != null
@@ -316,6 +371,7 @@ public class LanceScan
     }
     this.whereConditions = whereConditions;
     this.limit = limit;
+    this.preserveSplitOrder = preserveSplitOrder;
     this.offset = offset;
     this.topNSortOrders = topNSortOrders;
     this.pushedAggregation = pushedAggregation;
@@ -418,7 +474,8 @@ public class LanceScan
             namespaceProperties,
             rowIdIsRowAddress,
             unsignedRuntimeKeyMax,
-            arrowBatchPlan);
+            arrowBatchPlan,
+            preserveSplitOrder);
     synchronized (runtimeFilterLock) {
       copy.runtimePredicates.addAll(runtimePredicates);
       copy.runtimePredicateFingerprints.addAll(runtimePredicateFingerprints);
@@ -465,6 +522,22 @@ public class LanceScan
     // because Spark still keeps a global CollectLimit on top (isPartiallyPushed = true).
     if (runtimePredicatesSnapshot.length == 0) {
       prunedSplits = pruneByLimit(prunedSplits, precomputedFragmentRowCounts);
+    }
+
+    // With explicit opt-in, run larger fragments first to reduce the tail of full scans.
+    // Residual predicates or unpushed LIMIT/OFFSET known to the connector can leave early-stop
+    // operators above the scan, so keep the original order for those queries even when
+    // largest-fragment-first ordering is enabled.
+    if (readOptions != null
+        && readOptions.isLargestFragmentFirst()
+        && activeShardingExpression == null
+        && !preserveSplitOrder
+        && !limit.isPresent()
+        && !offset.isPresent()
+        && !topNSortOrders.isPresent()
+        && !pushedAggregation.isPresent()
+        && readOptions.getFullTextQuery() == null) {
+      prunedSplits = LanceSplit.orderByRowsDescending(prunedSplits, precomputedFragmentRowCounts);
     }
 
     // Capture as effectively final for use in lambda
@@ -1181,6 +1254,7 @@ public class LanceScan
     return Objects.equals(schema, that.schema)
         && Objects.equals(readOptions, that.readOptions)
         && Objects.equals(whereConditions, that.whereConditions)
+        && preserveSplitOrder == that.preserveSplitOrder
         && Objects.equals(limit, that.limit)
         && Objects.equals(offset, that.offset)
         && Objects.equals(topNSortOrders.toString(), that.topNSortOrders.toString())
@@ -1192,7 +1266,13 @@ public class LanceScan
   public int hashCode() {
     int result =
         Objects.hash(
-            schema, readOptions, whereConditions, limit, offset, topNSortOrders.toString());
+            schema,
+            readOptions,
+            whereConditions,
+            preserveSplitOrder,
+            limit,
+            offset,
+            topNSortOrders.toString());
     result = 31 * result + Arrays.hashCode(sortedByHash(pushedPredicates));
     result = 31 * result + aggregationHashCode(pushedAggregation);
     return result;

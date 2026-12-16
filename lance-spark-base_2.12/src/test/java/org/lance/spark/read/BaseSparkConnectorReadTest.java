@@ -22,9 +22,11 @@ import org.lance.spark.TestUtils;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
+import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.util.LongAccumulator;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -33,11 +35,13 @@ import scala.collection.JavaConverters;
 
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -204,6 +208,101 @@ public abstract class BaseSparkConnectorReadTest {
                     Arrays.asList(row.get(1), row.get(2))) // "y" is at index 1, "b" is at index 2
             .filter(row -> row.get(0) > 3)
             .collect(Collectors.toList()));
+  }
+
+  @Test
+  public void testDefaultFragmentOrderForEarlyStop() {
+    String path = tempDir.resolve("default_fragment_order.lance").toString();
+    writeSkewedFragments(path);
+    Dataset<Row> source = spark.read().format(LanceDataSource.name).load(path);
+    assertEquals(Arrays.asList(0, 1), plannedFragmentIds(source));
+
+    Dataset<Row> regexLimit = source.where("label RLIKE '^x.*$'").select("id").limit(10);
+    assertEquals(Arrays.asList(0, 1), plannedFragmentIds(regexLimit));
+    assertEquals(10, regexLimit.collectAsList().size());
+
+    LongAccumulator examined = spark.sparkContext().longAccumulator();
+    List<Row> taken =
+        source
+            .javaRDD()
+            .filter(
+                row -> {
+                  examined.add(1);
+                  return row.getLong(0) < 10;
+                })
+            .take(10);
+    assertEquals(10, taken.size());
+    assertEquals(10L, examined.value().longValue());
+  }
+
+  @Test
+  public void testLargestFragmentFirstPreservesLimitAndResidualFilter() {
+    String path = tempDir.resolve("largest_fragment_first.lance").toString();
+    writeSkewedFragments(path);
+    Dataset<Row> source =
+        spark
+            .read()
+            .format(LanceDataSource.name)
+            .option(LanceSparkReadOptions.CONFIG_LARGEST_FRAGMENT_FIRST, true)
+            .load(path);
+    source.createOrReplaceTempView("skewed_fragments");
+    try {
+      assertEquals(Arrays.asList(1, 0), plannedFragmentIds(source));
+
+      Dataset<Row> residualLimit =
+          spark.sql("SELECT id FROM skewed_fragments WHERE label LIKE '%x%' LIMIT 10");
+      assertEquals(Arrays.asList(0, 1), plannedFragmentIds(residualLimit));
+      assertEquals(10, residualLimit.collectAsList().size());
+
+      Dataset<Row> pushedLimit = spark.sql("SELECT id FROM skewed_fragments LIMIT 10");
+      assertEquals(Collections.singletonList(0), plannedFragmentIds(pushedLimit));
+
+      Dataset<Row> topN = spark.sql("SELECT id FROM skewed_fragments ORDER BY id DESC LIMIT 10");
+      assertEquals(Arrays.asList(0, 1), plannedFragmentIds(topN));
+      assertEquals(1009L, topN.first().getLong(0));
+
+      Dataset<Row> offsetLimit = spark.sql("SELECT id FROM skewed_fragments LIMIT 10 OFFSET 5");
+      assertEquals(Arrays.asList(0, 1), plannedFragmentIds(offsetLimit));
+      assertEquals(10, offsetLimit.collectAsList().size());
+
+      Dataset<Row> noPushDownSource =
+          spark
+              .read()
+              .format(LanceDataSource.name)
+              .option(LanceSparkReadOptions.CONFIG_LARGEST_FRAGMENT_FIRST, true)
+              .option(LanceSparkReadOptions.CONFIG_PUSH_DOWN_FILTERS, false)
+              .load(path);
+      Dataset<Row> noPushDownLimit = noPushDownSource.where("id >= 0").select("id").limit(10);
+      assertEquals(Arrays.asList(0, 1), plannedFragmentIds(noPushDownLimit));
+      assertEquals(10, noPushDownLimit.collectAsList().size());
+    } finally {
+      spark.catalog().dropTempView("skewed_fragments");
+    }
+  }
+
+  private static void writeSkewedFragments(String path) {
+    spark
+        .range(0, 10, 1, 1)
+        .selectExpr("id", "'x-ray' AS label")
+        .write()
+        .format(LanceDataSource.name)
+        .save(path);
+    spark
+        .range(10, 1010, 1, 1)
+        .selectExpr("id", "'other' AS label")
+        .write()
+        .format(LanceDataSource.name)
+        .mode(SaveMode.Append)
+        .save(path);
+  }
+
+  private static List<Integer> plannedFragmentIds(Dataset<Row> query) {
+    LanceScan scan = LanceScanTestHelper.extractLanceScan(query);
+    assertNotNull(scan);
+    return Arrays.stream(scan.planInputPartitions())
+        .map(partition -> ((LanceInputPartition) partition).getLanceSplit().getFragments())
+        .flatMap(List::stream)
+        .collect(Collectors.toList());
   }
 
   @Test
