@@ -392,7 +392,7 @@ public abstract class BaseRefreshIndexTest {
     Assertions.assertEquals(versionBefore, datasetVersion(), "A rejected refresh must not commit");
   }
 
-  /** Options that only apply to a full rebuild are rejected rather than silently ignored. */
+  /** Reject unsupported options even when the option names are upper case. */
   @ParameterizedTest
   @ValueSource(
       strings = {
@@ -401,10 +401,10 @@ public abstract class BaseRefreshIndexTest {
         "rows_per_range = 100",
         // Upper-case spellings: option names are normalized before validation.
         "TRAIN = false",
-        "BUILD_MODE = 'range'",
+        "BUILD_MODE = 'fragment'",
         "ROWS_PER_RANGE = 100"
       })
-  public void testRefreshRejectsFullBuildOnlyOptions(String option) {
+  public void testRefreshRejectsUnsupportedBuildOptions(String option) {
     createTable();
     appendFragment(0, 10);
     createZonemapIndex();

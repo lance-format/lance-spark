@@ -15,30 +15,20 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
-import org.apache.arrow.c.{ArrowArrayStream, Data}
-import org.apache.arrow.vector.VectorSchemaRoot
-import org.apache.arrow.vector.ipc.ArrowReader
-import org.apache.arrow.vector.types.pojo.{ArrowType, Field, Schema}
 import org.apache.spark.SparkContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, GenericInternalRow}
 import org.apache.spark.sql.catalyst.plans.logical.{AddIndexOutputType, LanceNamedArgument}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
-import org.apache.spark.sql.functions.lit
-import org.apache.spark.sql.types.StructType
-import org.apache.spark.sql.util.LanceArrowUtils
 import org.apache.spark.sql.util.LanceSerializeUtil.{decode, encode}
 import org.apache.spark.unsafe.types.UTF8String
-import org.lance.{CommitBuilder, Dataset, Transaction}
+import org.lance.Dataset
 import org.lance.index.{Index, IndexOptions, IndexParams, IndexType}
-import org.lance.index.scalar.{BTreeIndexParams, ScalarIndexParams}
-import org.lance.operation.{CreateIndex => AddIndexOperation}
+import org.lance.index.scalar.ScalarIndexParams
 import org.lance.schema.{LanceField, LanceSchema}
-import org.lance.spark.{BaseLanceNamespaceSparkCatalog, LanceDataset, LanceRuntime, LanceSparkReadOptions}
-import org.lance.spark.arrow.LanceArrowWriter
-import org.lance.spark.utils.{CloseableUtil, FieldPathUtils, Utils}
-import org.lance.spark.write.SingleBatchArrowReader
+import org.lance.spark.{BaseLanceNamespaceSparkCatalog, LanceDataset, LanceSparkReadOptions}
+import org.lance.spark.utils.{FieldPathUtils, Utils}
 
 import java.util.{Collections, Locale, UUID}
 
@@ -49,16 +39,8 @@ import scala.reflect.ClassTag
 /**
  * Physical execution of distributed CREATE INDEX (ALTER TABLE ... CREATE INDEX ...) for Lance datasets.
  *
- * <p>Index creation behaviour is controlled by the WITH clause options:
- * <ul>
- * <li><b>BTREE</b>: uses the logical segment commit path in {@code build_mode='fragment'}
- *   (default). In {@code build_mode='range'}, Spark redistributes and sorts data across
- *   partitions, creates indexes for each partition in parallel, and commits the resulting
- *   segment set.
- * <li><b>ZONEMAP / BITMAP / LABEL_LIST / NGRAM / BLOOMFILTER / RTREE / FTS / INVERTED</b>:
- *   build uncommitted index segments in parallel across fragment batches and commit the logical
- *   index on the driver.
- * </ul>
+ * <p>All supported index methods build uncommitted segments in parallel across fragment
+ * batches and commit the logical index on the driver.
  *
  * <p><b>Deferred training ({@code WITH (train=false)})</b>: commits an empty index on the driver
  * with an empty fragment bitmap (all rows appear unindexed), skipping data processing. Supported
@@ -88,8 +70,7 @@ case class AddIndexExec(
 
     val readOptions = lanceDataset.readOptions()
     val indexType = IndexUtils.buildIndexType(method)
-    val btreeBuildMode = IndexUtils.btreeBuildMode(indexType, args)
-    val scalarSegmentIndexType = IndexUtils.scalarSegmentIndexType(method)
+    IndexUtils.validateMethodOptions(indexType, args)
 
     // Plan and build at one pinned version; the commit opens the live dataset.
     val (fragmentWorkloads, canonicalColumns, buildReadOptions) = {
@@ -107,7 +88,6 @@ case class AddIndexExec(
         ds.close()
       }
     }
-    val fragmentIds = fragmentWorkloads.map(_.fragmentId)
 
     val train = IndexUtils.extractTrain(args)
 
@@ -117,14 +97,6 @@ case class AddIndexExec(
     }
 
     val numSegmentsOpt = args.find(_.name == "num_segments")
-    if (numSegmentsOpt.isDefined && btreeBuildMode.contains("range")) {
-      throw new IllegalArgumentException(
-        "num_segments is only supported for BTREE indexes with build_mode='fragment'")
-    }
-    if (numSegmentsOpt.isDefined && scalarSegmentIndexType.isEmpty) {
-      throw new IllegalArgumentException(
-        s"num_segments is not supported for ${indexType.name()} indexes")
-    }
     if (numSegmentsOpt.isDefined && !train) {
       throw new IllegalArgumentException(
         "num_segments is not supported with train=false: a deferred index performs no segmented build")
@@ -133,7 +105,7 @@ case class AddIndexExec(
 
     // train=false, or an empty table: commit an empty index on the driver and skip data
     // processing. Index and option validation above still applies to empty tables.
-    if (!train || fragmentIds.isEmpty) {
+    if (!train || fragmentWorkloads.isEmpty) {
       val uuid = UUID.randomUUID()
       val dataset = Utils.openDatasetBuilder(readOptions).build()
       try {
@@ -151,45 +123,23 @@ case class AddIndexExec(
     val (nsImpl, nsProps, tableId, initialStorageOpts) =
       IndexUtils.extractNamespaceInfo(catalog, lanceDataset, readOptions)
 
-    if (btreeBuildMode.contains("range")) {
-      val segments = new RangeBasedBTreeIndexJob(
-        this.copy(columns = canonicalColumns),
-        buildReadOptions,
-        fragmentIds.size,
-        nsImpl,
-        nsProps,
-        tableId,
-        initialStorageOpts).run()
-      val indexed = commitIndexSegments(readOptions, canonicalColumns.head, segments)
-      return Seq(new GenericInternalRow(Array[Any](
-        indexed.toLong,
-        UTF8String.fromString(indexName))))
-    }
-
-    // Scalar segment indexes use the logical segment commit path.
-    if (scalarSegmentIndexType.isDefined) {
-      val segmentJob = new ScalarSegmentIndexJob(
-        session.sparkContext,
-        indexName,
-        method,
-        canonicalColumns.toList,
-        IndexUtils.toJson(args),
-        buildReadOptions,
-        fragmentWorkloads,
-        validatedNumSegments,
-        nsImpl,
-        nsProps,
-        tableId,
-        initialStorageOpts)
-      val segments = segmentJob.run()
-      // Atomic add+remove via Lance core; see commitIndexSegments
-      val indexed = commitIndexSegments(readOptions, canonicalColumns.head, segments)
-      return Seq(new GenericInternalRow(Array[Any](
-        indexed.toLong,
-        UTF8String.fromString(indexName))))
-    }
-
-    throw new UnsupportedOperationException(s"Unsupported index type: $indexType")
+    val segments = new ScalarSegmentIndexJob(
+      session.sparkContext,
+      indexName,
+      method,
+      canonicalColumns.toList,
+      IndexUtils.toJson(args),
+      buildReadOptions,
+      fragmentWorkloads,
+      validatedNumSegments,
+      nsImpl,
+      nsProps,
+      tableId,
+      initialStorageOpts).run()
+    val indexed = commitIndexSegments(readOptions, canonicalColumns.head, segments)
+    Seq(new GenericInternalRow(Array[Any](
+      indexed.toLong,
+      UTF8String.fromString(indexName))))
   }
 
   /** Commits an empty (untrained) index on the driver, with an empty fragment bitmap. */
@@ -252,243 +202,6 @@ case class AddIndexExec(
     }
   }
 
-}
-
-/**
- * A job implementation for creating range-based BTree indexes using preprocessed, globally sorted data.
- * This approach distributes data across multiple partitions based on ranges of values and creates
- * indexes on each range in parallel.
- *
- * The data is partitioned by fragment id so each Spark partition holds the rows of a disjoint
- * set of fragments, sorted by the indexed value. Each partition becomes one uncommitted segment
- * covering exactly those fragments, so the resulting segments have disjoint fragment coverage and
- * can be committed directly as a single logical index.
- *
- * @param addIndexExec       The AddIndexExec instance that initiated this job
- * @param readOptions        Configuration options for reading the Lance dataset
- * @param numFragments       Number of fragments in the dataset, used to bound shuffle partitions
- * @param nsImpl             Optional namespace implementation class for credential vending
- * @param nsProps            Optional namespace properties for credential vending
- * @param tableId            Optional table identifier for credential vending
- * @param initialStorageOpts Optional initial storage options for the dataset
- */
-class RangeBasedBTreeIndexJob(
-    addIndexExec: AddIndexExec,
-    readOptions: LanceSparkReadOptions,
-    numFragments: Int,
-    nsImpl: Option[String],
-    nsProps: Option[Map[String, String]],
-    tableId: Option[List[String]],
-    initialStorageOpts: Option[Map[String, String]]) extends Serializable {
-
-  private val VALUE_COLUMN_NAME = "value"
-
-  /** Version `readOptions` is pinned to. Throws if the ref is not a version on main. */
-  private def pinnedVersion: Long = {
-    val ref = readOptions.getRef
-    if (ref == null || !ref.isMain || !ref.getVersionNumber.isPresent) {
-      throw new IllegalStateException(
-        "Range-mode BTree builds need read options pinned to a version on main so the scan and the " +
-          "segment stamp describe one snapshot; got a ref that names none")
-    }
-    ref.getVersionNumber.get.longValue()
-  }
-
-  def run(): Seq[Index] = {
-    if (addIndexExec.columns.size != 1) {
-      throw new UnsupportedOperationException(
-        "Range-based BTree index currently supports a single column only")
-    }
-
-    val session = addIndexExec.session
-    val catalog = addIndexExec.catalog
-    val ident = addIndexExec.ident
-    val columns = addIndexExec.columns.toList
-    val zoneSize = addIndexExec.args.find(_.name == "zone_size").map(_.value.asInstanceOf[Long])
-
-    // Build a fully qualified table name to read data back through Spark.
-    val namespace = Option(ident.namespace()).map(_.toSeq).getOrElse(Seq.empty)
-    val parts = if (namespace.isEmpty) {
-      Seq(catalog.name(), ident.name())
-    } else {
-      catalog.name() +: namespace :+ ident.name()
-    }
-    val fullTableName = parts.mkString(".")
-
-    val fragmentColumn = LanceDataset.FRAGMENT_ID_COLUMN.name
-    val df = session.read
-      .option(LanceSparkReadOptions.CONFIG_VERSION, pinnedVersion)
-      .table(fullTableName)
-    val selectDf = df.select(
-      df.col(columns.head).as(VALUE_COLUMN_NAME),
-      df.col(LanceDataset.ROW_ADDRESS_COLUMN.name),
-      df.col(fragmentColumn))
-
-    // Spark reads an unsigned column as a wider signed type. The index has to hold the column's
-    // own type, and Lance takes each page's first and last value as its range, so the values
-    // must also be sorted in that type's order.
-    val storedValue = {
-      val dataset = Utils.openDatasetBuilder(readOptions).build()
-      try {
-        val stored =
-          FieldPathUtils.resolveLeafField(dataset.getLanceSchema, columns.head).asArrowField()
-        new Field(VALUE_COLUMN_NAME, stored.getFieldType, stored.getChildren)
-      } finally {
-        dataset.close()
-      }
-    }
-    val sortKey = storedValue.getType match {
-      // uint64 values of 2^63 or more read as negative; flipping the sign bit sorts them last.
-      case int: ArrowType.Int if !int.getIsSigned && int.getBitWidth == 64 =>
-        selectDf.col(VALUE_COLUMN_NAME).bitwiseXOR(lit(Long.MinValue))
-      case _ => selectDf.col(VALUE_COLUMN_NAME)
-    }
-
-    // Partition by fragment id so each partition holds whole fragments (disjoint coverage),
-    // then sort within each partition by the indexed value to feed Lance pre-sorted data.
-    // repartitionByRange keeps equal fragment ids together and is the shuffle the connector
-    // already relies on elsewhere.
-    val numPartitions = Math.max(1, numFragments)
-    val rangeDf = selectDf
-      .repartitionByRange(numPartitions, selectDf.col(fragmentColumn))
-      .sortWithinPartitions(sortKey.asc)
-    val streamSchema = LanceArrowUtils.markUnsignedForWrite(
-      rangeDf.schema,
-      new Schema(Collections.singletonList(storedValue)))
-
-    val indexBuilder = RangeBTreeIndexBuilder(
-      encode(readOptions),
-      addIndexExec.indexName,
-      columns,
-      zoneSize,
-      nsImpl,
-      nsProps,
-      tableId,
-      initialStorageOpts,
-      streamSchema)
-
-    val results = rangeDf.queryExecution.toRdd.mapPartitionsWithIndex { case (_, rowsIter) =>
-      indexBuilder.buildForFragmentGroup(rowsIter)
-    }.collect()
-
-    val segments = results.iterator
-      .map(decode[Option[Index]])
-      .collect { case Some(segment) => segment }
-      .toSeq
-    if (segments.isEmpty) {
-      throw new IllegalStateException("Range-based BTree build produced no index segments")
-    }
-    segments
-  }
-
-}
-
-/**
- * A helper class for building a range-based B-tree index.
- * This class is serialized and sent to executors to build the index for a specific range of data.
- *
- * @param encodedReadOptions      Serialized configuration for Lance dataset access.
- * @param indexName               Name of the logical index the segment will belong to.
- * @param columns                 The names of the columns to be indexed.
- * @param zoneSize                Optional size of zones within the B-tree index.
- * @param namespaceImpl           Optional implementation class for namespace operations, used for credential vending.
- * @param namespaceProperties     Optional properties of the namespace, used for credential vending.
- * @param tableId                 Optional identifier for the table within the namespace, used for credential vending.
- * @param initialStorageOptions   Optional initial storage configuration options for the dataset.
- * @param schema                  The schema of the input data rows.
- */
-case class RangeBTreeIndexBuilder(
-    encodedReadOptions: String,
-    indexName: String,
-    columns: List[String],
-    zoneSize: Option[Long],
-    namespaceImpl: Option[String],
-    namespaceProperties: Option[Map[String, String]],
-    tableId: Option[List[String]],
-    initialStorageOptions: Option[Map[String, String]],
-    schema: StructType) extends Serializable {
-
-  def buildForFragmentGroup(rowsIter: Iterator[InternalRow]): Iterator[String] = {
-    // The input rows carry (value, _rowaddr, _fragment_id). Only the first two
-    // columns are written to the pre-sorted Arrow stream that Lance ingests; the
-    // fragment ids are collected separately to declare the segment's coverage.
-    val streamSchema = StructType(schema.fields.take(2))
-    val fragmentIdOrdinal = 2
-
-    val allocator = LanceRuntime.allocator()
-    val data =
-      VectorSchemaRoot.create(LanceArrowUtils.toArrowSchema(streamSchema, "UTC", false), allocator)
-    val writer = LanceArrowWriter.create(data, streamSchema)
-
-    val fragmentIds = scala.collection.mutable.LinkedHashSet[java.lang.Integer]()
-
-    // Write the indexed value and row address of each row to the Arrow stream.
-    try {
-      while (rowsIter.hasNext) {
-        val row = rowsIter.next()
-        writer.field(0).write(row, 0)
-        writer.field(1).write(row, 1)
-        fragmentIds += java.lang.Integer.valueOf(row.getInt(fragmentIdOrdinal))
-      }
-
-      writer.finish()
-    } catch {
-      case e: Throwable =>
-        CloseableUtil.closeQuietly(data)
-        throw e
-    }
-
-    // No rows are written
-    if (data.getRowCount == 0) {
-      data.close()
-      return Iterator(encode(None: Option[Index]))
-    }
-
-    var stream: ArrowArrayStream = null
-    var reader: ArrowReader = null
-    var dataset: Dataset = null
-
-    try {
-      stream = ArrowArrayStream.allocateNew(allocator)
-      reader = new SingleBatchArrowReader(allocator, data)
-
-      dataset = Utils.openDatasetBuilder(
-        decode[LanceSparkReadOptions](encodedReadOptions))
-        .initialStorageOptions(initialStorageOptions.map(_.asJava).orNull)
-        .runtimeNamespace(
-          namespaceImpl.orNull,
-          namespaceProperties.map(_.asJava).orNull,
-          tableId.map(_.asJava).orNull)
-        .build()
-
-      Data.exportArrayStream(allocator, reader, stream)
-
-      // replace is for Lance's name check, and the driver commit still publishes.
-      val btreeParamsBuilder = BTreeIndexParams.builder()
-      if (zoneSize.isDefined) {
-        btreeParamsBuilder.zoneSize(zoneSize.get)
-      }
-
-      val scalarParams = btreeParamsBuilder.build()
-      val indexParams = IndexParams.builder().setScalarIndexParams(scalarParams).build()
-
-      val indexOptions = IndexOptions
-        .builder(columns.asJava, IndexType.BTREE, indexParams)
-        .withIndexName(indexName)
-        .replace(true)
-        .withFragmentIds(fragmentIds.toList.asJava)
-        .withPreprocessedData(stream)
-        .build()
-
-      val createdIndex = dataset.createIndex(indexOptions)
-      Iterator(encode(Some(createdIndex): Option[Index]))
-    } finally {
-      CloseableUtil.closeQuietly(stream)
-      CloseableUtil.closeQuietly(reader)
-      CloseableUtil.closeQuietly(data)
-      CloseableUtil.closeQuietly(dataset)
-    }
-  }
 }
 
 /**
@@ -864,6 +577,23 @@ object IndexUtils extends Logging {
     }
   }
 
+  private[v2] def validateMethodOptions(
+      indexType: IndexType,
+      args: Seq[LanceNamedArgument]): Unit = {
+    if (indexType == IndexType.BTREE) {
+      args.foreach {
+        case LanceNamedArgument("build_mode", "range") | LanceNamedArgument("rows_per_range", _) =>
+          throw new IllegalArgumentException(
+            "BTREE range builds are no longer supported. " +
+              "Remove build_mode='range' and rows_per_range.")
+        case LanceNamedArgument("build_mode", mode) if mode != "fragment" =>
+          throw new IllegalArgumentException(
+            s"Unrecognized build_mode: '$mode'. Only 'fragment' is supported for BTREE.")
+        case _ =>
+      }
+    }
+  }
+
   /**
    * Extracts the `train` option from named arguments, defaulting to `true`.
    *
@@ -899,21 +629,6 @@ object IndexUtils extends Logging {
     scalarParamTypesByIndexType.getOrElse(
       indexType,
       throw new UnsupportedOperationException(s"Unsupported scalar index method: $normalized"))
-  }
-
-  def btreeBuildMode(indexType: IndexType, args: Seq[LanceNamedArgument]): Option[String] = {
-    if (indexType != IndexType.BTREE) {
-      None
-    } else {
-      val buildMode = args.find(_.name == "build_mode").map(_.value.asInstanceOf[String])
-      buildMode match {
-        case Some("fragment") | Some("range") | None =>
-          buildMode
-        case Some(unknown) =>
-          throw new IllegalArgumentException(
-            s"Unrecognized build_mode: '$unknown'. Supported values are 'fragment' and 'range'.")
-      }
-    }
   }
 
   // Options consumed at the Spark execution layer that must not be forwarded to the Lance

@@ -27,6 +27,7 @@ import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
 import org.lance.spark.utils.BlobSourceContext;
+import org.lance.spark.utils.BlobUtils;
 import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -129,6 +130,7 @@ public class LanceBatchWrite implements BatchWrite {
     // dataset is managed by StagedCommit. Any other write goes into the existing dataset: pin its
     // version for OCC and keep its unsigned integer columns unsigned.
     if (stagedCommit != null) {
+      rejectVersionThatCannotStoreBlobV2(schema, writeOptions.getExplicitFileFormatVersion());
       this.schema = schema;
       this.writeOptions = writeOptions;
     } else {
@@ -137,6 +139,26 @@ public class LanceBatchWrite implements BatchWrite {
         this.writeOptions = writeOptions.withRef(LanceRef.ofMain(ds.version()));
         logger.debug("Resolved dataset ref for batch write: {}", this.writeOptions.getRef());
       }
+    }
+  }
+
+  /**
+   * A write-time {@code file_format_version} overrides the version a staged create resolved, but
+   * not the blob encoding chosen for it. Fail here, before any data file is written, instead of
+   * with Lance's internal error from the writer.
+   */
+  private static void rejectVersionThatCannotStoreBlobV2(StructType schema, String version) {
+    if (version != null
+        && BlobUtils.containsBlobV2SparkField(schema)
+        && !BlobUtils.fileFormatSupportsBlobV2(version)) {
+      throw new IllegalArgumentException(
+          "Blob v2 columns "
+              + BlobUtils.blobV2FieldPaths(schema)
+              + " require Lance file_format_version "
+              + BlobUtils.MIN_BLOB_V2_FILE_FORMAT_VERSION
+              + " or newer. The file_format_version write option '"
+              + version
+              + "' cannot store them.");
     }
   }
 
