@@ -24,6 +24,9 @@ import java.util.Optional;
 /**
  * A way of organizing the data of Lance tables by their keys. Providers other than the built-in one
  * are found through {@link java.util.ServiceLoader} and selected by {@link #name()}.
+ *
+ * <p>What a provider keeps on a table to recognize it belongs in the table metadata, under keys
+ * that start with its name and a dot: replacing the table removes those keys.
  */
 public interface ClusteringSchemeProvider {
 

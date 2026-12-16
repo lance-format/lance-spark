@@ -30,13 +30,14 @@ import java.util.regex.Pattern;
 
 /** The table property standing in for PARTITIONED BY; not kept on the table. */
 public final class ClusteringKeys {
-  /** The partition keys, written as in PARTITIONED BY: {@code dt, bucket(16, id)}. */
+  /** The partition keys, written as in PARTITIONED BY: {@code dt, bucket(16, id), years(ts)}. */
   public static final String PARTITION_BY = "partition_by";
 
   private static final Pattern BUCKET =
       Pattern.compile(
           "bucket\\s*\\(\\s*(\\d{1,9})\\s*,(.+)\\)", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
-  private static final Pattern CALL = Pattern.compile("\\w+\\s*\\(.*", Pattern.DOTALL);
+  private static final Pattern CALL = Pattern.compile("(\\w+)\\s*\\((.*)\\)", Pattern.DOTALL);
+  private static final Pattern INTEGER = Pattern.compile("-?\\d{1,9}");
   private static final Pattern PLAIN_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
   private ClusteringKeys() {}
@@ -110,8 +111,20 @@ public final class ClusteringKeys {
       return Expressions.bucket(
           Integer.parseInt(bucket.group(1)), column(bucket.group(2), schema, caseSensitive));
     }
-    if (key.isEmpty() || CALL.matcher(key).matches()) {
-      throw new IllegalArgumentException("a key is a column or bucket(N, column)");
+    // Any other transform, such as years(ts), is for the provider to accept or reject.
+    Matcher call = CALL.matcher(key);
+    if (call.matches()) {
+      List<Expression> arguments = new ArrayList<>();
+      for (String argument : split(call.group(2))) {
+        arguments.add(
+            INTEGER.matcher(argument).matches()
+                ? Expressions.literal(Integer.parseInt(argument))
+                : Expressions.column(column(argument, schema, caseSensitive)));
+      }
+      return Expressions.apply(call.group(1), arguments.toArray(new Expression[0]));
+    }
+    if (key.isEmpty()) {
+      throw new IllegalArgumentException("a key is empty");
     }
     return Expressions.identity(column(key, schema, caseSensitive));
   }

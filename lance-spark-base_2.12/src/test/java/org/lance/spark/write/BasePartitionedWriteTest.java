@@ -235,6 +235,16 @@ public abstract class BasePartitionedWriteTest {
     spark.sql(
         String.format(plain, prefix + "_b", String.format(named, ", 'partition_by' = 'REGION'")));
     assertArrayEquals(fromClause, TestProvider.lastKeys);
+    // Transforms the built-in provider lacks reach the named one from either place too.
+    String timed = "CREATE TABLE %s (id INT, ts TIMESTAMP) USING lance%s%s";
+    spark.sql(
+        String.format(
+            timed, prefix + "_y", " PARTITIONED BY (years(ts))", String.format(named, "")));
+    String years = ClusteringKeys.render(TestProvider.lastKeys);
+    spark.sql(
+        String.format(
+            timed, prefix + "_z", "", String.format(named, ", 'partition_by' = '" + years + "'")));
+    assertEquals("years(ts)", ClusteringKeys.render(TestProvider.lastKeys));
     // It registers the table; the keys are not stored as table properties.
     assertTrue(TestProvider.registered);
     try (org.lance.Dataset dataset = open(prefix + "_b")) {
@@ -299,7 +309,7 @@ public abstract class BasePartitionedWriteTest {
   }
 
   @Test
-  public void testNamedProviderKeepsOrganizingItsTable() {
+  public void testNamedProviderOrganizesItsTableUntilReplaced() {
     String table = catalogName + ".default.owned_" + UUID.randomUUID().toString().replace("-", "");
     String shufflePartitions = spark.conf().get("spark.sql.shuffle.partitions");
     spark.conf().set("spark.sql.shuffle.partitions", "1");
@@ -317,6 +327,14 @@ public abstract class BasePartitionedWriteTest {
               + table
               + " SELECT CAST(id AS INT), IF(id % 2 = 0, 'east', 'west') FROM range(4, 8, 1, 1)");
       assertTrue(TestProvider.LOAD_CALLS.get() > 0);
+      // So do the rows a MERGE inserts, which go through the row-level write.
+      spark.sql(
+          "MERGE INTO "
+              + table
+              + " t USING (SELECT * FROM VALUES (1, 'east'), (8, 'east'), (9, 'west')"
+              + " AS v(id, region)) s ON t.id = s.id"
+              + " WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT *");
+      assertEquals(7, spark.table(table).count());
       assertEquals(
           0,
           spark
@@ -327,6 +345,13 @@ public abstract class BasePartitionedWriteTest {
               .count());
       assertEquals(TestProvider.NAME, shownProperties(table).get("clustering_scheme"));
       assertEquals("region", shownProperties(table).get("partition_by"));
+
+      // Replaced by a table without keys, it is a plain table: the provider no longer loads it.
+      spark.sql("CREATE OR REPLACE TABLE " + table + " USING lance AS SELECT 2 AS id");
+      spark.sql("INSERT INTO " + table + " SELECT 3 AS id");
+      assertEquals(2, spark.table(table).count());
+      assertFalse(shownProperties(table).containsKey("clustering_scheme"));
+      assertFalse(shownProperties(table).containsKey("partition_by"));
     } finally {
       spark.conf().set("spark.sql.shuffle.partitions", shufflePartitions);
     }

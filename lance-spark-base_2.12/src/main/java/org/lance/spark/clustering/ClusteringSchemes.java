@@ -14,9 +14,12 @@
 package org.lance.spark.clustering;
 
 import org.lance.Dataset;
+import org.lance.operation.UpdateConfig;
+import org.lance.operation.UpdateMap;
 import org.lance.spark.sharding.ShardingClusteringSchemeProvider;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -89,6 +92,33 @@ public final class ClusteringSchemes {
         .load(table, snapshot)
         .map(scheme -> new Resolved(DEFAULT.name(), scheme))
         .orElse(new Resolved(null, ClusteringScheme.NONE));
+  }
+
+  /**
+   * Removes from a replaced table the table metadata that providers keep under keys starting with
+   * their name and a dot. Replacing a table keeps its table metadata, but the new table must not be
+   * loaded as organized the way the old one was.
+   */
+  public static Dataset clearProviderMetadata(TableContext table, Dataset replaced) {
+    List<String> prefixes = new ArrayList<>();
+    prefixes.add(DEFAULT.name() + ".");
+    for (ClusteringSchemeProvider provider : installed()) {
+      prefixes.add(provider.name() + ".");
+    }
+    Map<String, String> removed = new HashMap<>();
+    for (String key : replaced.getTableMetadata().keySet()) {
+      if (prefixes.stream().anyMatch(key::startsWith)) {
+        removed.put(key, null);
+      }
+    }
+    if (removed.isEmpty()) {
+      return replaced;
+    }
+    return table.commit(
+        replaced,
+        UpdateConfig.builder()
+            .tableMetadataUpdates(UpdateMap.builder().updates(removed).replace(false).build())
+            .build());
   }
 
   /** The scheme of a table and the name of the provider it comes from; null for a plain table. */

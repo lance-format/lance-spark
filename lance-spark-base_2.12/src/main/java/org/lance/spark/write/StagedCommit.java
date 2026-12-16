@@ -24,6 +24,7 @@ import org.lance.operation.Overwrite;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.TransactionProperties;
 import org.lance.spark.clustering.ClusteringDefinition;
+import org.lance.spark.clustering.ClusteringSchemes;
 import org.lance.spark.clustering.TableContext;
 import org.lance.spark.utils.FileFormatVersionResolver;
 
@@ -173,13 +174,14 @@ public class StagedCommit {
   }
 
   /**
-   * Performs the actual commit using the stored dataset and fragments, then registers the
-   * clustering definition on {@code table}.
+   * Performs the actual commit using the stored dataset and fragments, then gives {@code table} the
+   * clustering of the statement: a replaced table first loses what providers kept on it.
    */
   public void commit(final TableContext table) {
+    final boolean replacing = dataset.isPresent();
     final Dataset committed;
     try {
-      committed = dataset.isEmpty() ? commitNewTable() : commitExistingTable();
+      committed = replacing ? commitExistingTable() : commitNewTable();
     } catch (IllegalArgumentException e) {
       if (fileFormatVersion == null) {
         throw e;
@@ -192,7 +194,15 @@ public class StagedCommit {
           e);
     }
     try (Dataset ignored = committed) {
-      registerClusteringDefinition(table, committed);
+      final Dataset cleared =
+          replacing ? ClusteringSchemes.clearProviderMetadata(table, committed) : committed;
+      try {
+        registerClusteringDefinition(table, cleared);
+      } finally {
+        if (cleared != committed) {
+          cleared.close();
+        }
+      }
     }
   }
 

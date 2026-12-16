@@ -15,6 +15,7 @@ package org.lance.spark.clustering;
 
 import org.lance.Dataset;
 import org.lance.operation.UpdateConfig;
+import org.lance.operation.UpdateMap;
 import org.lance.spark.LanceSparkWriteOptions;
 
 import org.apache.spark.sql.catalyst.InternalRow;
@@ -74,7 +75,8 @@ public class ClusteringSchemesTest {
 
   /**
    * Registered in the test {@code META-INF/services}. It lays out writes by its first key, and
-   * marks the tables it creates with that key's column in their config so that it loads them.
+   * marks the tables it creates with that key's column in their table metadata so that it loads
+   * them.
    */
   public static class TestProvider implements ClusteringSchemeProvider {
     public static final String NAME = "org.lance.spark.clustering.test";
@@ -85,8 +87,8 @@ public class ClusteringSchemesTest {
     /** Whether a definition of this provider has been registered on a table. */
     public static volatile boolean registered;
 
-    /** The config entry that marks its tables, holding the key column. */
-    public static final String KEY_COLUMN = "test.clustering.key_column";
+    /** The table metadata entry that marks its tables, holding the key column. */
+    public static final String KEY_COLUMN = NAME + ".key_column";
 
     /** How many times {@link #load} has been asked about a table. */
     public static final AtomicInteger LOAD_CALLS = new AtomicInteger();
@@ -106,7 +108,7 @@ public class ClusteringSchemesTest {
     @Override
     public Optional<ClusteringScheme> load(TableContext table, Dataset snapshot) {
       LOAD_CALLS.incrementAndGet();
-      String column = snapshot.getConfig().get(KEY_COLUMN);
+      String column = snapshot.getTableMetadata().get(KEY_COLUMN);
       return column == null ? Optional.empty() : Optional.of(new Scheme(column));
     }
   }
@@ -140,7 +142,10 @@ public class ClusteringSchemesTest {
       return table.commit(
           current,
           UpdateConfig.builder()
-              .upsertValues(Collections.singletonMap(TestProvider.KEY_COLUMN, column))
+              .tableMetadataUpdates(
+                  UpdateMap.builder()
+                      .updates(Collections.singletonMap(TestProvider.KEY_COLUMN, column))
+                      .build())
               .build());
     }
   }
@@ -160,7 +165,7 @@ public class ClusteringSchemesTest {
     @Override
     public WriteLayout layoutForWrite(
         StructType writeSchema, WriteKind kind, Map<String, String> writeOptions) {
-      return kind == WriteKind.INSERT ? layoutBy(Expressions.column(column)) : null;
+      return layoutBy(Expressions.column(column));
     }
 
     @Override
