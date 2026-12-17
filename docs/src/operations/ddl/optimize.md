@@ -22,6 +22,9 @@ The driver plans compaction and commits the results; Spark executors rewrite the
 For namespace-backed tables, executors reconstruct the namespace client so Lance can obtain
 fresh storage credentials during compaction. Executors need the namespace implementation,
 any credentials it requires, and access to the backing storage.
+Dataset opens retain the catalog's runtime session and configured cache backends.
+Namespaces should return `expires_at_millis` with temporary storage credentials so Lance
+knows when to refresh them.
 
 The catalog option `spark.sql.catalog.{name}.executor_credential_refresh` defaults to `true`.
 Set it to `false` before initializing the catalog to use only the storage options obtained

@@ -16,10 +16,19 @@ package org.lance.spark;
 import org.lance.CacheBackendConfig;
 import org.lance.Dataset;
 import org.lance.Session;
+import org.lance.namespace.LanceNamespace;
+import org.lance.namespace.model.DescribeTableRequest;
+import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.spark.utils.Utils;
 
+import org.apache.arrow.memory.BufferAllocator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.Collections;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -89,6 +98,35 @@ class LanceRuntimeCacheBackendTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void configuredSessionIsUsedToOpenNamespaceDataset(boolean reconstructNamespace) {
+    String indexBackend = "moka://?capacity=1048576";
+    String metadataBackend = "moka://?capacity=524288";
+    LanceSparkReadOptions readOptions =
+        LanceSparkReadOptions.builder()
+            .datasetUri(TestUtils.TestTable1Config.datasetUri)
+            .catalogName("namespace-cache")
+            .indexCacheBackend(indexBackend)
+            .metadataCacheBackend(metadataBackend)
+            .namespace(reconstructNamespace ? null : new DatasetNamespace())
+            .tableId(Collections.singletonList("dataset"))
+            .build();
+    Utils.OpenDatasetBuilder builder = Utils.openDatasetBuilder(readOptions);
+    if (reconstructNamespace) {
+      builder.runtimeNamespace(
+          DatasetNamespace.class.getName(), Collections.emptyMap(), readOptions.getTableId());
+    }
+
+    try (Dataset dataset = builder.build()) {
+      assertEquals(TestUtils.TestTable1Config.expectedValues.size(), dataset.countRows());
+      assertTrue(
+          dataset
+              .session()
+              .isSameAs(LanceRuntime.session("namespace-cache", indexBackend, metadataBackend)));
+    }
+  }
+
   @Test
   void registersStructuredJavaSdkSession() {
     Session registered =
@@ -117,6 +155,21 @@ class LanceRuntimeCacheBackendTest {
       assertTrue(error.getMessage().contains("already initialized"));
     } finally {
       second.close();
+    }
+  }
+
+  public static class DatasetNamespace implements LanceNamespace {
+    @Override
+    public void initialize(Map<String, String> properties, BufferAllocator allocator) {}
+
+    @Override
+    public String namespaceId() {
+      return "namespace-cache";
+    }
+
+    @Override
+    public DescribeTableResponse describeTable(DescribeTableRequest request) {
+      return new DescribeTableResponse().location(TestUtils.TestTable1Config.datasetUri);
     }
   }
 }

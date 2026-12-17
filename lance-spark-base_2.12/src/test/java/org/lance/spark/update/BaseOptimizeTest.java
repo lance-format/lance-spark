@@ -15,6 +15,7 @@ package org.lance.spark.update;
 
 import org.lance.Fragment;
 import org.lance.Transaction;
+import org.lance.compaction.CompactionTask;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
@@ -41,14 +42,17 @@ import scala.collection.JavaConverters;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 public abstract class BaseOptimizeTest {
   protected String catalogName = "lance_test";
@@ -226,9 +230,20 @@ public abstract class BaseOptimizeTest {
       originalVersion = dataset.version();
     }
 
-    Assertions.assertThrows(
-        Exception.class, () -> spark.sql("optimize " + namespaceTable).collectAsList());
+    Exception failure =
+        Assertions.assertThrows(
+            Exception.class, () -> spark.sql("optimize " + namespaceTable).collectAsList());
 
+    Assertions.assertTrue(
+        Stream.iterate(failure, Objects::nonNull, Throwable::getCause)
+            .anyMatch(
+                cause ->
+                    cause instanceof IOException
+                        && Arrays.stream(cause.getStackTrace())
+                            .anyMatch(
+                                frame ->
+                                    frame.getClassName().equals(CompactionTask.class.getName()))),
+        "Expected failure from native compaction, not dataset opening");
     Assertions.assertTrue(RecordingNamespace.EXECUTOR_DESCRIPTIONS.get() > 0);
     Assertions.assertEquals(
         RecordingNamespace.EXECUTOR_INITIALIZATIONS.get(),
