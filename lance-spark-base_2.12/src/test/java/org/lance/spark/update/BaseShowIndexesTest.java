@@ -277,8 +277,12 @@ public abstract class BaseShowIndexesTest {
   public void testShowIndexesPreservesMissingLegacyIndexBehavior() throws Exception {
     copyLegacyDataset();
     Files.move(Path.of(tableDir, "_indices"), Path.of(tableDir, "_hidden_indices"));
-    List<Row> rows = spark.sql(String.format("show indexes from %s", fullTable)).collectAsList();
-    Assertions.assertTrue(rows.isEmpty());
+    Exception error =
+        Assertions.assertThrows(
+            Exception.class,
+            () -> spark.sql(String.format("show indexes from %s", fullTable)).collectAsList());
+    Assertions.assertTrue(error.toString().contains("Not found"), error.toString());
+    Assertions.assertTrue(error.toString().contains("index.idx"), error.toString());
   }
 
   private void copyLegacyDataset() throws Exception {

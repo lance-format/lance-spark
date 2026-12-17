@@ -42,7 +42,7 @@ public class FullTextQueryConverterTest {
 
   @Test
   public void testMatchSimpleUsesDefaults() {
-    // FullTextQuery.match(text, col) defaults: boost=1.0, fuzziness=auto, maxExpansions=50,
+    // FullTextQuery.match(text, col) defaults: boost=1.0, fuzziness=0 (exact), maxExpansions=50,
     // operator=OR, prefixLength=0.
     StructuredFtsQuery s =
         FullTextQueryConverter.toStructuredFtsQuery(FullTextQuery.match("hello world", "body"));
@@ -53,8 +53,16 @@ public class FullTextQueryConverterTest {
     assertEquals(50, mq.getMaxExpansions().intValue());
     assertEquals("OR", mq.getOperator());
     assertEquals(0, mq.getPrefixLength().intValue());
-    // auto fuzziness maps to unset (null), not 0.
-    assertNull(mq.getFuzziness());
+    assertEquals(0, mq.getFuzziness().intValue());
+  }
+
+  @Test
+  public void testMatchAutoFuzzinessMapsToNull() {
+    // Optional.empty() (auto fuzziness) maps to unset (null), distinct from 0.
+    StructuredFtsQuery s =
+        FullTextQueryConverter.toStructuredFtsQuery(
+            FullTextQuery.match("hello", "col", 1.0f, Optional.empty(), 50, Operator.OR, 0));
+    assertNull(s.getQuery().getMatch().getFuzziness());
   }
 
   @Test
