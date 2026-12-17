@@ -13,23 +13,33 @@
  */
 package org.lance.spark.vectorized;
 
+import org.apache.arrow.c.ArrowArray;
+import org.apache.arrow.c.ArrowSchema;
+import org.apache.arrow.c.Data;
+import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.DecimalVector;
+import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.LargeVarCharVector;
 import org.apache.arrow.vector.UInt8Vector;
+import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.complex.StructVector;
+import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class LanceArrowColumnVectorTest {
@@ -171,6 +181,97 @@ public class LanceArrowColumnVectorTest {
       assertFalse(columnVector.hasNull());
       assertEquals(0, columnVector.numNulls());
       assertEquals(value, columnVector.getDecimal(0, precision, scale).toJavaBigDecimal());
+    }
+  }
+
+  // "SKIP" stands for bytes before the slice, so the slice's offsets start at 4.
+  private static final byte[] SLICED_DATA = "SKIPhelloworld".getBytes(StandardCharsets.UTF_8);
+  private static final byte[] HELLO = "hello".getBytes(StandardCharsets.UTF_8);
+  private static final byte[] WORLD = "world".getBytes(StandardCharsets.UTF_8);
+
+  @Test
+  public void slicedVarWidthValuesImportedOverCDataReadCorrectly() {
+    // Arrow Java before 18.3.0 imports this slice with an undersized data buffer (#689).
+    try (BufferAllocator allocator = new RootAllocator();
+        FieldVector binary =
+            exportAndImport(allocator, load(new VarBinaryVector("v", allocator), 4, 14, 4, 9, 14));
+        FieldVector largeString =
+            exportAndImport(
+                allocator, load(new LargeVarCharVector("v", allocator), 8, 14, 4, 9, 14))) {
+      LanceArrowColumnVector binaryColumn = new LanceArrowColumnVector(binary, false);
+      assertArrayEquals(HELLO, binaryColumn.getBinary(0));
+      assertArrayEquals(WORLD, binaryColumn.getBinary(1));
+
+      LanceArrowColumnVector stringColumn = new LanceArrowColumnVector(largeString, false);
+      assertEquals("hello", stringColumn.getUTF8String(0).toString());
+      assertEquals("world", stringColumn.getUTF8String(1).toString());
+    }
+  }
+
+  @Test
+  public void oldArrowSliceShapeReadsValuesAndRejectsOffsetsOutsideTheSlice() {
+    // Data buffer sized last - first = 10 at the producer's address, like the pre-18.3 importer.
+    try (BufferAllocator allocator = new RootAllocator();
+        VarBinaryVector valid = load(new VarBinaryVector("v", allocator), 4, 10, 4, 9, 14);
+        VarBinaryVector pastEnd = load(new VarBinaryVector("v", allocator), 4, 10, 4, 15, 14);
+        VarBinaryVector beforeStart = load(new VarBinaryVector("v", allocator), 4, 10, 4, 2, 14)) {
+      LanceArrowColumnVector validColumn = new LanceArrowColumnVector(valid, false);
+      assertArrayEquals(HELLO, validColumn.getBinary(0));
+      assertArrayEquals(WORLD, validColumn.getBinary(1));
+
+      LanceArrowColumnVector pastEndColumn = new LanceArrowColumnVector(pastEnd, false);
+      assertThrows(IllegalStateException.class, () -> pastEndColumn.getBinary(0));
+      assertThrows(IllegalStateException.class, () -> pastEndColumn.getBinary(1));
+
+      LanceArrowColumnVector beforeStartColumn = new LanceArrowColumnVector(beforeStart, false);
+      assertThrows(IllegalStateException.class, () -> beforeStartColumn.getBinary(0));
+      assertThrows(IllegalStateException.class, () -> beforeStartColumn.getBinary(1));
+    }
+  }
+
+  @Test
+  public void otherBufferShapesKeepArrowBoundsChecks() {
+    try (BufferAllocator allocator = new RootAllocator();
+        // Unsliced, with the last offset past the 14-byte buffer.
+        VarBinaryVector unsliced = load(new VarBinaryVector("v", allocator), 4, 14, 0, 9, 20);
+        // Sliced, but the buffer is neither the full size nor the pre-18.3 importer's size.
+        VarBinaryVector shortSlice = load(new VarBinaryVector("v", allocator), 4, 12, 4, 9, 14)) {
+      LanceArrowColumnVector unslicedColumn = new LanceArrowColumnVector(unsliced, false);
+      assertThrows(IndexOutOfBoundsException.class, () -> unslicedColumn.getBinary(1));
+
+      LanceArrowColumnVector shortSliceColumn = new LanceArrowColumnVector(shortSlice, false);
+      assertArrayEquals(HELLO, shortSliceColumn.getBinary(0));
+      assertThrows(IndexOutOfBoundsException.class, () -> shortSliceColumn.getBinary(1));
+    }
+  }
+
+  /** Loads {@code vector} over the first {@code capacity} bytes of {@link #SLICED_DATA}. */
+  private static <V extends FieldVector> V load(
+      V vector, int offsetWidth, int capacity, long... offsets) {
+    BufferAllocator allocator = vector.getAllocator();
+    try (ArrowBuf data = allocator.buffer(SLICED_DATA.length);
+        ArrowBuf offsetBuffer = allocator.buffer((long) offsets.length * offsetWidth)) {
+      data.setBytes(0, SLICED_DATA);
+      for (int i = 0; i < offsets.length; i++) {
+        if (offsetWidth == 4) {
+          offsetBuffer.setInt((long) i * offsetWidth, (int) offsets[i]);
+        } else {
+          offsetBuffer.setLong((long) i * offsetWidth, offsets[i]);
+        }
+      }
+      vector.loadFieldBuffers(
+          new ArrowFieldNode(offsets.length - 1, 0),
+          Arrays.asList(allocator.getEmpty(), offsetBuffer, data.slice(0, capacity)));
+    }
+    return vector;
+  }
+
+  private static FieldVector exportAndImport(BufferAllocator allocator, FieldVector vector) {
+    try (FieldVector source = vector;
+        ArrowArray array = ArrowArray.allocateNew(allocator);
+        ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
+      Data.exportVector(allocator, source, null, array, schema);
+      return Data.importVector(allocator, array, schema, null);
     }
   }
 }
