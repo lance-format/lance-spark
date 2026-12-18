@@ -19,7 +19,7 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.unsafe.hash.Murmur3_x86_32;
 import org.apache.spark.unsafe.types.UTF8String;
 
-/** Computes bucket IDs using Iceberg-compatible Murmur3 hashing with seed 0. */
+/** Computes bucket IDs using Murmur3 hashing with seed 0. */
 public final class BucketHashUtil {
 
   static final int MURMUR3_SEED = 0;
@@ -48,10 +48,11 @@ public final class BucketHashUtil {
   }
 
   /**
-   * Computes the bucket ID from a boxed value (e.g. from zonemap stats). Used on the read path to
-   * match fragments to buckets.
+   * Computes the bucket ID from a boxed value as Spark holds it for the column type, e.g. an
+   * Integer for an INT column. Used on the read path to match fragments to buckets; a zonemap value
+   * must first be converted to the column type, as zonemap stats widen narrow integers to Long.
    *
-   * @param value the partition value (from zonemap min/max)
+   * @param value the partition value
    * @param numBuckets number of buckets (must be &gt; 0)
    * @return bucket ID in [0, numBuckets)
    */

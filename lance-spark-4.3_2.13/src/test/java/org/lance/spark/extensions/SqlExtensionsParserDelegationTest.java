@@ -15,6 +15,7 @@ package org.lance.spark.extensions;
 
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.catalyst.parser.ParseException;
 import org.apache.spark.sql.catalyst.parser.SqlStatementSplitResult;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.AfterEach;
@@ -63,6 +64,14 @@ public class SqlExtensionsParserDelegationTest {
 
     Assertions.assertEquals(1, rows.size());
     Assertions.assertEquals(2L, rows.get(0).getLong(0));
+  }
+
+  @Test
+  public void testInvalidSqlPreservesParseError() {
+    Assertions.assertThrows(
+        ParseException.class, () -> spark.sessionState().sqlParser().parsePlan("SELECT (1 + )"));
+    Assertions.assertThrows(
+        ParseException.class, () -> spark.sql("SELECT (? + )", new Object[] {2}));
   }
 
   @Test

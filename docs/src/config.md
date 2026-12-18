@@ -59,6 +59,76 @@ The following features require the Lance Spark SQL extension to be enabled:
 - [OPTIMIZE INDEX](operations/ddl/optimize-index.md) - Incrementally maintain a named index
 - [VACUUM](operations/ddl/vacuum.md) - Remove old versions and reclaim storage space
 
+## Per-write Transaction Properties
+
+Attach optional string properties to a write using prefixed options:
+
+```python
+df.writeTo("lance.default.events").option(
+    "transaction_properties.request_id", "example-42"
+).option(
+    "transaction_properties.application", "import"
+).append()
+```
+
+Prefixed property names must be non-empty and are normalized to lowercase,
+independently of the system locale, following Spark's case-insensitive option
+semantics. Values retain their case, Unicode and empty strings.
+
+Alternatively, pass a JSON object through `transaction_properties`. JSON property
+names preserve their exact case and may be empty:
+
+```python
+df.writeTo("lance.default.events").option(
+    "transaction_properties", '{"request_id":"example-42","application":"import"}'
+).append()
+```
+
+Properties are persisted in the same native transaction as the data change.
+They are not table properties, catalog defaults, storage options or read options.
+Use one format per write: combining the JSON option and prefixed options is
+rejected, even if the JSON object is empty or the property names differ.
+Malformed JSON, duplicate JSON keys, ambiguous case-insensitive prefixed names,
+and non-string or null property values are rejected before committing. JSON values
+also retain their case, Unicode and empty strings. Omitting both forms or passing
+`{}` keeps existing metadata-free behavior; a no-op does not gain a metadata-only
+commit.
+
+For SQL, use the synchronous JVM API rather than a shared session setting:
+
+```scala
+import org.lance.spark.LanceSpark
+import scala.collection.JavaConverters._
+
+LanceSpark.executeSql(
+  spark,
+  "DELETE FROM lance.default.events WHERE expired = true",
+  Map("request_id" -> "example-43").asJava)
+```
+
+`executeSql` copies the map before planning and binds it to that statement's write
+target. Concurrent calls can use the same Spark session without sharing property
+maps. It returns after executing the command and does not return a commit receipt
+or query results. Supported statements are `INSERT`, `INSERT OVERWRITE`,
+`CREATE/REPLACE TABLE AS SELECT`, `UPDATE`, `DELETE`, `MERGE`, and the Lance
+`ADD COLUMNS` / `UPDATE COLUMNS` backfill commands, subject to the Spark version's
+existing operation support. Backfill commands require the SQL extensions above.
+The API uses classic Spark, not Spark Connect.
+
+This includes staged create/replace commits. It excludes schema-only DDL,
+index operations, compaction, vacuum, primary-key commands and streaming writes.
+Do not configure operation metadata in table properties or catalog/session defaults.
+
+Consumers can inspect each retained native version using `Dataset.checkoutVersion`
+and `Dataset.readTransaction`, then read `Transaction.transactionProperties`.
+Transaction history may be removed by cleanup, and a transaction's `readVersion`
+is not its committed version. Properties provide correlation, not exactly-once
+writes or retry deduplication.
+
+!!! warning
+    Properties are caller-supplied persisted data. Do not include credentials,
+    tokens or sensitive payloads.
+
 ## Basic Setup
 
 Configure Spark with the `LanceNamespaceSparkCatalog` by setting the appropriate Spark catalog implementation
@@ -75,15 +145,21 @@ and namespace-specific options:
 | `spark.sql.catalog.{name}.parent`           | String | ✗        | Parent prefix for multi-level namespaces. See [Note on Namespace Levels](#note-on-namespace-levels).                             |
 | `spark.sql.catalog.{name}.parent_delimiter` | String | ✗        | Delimiter for parent prefix (default: `.`). See [Note on Namespace Levels](#note-on-namespace-levels).                           |
 
-## Distributed Vector Search
+## Distributed Search
 
-Set `spark.sql.lance.search.distributed.enabled=true` to execute `VECTOR_SEARCH` with Spark tasks
-instead of through the namespace server's `queryTable` endpoint. The default is `false`.
+Set `spark.sql.lance.search.distributed.enabled=true` to execute search with Spark tasks instead
+of through the namespace server's `queryTable` endpoint. The default is `false`. This flag applies
+to both `VECTOR_SEARCH` and full-text search (`lance_match`, `lance_match_phrase`,
+`lance_multi_match` and `SEARCH`). It is read from the active Spark session, so it can be set per
+query — toggle it with `SET spark.sql.lance.search.distributed.enabled=true` (or
+`spark.conf.set(...)`) between statements to choose the route for the next search.
 
 Distributed search opens the Lance dataset from executors, so each executor must have network
 access to the backing object store. Storage credentials may come from the configured namespace;
 the `executor_credential_refresh` catalog option controls whether executors reconstruct the
 namespace client and refresh credentials when opening the dataset.
+
+### VECTOR_SEARCH
 
 The planner creates one task for every selected vector-index segment and one flat-search task for
 each unindexed fragment. `bypass_vector_index=true` uses only flat-search tasks, while
@@ -98,6 +174,18 @@ silently changing what the filter means.
 `lower_bound` and `upper_bound` are not supported either, because lance-core's Java scanner cannot
 apply them yet. Disable `spark.sql.lance.search.distributed.enabled` to run any of these through
 the namespace.
+
+### Full-Text Search
+
+The same flag also routes full-text search through Spark tasks. Each task runs a local per-fragment
+scan: it opens the committed FTS index segments and scores every matching row. The `ORDER BY
+_score DESC LIMIT k` top-k push into `queryTable` is only available on the namespace route, so the
+distributed path has no top-k pushdown and evaluates all matches before Spark applies the limit.
+See the [FTS Cost Model](operations/dql/fts.md#cost-model).
+
+Because each task scores over the committed index segments it sees, enabling the flag can also
+change `_score` values and ranking on a query-capable namespace; see
+[Index coverage affects relevance scores](operations/dql/fts.md#index-coverage-affects-relevance-scores).
 
 ## Cache Backends
 
@@ -443,7 +531,28 @@ spark-shell \
 
 ### Apache Hive Namespace
 
-Lance supports both Hive 2.x and Hive 3.x metastores for metadata management.
+Lance supports both Hive 2.x and Hive 3.x metastores for metadata management. Hive namespaces inherit
+Spark's Hadoop configuration at catalog initialization. Use `spark.hadoop.*` for global settings and
+`spark.sql.catalog.<name>.hadoop.*` for catalog-specific settings. Catalog-specific settings take
+precedence and apply only to that catalog. The `hadoop.` prefix is case-insensitive; preserve the original
+case of the Hadoop property name after the prefix.
+
+```ini
+spark.hadoop.hive.metastore.uris=thrift://global-hms:9083
+spark.sql.catalog.lance.hadoop.hive.metastore.uris=thrift://catalog-hms:9083
+```
+
+With both settings, the `lance` catalog uses `thrift://catalog-hms:9083`.
+
+Current session settings are also applied before catalog-specific overrides. If no catalog-specific
+HMS address is set, you can set it in the session before the catalog is first used:
+
+```sql
+SET hive.metastore.uris=thrift://session-hms:9083;
+SHOW NAMESPACES IN lance;
+```
+
+Changing these settings after the catalog has initialized does not reconfigure its Hive client.
 
 #### Hive 3.x Namespace
 
@@ -557,7 +666,7 @@ Most users treat Spark as a 3 level hierarchy with 1 level namespace.
 
 Some namespace implementations have a flat 2-level hierarchy of **root namespace → table**. The `LanceNamespaceSparkCatalog` provides a configuration `single_level_ns` to enable single-level mode with a virtual "default" namespace.
 
-**DirectoryNamespace**: By default, uses multi-level namespace mode with manifest-based storage. Tables are stored with hash-prefixed paths for better scalability.
+**DirectoryNamespace**: By default, uses multi-level namespace mode with manifest-based storage. Tables are stored with hash-prefixed paths for better scalability. A table can only be created in a namespace that exists, so create the namespace first.
 
 === "Multi-level namespace (default, recommended)"
     ```python
@@ -583,6 +692,13 @@ Some namespace implementations have a flat 2-level hierarchy of **root namespace
     # Use the virtual "default" namespace (no CREATE NAMESPACE needed)
     spark.sql("CREATE TABLE lance.default.users (id INT, name STRING)")
     ```
+
+!!! warning "Names with `$` or `%` can lock out earlier Lance versions"
+    Once Lance 15 or later creates, drops or renames a table or namespace in a directory catalog that
+    has or gets a name containing `$` or `%`, earlier Lance versions may no longer be able to open the
+    catalog, even after that name is gone. Upgrade every client of such a catalog first. A table that
+    Lance 14 named ``db.`a$b` `` appears to Lance 15 as `db.a.b`; once every client is upgraded,
+    rename it back with ``ALTER TABLE db.a.b RENAME TO db.`a$b` ``.
 
 **RestNamespace**: If `ListNamespaces` returns an error, `single_level_ns=true` is automatically enabled.
 
@@ -631,6 +747,31 @@ Select columns compatible with the snapshot; missing columns or incompatible typ
 including nested fields, fail during planning. Use SQL `VERSION AS OF 'release_candidate'`
 to analyze the query against the historical schema instead.
 
+## Arrow Batch Reads
+
+Set `arrow_batch_reads` to `true` to expose supported scans as Spark `ArrowColumnVector`
+batches, so an engine that processes Arrow data, such as Apache Gluten, can take them as Arrow.
+This is disabled by default.
+
+```python
+df = spark.read \
+    .format("lance") \
+    .option("arrow_batch_reads", "true") \
+    .load("/path/to/dataset.lance")
+```
+
+If any selected column is unsupported, the whole scan uses the regular reader. This includes
+blob columns and columns holding a blob in a struct or list, JSON columns, `_score`, and Arrow
+types Spark cannot read directly, such as unsigned integers or nanosecond timestamps.
+`LanceScan.arrowBatchSchema()` reports whether a scan supports Arrow batches;
+`LanceScan.withArrowBatches()` turns them on for a planned scan and throws if it does not.
+
+`FixedSizeList` (vector) columns become Arrow `List`s, and `_rowid`, `_rowaddr`, and the row
+version columns are exposed as signed 64-bit integers.
+
+Native vectors may be reused on `next()`, while converted vectors are released. Consumers must
+copy or transfer data they need to keep before advancing.
+
 ## Memory Configuration
 
 Lance Spark uses Arrow for data transfer between native code and Spark, and maintains caches for improved performance.
@@ -640,6 +781,9 @@ Lance Spark uses Arrow for data transfer between native code and Spark, and main
 Set via environment variable `LANCE_ALLOCATOR_SIZE` (default: unlimited).
 
 Controls the maximum memory allocation for Arrow buffers used in data transfer between Lance native code and Spark.
+[Arrow batch reads](#arrow-batch-reads) allocate their buffers from a child of Spark's root allocator instead, so
+that a consumer under that root can take them without copying. `LANCE_ALLOCATOR_SIZE` caps that allocator too, as a
+separate budget.
 
 | Environment Variable   | Default          | Description                              |
 |------------------------|------------------|------------------------------------------|
@@ -702,8 +846,8 @@ Lance's default version, which is `2.2`, so its blob columns are blob v2. A cata
 still produces v1 blob columns.
 
 Creating a table from a schema read back from an existing v1 blob table is the exception:
-that schema already carries `lance-encoding:blob = true`, which Lance rejects from `2.2`
-on, so the new table is created at `2.1` and its blob columns stay v1. Pinning a version
+that schema already carries `lance-encoding:blob = true`, which Lance writes as blob v2
+from `2.2` on, so the new table is created at `2.1` and its blob columns stay v1. Pinning a version
 of `2.2` or newer for such a schema is rejected — rebuild the column as blob v2 instead.
 A schema that mixes v1 and v2 blob columns is rejected as well, because no single file
 format version can store both.
@@ -721,6 +865,10 @@ df.writeTo("lance.ns.users") \
     .tableProperty("file_format_version", "2.2") \
     .create()
 ```
+
+A `file_format_version` write option, such as `.option("file_format_version", "2.1")`, overrides
+the table's version for the create. If it is below `2.2` while the blob columns are blob v2, the
+create is rejected before any data is written.
 
 Setting only `file_format_version` does not enable blob encoding. Without
 `<column>.lance.encoding = blob`, the column is written as plain `BINARY`.

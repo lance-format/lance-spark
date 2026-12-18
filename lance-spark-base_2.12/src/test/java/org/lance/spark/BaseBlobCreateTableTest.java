@@ -503,6 +503,57 @@ public abstract class BaseBlobCreateTableTest {
   }
 
   @Test
+  public void testBlobV1VirtualColumnsWithoutBaseColumnAndInFilters() {
+    String tableName = "blob_virtual_only_" + System.currentTimeMillis();
+    String fqTable = catalogName + ".default." + tableName;
+    spark.sql(
+        "CREATE TABLE "
+            + fqTable
+            + " (id INT, title STRING, content BINARY) USING lance TBLPROPERTIES ("
+            + "'content.lance.encoding' = 'blob', 'file_format_version' = '2.1')");
+    // "HelloWorld" (10 bytes) and "Hi" (2 bytes)
+    spark.sql(
+        "INSERT INTO " + fqTable + " VALUES (1, 'a', X'48656C6C6F576F726C64'), (2, 'b', X'4869')");
+
+    // Only virtual columns, without the base blob column
+    List<Row> rows =
+        spark
+            .sql(
+                "SELECT id, title, content__blob_pos, content__blob_size FROM "
+                    + fqTable
+                    + " WHERE id = 1")
+            .collectAsList();
+    assertEquals(1, rows.size());
+    assertEquals(1, rows.get(0).getInt(0));
+    assertEquals("a", rows.get(0).getString(1));
+    assertTrue(rows.get(0).getLong(2) >= 0, "Blob position should be non-negative");
+    assertEquals(10L, rows.get(0).getLong(3));
+
+    // Filter on a virtual column without projecting it or the base column
+    rows =
+        spark
+            .sql("SELECT id FROM " + fqTable + " WHERE content__blob_size > 5 ORDER BY id")
+            .collectAsList();
+    assertEquals(1, rows.size());
+    assertEquals(1, rows.get(0).getInt(0));
+
+    // Filter on a virtual column together with the base column and a pushable predicate
+    rows =
+        spark
+            .sql(
+                "SELECT id, content, content__blob_size FROM "
+                    + fqTable
+                    + " WHERE content__blob_size = 2 AND id >= 1 ORDER BY id")
+            .collectAsList();
+    assertEquals(1, rows.size());
+    assertEquals(2, rows.get(0).getInt(0));
+    assertNotNull(rows.get(0).get(1));
+    assertEquals(2L, rows.get(0).getLong(2));
+
+    spark.sql("DROP TABLE IF EXISTS " + fqTable);
+  }
+
+  @Test
   public void testBlobV2SupportsSqlInsertAndDataFrameAppend() {
     String tableName = "blob_v2_sql_" + System.currentTimeMillis();
 
@@ -1154,9 +1205,76 @@ public abstract class BaseBlobCreateTableTest {
                         + " (id INT, data BINARY) USING lance TBLPROPERTIES ("
                         + "'data.lance.encoding' = 'blob', 'file_format_version' = '2.x')"));
     assertTrue(
-        ex.getMessage() != null && ex.getMessage().toLowerCase().contains("version"),
+        ex.getMessage() != null
+            && ex.getMessage().contains("file_format_version")
+            && ex.getMessage().contains("2.x"),
         "creating with a malformed file_format_version must fail mentioning the version, but got "
             + ex.getMessage());
+  }
+
+  /** A write-time version of 2.2 wins over a stage-time 2.1, and Lance stores the blob as v2. */
+  @Test
+  public void testCreateWithWriteTimeVersion22StoresBlobV1AsBlobV2() throws Exception {
+    String table = catalogName + ".default.blob_v1_override_22_" + System.currentTimeMillis();
+    blobDataFrame()
+        .writeTo(table)
+        .using("lance")
+        .tableProperty("data.lance.encoding", "blob")
+        .tableProperty("file_format_version", "2.1")
+        .option("file_format_version", "2.2")
+        .create();
+
+    assertTrue(BlobUtils.isBlobV2SparkField(spark.table(table).schema().apply("data")));
+    assertFalse(
+        spark
+            .table(table)
+            .schema()
+            .apply("data")
+            .metadata()
+            .contains(BlobUtils.LANCE_ENCODING_BLOB_KEY));
+    Row descriptor = spark.sql("SELECT data.size FROM " + table).first();
+    assertEquals(4L, descriptor.getLong(0));
+
+    spark.sql("DROP TABLE IF EXISTS " + table);
+  }
+
+  @Test
+  public void testCreateRejectsWriteTimeVersionThatCannotStoreBlobV2() {
+    String table = catalogName + ".default.blob_v2_override_21_" + System.currentTimeMillis();
+    Exception ex =
+        assertThrows(
+            Exception.class,
+            () ->
+                blobDataFrame()
+                    .writeTo(table)
+                    .using("lance")
+                    .tableProperty("data.lance.encoding", "blob")
+                    .tableProperty("file_format_version", "2.2")
+                    .option("file_format_version", "2.1")
+                    .create());
+    assertTrue(
+        rootCauseMessage(ex).contains("Blob v2 columns [data]"),
+        "unexpected error: " + rootCauseMessage(ex));
+    assertFalse(spark.catalog().tableExists(table), "the failed create must not leave a table");
+  }
+
+  private Dataset<Row> blobDataFrame() {
+    StructType schema =
+        new StructType(
+            new StructField[] {
+              DataTypes.createStructField("id", DataTypes.IntegerType, false),
+              DataTypes.createStructField("data", DataTypes.BinaryType, true)
+            });
+    return spark.createDataFrame(
+        Collections.singletonList(RowFactory.create(1, "blob".getBytes(StandardCharsets.UTF_8))),
+        schema);
+  }
+
+  private static String rootCauseMessage(Throwable t) {
+    while (t.getCause() != null && t.getCause() != t) {
+      t = t.getCause();
+    }
+    return String.valueOf(t.getMessage());
   }
 
   private static String bytesToHex(byte[] bytes) {

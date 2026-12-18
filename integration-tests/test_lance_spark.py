@@ -12,6 +12,7 @@ Test organization follows the Lance documentation structure:
 - DML (Data Manipulation Language): INSERT, UPDATE, DELETE, MERGE, ADD COLUMN, UPDATE COLUMN operations
 """
 
+import json
 import os
 import time
 import pytest
@@ -258,13 +259,13 @@ class TestDDLTable:
         assert "test_table" not in table_names
 
 
-@pytest.mark.requires_rest
 class TestDDLRenameTable:
-    """Test ALTER TABLE ... RENAME TO operations.
+    """Test ALTER TABLE ... RENAME TO operations."""
 
-    Rename is only supported on REST-based backends (e.g. LanceDB Cloud).
-    Tests are auto-skipped on directory-based backends via the ``requires_rest`` marker.
-    """
+    @pytest.fixture(autouse=True)
+    def _skip_glue(self, spark):
+        if getattr(spark, "_lance_backend", None) == "glue":
+            pytest.skip("The Glue namespace does not support rename")
 
     def test_rename_table(self, spark):
         """Rename succeeds and data is preserved under the new name."""
@@ -301,7 +302,7 @@ class TestDDLRenameTable:
         spark.sql("CREATE TABLE default.test_table (id INT)")
         spark.sql("CREATE TABLE default.test_table_renamed (id INT)")
 
-        with pytest.raises(Exception, match="TABLE_ALREADY_EXISTS"):
+        with pytest.raises(Exception, match="TABLE_OR_VIEW_ALREADY_EXISTS"):
             spark.sql(
                 "ALTER TABLE default.test_table RENAME TO default.test_table_renamed"
             )
@@ -358,6 +359,40 @@ class TestDDLStagingTable:
         assert result[0].id == 1
         assert result[0].name == "Alice"
         assert result[2].id == 3
+
+    @pytest.mark.rest_dir_compatible
+    @pytest.mark.parametrize("create_as_select", [False, True], ids=["create", "ctas"])
+    def test_create_and_replace_table_properties(self, spark, create_as_select):
+        schema = "" if create_as_select else "(id INT)"
+        query = "AS SELECT 1 AS id" if create_as_select else ""
+        spark.sql(f"""
+            CREATE TABLE default.test_table {schema} USING lance
+            OPTIONS ('app.option' = 'persisted')
+            TBLPROPERTIES ('app.owner' = 'old', 'app.retained' = 'keep')
+            {query}
+        """)
+        spark.sql("REFRESH TABLE default.test_table")
+        props = dict(spark.sql("SHOW TBLPROPERTIES default.test_table").collect())
+        assert props["app.owner"] == "old"
+        assert props["app.option"] == "persisted"
+        assert "option.app.option" not in props
+
+        spark.sql("INSERT INTO default.test_table VALUES (3)")
+        assert [row.id for row in spark.table("default.test_table").orderBy("id").collect()] == (
+            [1, 3] if create_as_select else [3]
+        )
+
+        spark.sql("""
+            REPLACE TABLE default.test_table USING lance
+            TBLPROPERTIES ('app.owner' = 'new') AS SELECT 2 AS id
+        """)
+        spark.sql("REFRESH TABLE default.test_table")
+        props = dict(spark.sql("SHOW TBLPROPERTIES default.test_table").collect())
+        assert props["app.owner"] == "new"
+        assert props["app.retained"] == "keep"
+        assert props["app.option"] == "persisted"
+        assert "option.app.option" not in props
+        assert [row.id for row in spark.table("default.test_table").collect()] == [2]
 
     def test_replace_table_as_select(self, spark, test_table):
         """Test REPLACE TABLE AS SELECT (RTAS) replaces data."""
@@ -537,6 +572,76 @@ class TestDDLStagingTable:
 class TestDDLAlterTableProperties:
     """Test ALTER TABLE SET/UNSET TBLPROPERTIES operations."""
 
+    @pytest.mark.parametrize("property_key", [
+        "embedding.arrow.fixed-size-list.size", "embedding.arrow.float16",
+        "payload.arrow.fixed-size-binary.byte-width", "text.arrow.large_var_char",
+        "payload.lance.encoding", "text.lance.compression", "text.lance.compression-level",
+        "text.lance.structural-encoding", "text.lance.rle-threshold", "text.lance.bss",
+    ])
+    def test_schema_property_set_rejected_atomically(self, spark, property_key):
+        spark.sql("CREATE TABLE default.test_table (embedding ARRAY<FLOAT>, payload BINARY, text STRING)")
+        spark.sql("ALTER TABLE default.test_table SET TBLPROPERTIES ('team' = 'search')")
+        with pytest.raises(Exception, match="Cannot set property .* because column .* already exists"):
+            spark.sql(f"""
+                ALTER TABLE default.test_table
+                SET TBLPROPERTIES ('team' = 'changed', '{property_key}' = '1')
+            """)
+        properties = {
+            row.key: row.value
+            for row in spark.sql("SHOW TBLPROPERTIES default.test_table").collect()
+        }
+        assert properties["team"] == "search"
+        assert property_key not in properties
+
+    def test_future_column_schema_property_can_be_set(self, spark):
+        spark.sql("CREATE TABLE default.test_table (id INT, name STRING)")
+        spark.sql("""
+            ALTER TABLE default.test_table
+            SET TBLPROPERTIES ('content.lance.encoding' = 'blob', 'team' = 'search')
+        """)
+        properties = {
+            row.key: row.value
+            for row in spark.sql("SHOW TBLPROPERTIES default.test_table").collect()
+        }
+        assert properties["content.lance.encoding"] == "blob"
+        assert properties["team"] == "search"
+
+    def test_existing_and_future_schema_properties_rejected_together(self, spark):
+        spark.sql("CREATE TABLE default.test_table (id INT, name STRING)")
+        spark.sql("ALTER TABLE default.test_table SET TBLPROPERTIES ('team' = 'search')")
+        with pytest.raises(Exception, match="Cannot set property .* because column .* already exists"):
+            spark.sql("""
+                ALTER TABLE default.test_table
+                SET TBLPROPERTIES (
+                    'name.lance.compression' = 'zstd',
+                    'content.lance.encoding' = 'blob',
+                    'team' = 'changed'
+                )
+            """)
+        properties = {
+            row.key: row.value
+            for row in spark.sql("SHOW TBLPROPERTIES default.test_table").collect()
+        }
+        assert properties["team"] == "search"
+        assert "content.lance.encoding" not in properties
+        assert "name.lance.compression" not in properties
+
+    @pytest.mark.parametrize("size", [128, 756])
+    def test_vector_dimension_set_rejected(self, spark, size):
+        spark.sql("""
+            CREATE TABLE default.test_table (embedding ARRAY<FLOAT>) USING lance
+            TBLPROPERTIES ('embedding.arrow.fixed-size-list.size' = '756')
+        """)
+        with pytest.raises(Exception, match="Cannot set property .* because column .* already exists"):
+            spark.sql(f"""
+                ALTER TABLE default.test_table
+                SET TBLPROPERTIES ('embedding.arrow.fixed-size-list.size' = '{size}')
+            """)
+        assert spark.table("default.test_table").schema["embedding"].metadata[
+            "arrow.fixed-size-list.size"
+        ] == 756
+
+    @pytest.mark.rest_dir_compatible
     def test_set_tblproperties(self, spark):
         """SET TBLPROPERTIES stores properties visible via SHOW TBLPROPERTIES."""
         spark.sql("""
@@ -544,7 +649,11 @@ class TestDDLAlterTableProperties:
         """)
         spark.sql("""
             ALTER TABLE default.test_table
-            SET TBLPROPERTIES ('team' = 'data-eng', 'version' = '2.0')
+            SET TBLPROPERTIES (
+                'team' = 'data-eng', 'version' = '2.0', 'App.Owner' = 'analytics',
+                'storage.secret_access_key' = 'test-secret',
+                'OPTION.Transaction_Properties.request' = 'ignored'
+            )
         """)
 
         rows = spark.sql("SHOW TBLPROPERTIES default.test_table").collect()
@@ -552,6 +661,9 @@ class TestDDLAlterTableProperties:
 
         assert props["team"] == "data-eng"
         assert props["version"] == "2.0"
+        assert props["App.Owner"] == "analytics"
+        assert "storage.secret_access_key" not in props
+        assert "OPTION.Transaction_Properties.request" not in props
 
     def test_unset_tblproperties(self, spark):
         """UNSET TBLPROPERTIES removes a previously set property."""
@@ -2094,6 +2206,75 @@ class TestDQLSelect:
 class TestDMLInsert:
     """Test DML INSERT INTO operations."""
 
+    @pytest.mark.rest_dir_compatible
+    @pytest.mark.parametrize("encoding", ["json", "prefixed"])
+    def test_transaction_properties(self, spark, record_property, encoding):
+        jvm = spark._jvm
+        namespace = spark.sparkContext._gateway.new_array(jvm.java.lang.String, 1)
+        namespace[0] = "default"
+        identifier = jvm.org.apache.spark.sql.connector.catalog.Identifier.of(
+            namespace, "test_table"
+        )
+        catalog = spark._jsparkSession.sessionState().catalogManager().catalog(
+            LANCE_CATALOG
+        )
+
+        def read_properties():
+            table = catalog.loadTable(identifier)
+            dataset = jvm.org.lance.spark.utils.Utils.openDatasetBuilder(
+                table.readOptions()
+            ).build()
+            try:
+                transaction = dataset.readTransaction().get()
+                try:
+                    return dict(
+                        transaction.transactionProperties().orElse(
+                            jvm.java.util.Collections.emptyMap()
+                        )
+                    )
+                finally:
+                    transaction.close()
+            finally:
+                dataset.close()
+
+        writer = spark.createDataFrame([(1,)], "id INT").writeTo(
+            "default.test_table"
+        ).using("lance")
+        if encoding == "json":
+            properties = {"RequestID": "create-\u96ea", "": ""}
+            writer.option("transaction_properties", json.dumps(properties))
+        else:
+            properties = {"requestid": "create-\u96ea", "empty": ""}
+            writer.option("TrAnSaCtIoN_PrOpErTiEs.ReQuEsTiD", "create-\u96ea")
+            writer.option("transaction_properties.empty", "")
+        writer.create()
+        record_property(
+            "managed_versioning", catalog.loadTable(identifier).getManagedVersioning()
+        )
+        assert read_properties() == properties
+        assert spark.table("default.test_table").count() == 1
+        with pytest.raises(Exception, match="not both"):
+            spark.createDataFrame([(1,)], "id INT").writeTo(
+                "default.mixed_properties"
+            ).using("lance").option(
+                "transaction_properties", "{}"
+            ).option(
+                "transaction_properties.request_id", "mixed"
+            ).create()
+        assert "mixed_properties" not in {
+            table.name for table in spark.catalog.listTables("default")
+        }
+        assert read_properties() == properties
+        jvm.org.lance.spark.LanceSpark.executeSql(
+            spark._jsparkSession,
+            "DELETE FROM default.test_table",
+            _java_hash_map(spark, {"RequestID": "delete-all"}),
+        )
+        assert read_properties() == {"RequestID": "delete-all"}
+        assert spark.table("default.test_table").count() == 0
+        spark.sql("INSERT INTO default.test_table VALUES (2)")
+        assert read_properties() == {}
+
     def test_insert_into_values(self, spark):
         """Test INSERT INTO with VALUES clause."""
         spark.sql("""
@@ -2265,6 +2446,58 @@ class TestDMLUpdate:
 
 class TestDMLDelete:
     """Test DML DELETE FROM operations."""
+
+    @pytest.mark.skipif(
+        SPARK_VERSION < Version("3.5"),
+        reason="Executor-side DELETE is implemented for Spark 3.5+",
+    )
+    @pytest.mark.rest_dir_compatible
+    @pytest.mark.parametrize("stable_row_ids", [False, True])
+    def test_delete_across_fragments_preserves_snapshot(self, spark, stable_row_ids):
+        spark.sql(f"""
+            CREATE TABLE default.test_table (id INT)
+            TBLPROPERTIES ('enable_stable_row_ids' = '{str(stable_row_ids).lower()}')
+        """)
+        # Separate single-partition appends give DELETE both whole and partial fragments.
+        for start in range(0, 24, 6):
+            (spark.range(start, start + 6, numPartitions=1)
+             .selectExpr("CAST(id AS INT) AS id")
+             .writeTo("default.test_table").append())
+
+        before = spark.sql("""
+            SELECT id, _rowid, _rowaddr, _fragid FROM default.test_table
+        """).collect()
+        assert len({row._fragid for row in before}) == 4
+        spark.sql("ALTER TABLE default.test_table CREATE TAG before_delete")
+        expected = {
+            row.id: (row._rowid, row._rowaddr)
+            for row in before if row.id >= 6 and row.id % 2 == 1
+        }
+
+        settings = {
+            "spark.sql.shuffle.partitions": "4",
+            "spark.sql.adaptive.enabled": "false",
+        }
+        previous = {key: spark.conf.get(key) for key in settings}
+        try:
+            for key, value in settings.items():
+                spark.conf.set(key, value)
+            for condition in ["id < 6 OR id % 2 = 0", "id < 6 OR id % 2 = 0", "id < 0"]:
+                spark.sql(f"DELETE FROM default.test_table WHERE {condition}")
+                after = spark.sql("""
+                    SELECT id, _rowid, _rowaddr FROM default.test_table
+                """).collect()
+                assert {row.id: (row._rowid, row._rowaddr) for row in after} == expected
+
+            spark.sql("DELETE FROM default.test_table")
+            assert spark.table("default.test_table").count() == 0
+            historical = spark.sql("""
+                SELECT id FROM default.test_table VERSION AS OF 'before_delete' ORDER BY id
+            """).collect()
+            assert [row.id for row in historical] == list(range(24))
+        finally:
+            for key, value in previous.items():
+                spark.conf.set(key, value)
 
     def test_delete_with_condition(self, spark):
         """Test DELETE FROM with WHERE clause."""
@@ -2461,7 +2694,11 @@ class TestDMLAddColumn:
         assert "invalid_content" not in field_names
 
     def test_add_blob_column_without_encoding_property_stays_binary(self, spark, test_table):
-        """Test that a blob column added without its encoding property stays BINARY."""
+        """A column added without its encoding property stays BINARY.
+
+        Setting the encoding property after the column exists is rejected, so the
+        stored type cannot be converted afterward.
+        """
         spark.sql(f"""
             CREATE TABLE {test_table} (
                 id INT,
@@ -2495,10 +2732,11 @@ class TestDMLAddColumn:
         )
         assert content_type == "binary"
 
-        spark.sql(f"""
-            ALTER TABLE {test_table}
-            SET TBLPROPERTIES ('content.lance.encoding' = 'blob')
-        """)
+        with pytest.raises(Exception, match="Cannot set property .* because column .* already exists"):
+            spark.sql(f"""
+                ALTER TABLE {test_table}
+                SET TBLPROPERTIES ('content.lance.encoding' = 'blob')
+            """)
 
         content_type_after_property = next(
             row.data_type
@@ -2506,6 +2744,11 @@ class TestDMLAddColumn:
             if row.col_name == "content"
         )
         assert content_type_after_property == "binary"
+        properties = {
+            row.key: row.value
+            for row in spark.sql(f"SHOW TBLPROPERTIES {test_table}").collect()
+        }
+        assert "content.lance.encoding" not in properties
 
     def test_add_blob_column_with_mismatched_encoding_property_stays_binary(
         self, spark, test_table
@@ -3060,6 +3303,9 @@ class TestDQLTimeTravel:
         assert len(result) == 1
         assert result[0].id == 1
 
+        if SPARK_VERSION >= Version("4.3"):
+            assert spark.read.table("default.test_table@v2").collect() == result
+
     def test_tag_as_of_excludes_data_inserted_after_tag_creation(self, spark):
         """Test that a tag remains on its snapshot after the main table advances."""
         spark.sql("""
@@ -3383,6 +3629,12 @@ class TestDQLBranchRead:
     def test_existing_table_wins_over_branch_identifier(self, spark):
         if getattr(spark, "_lance_backend", None) == "glue":
             pytest.skip("Glue table identifiers are database.table")
+        if spark.conf.get(f"spark.sql.catalog.{LANCE_CATALOG}.impl") == "dir":
+            # BaseBranchDDLTest covers this through a directory namespace that resolves the
+            # branch identifier to another table.
+            pytest.skip(
+                "A directory namespace cannot create a table under another table's name"
+            )
         spark.sql("CREATE TABLE default.test_table (id INT, name STRING)")
         spark.sql("INSERT INTO default.test_table VALUES (1, 'branch_row')")
         spark.sql("ALTER TABLE default.test_table CREATE BRANCH audit")
@@ -3506,12 +3758,11 @@ class TestStableRowIds:
 
     Version column behavior with and without enable_stable_row_ids
     ---------------------------------------------------------------
-    The Lance engine always populates _row_created_at_version and
-    _row_last_updated_at_version, but the values differ:
+    The Lance engine populates _row_created_at_version and
+    _row_last_updated_at_version only for tables with stable row IDs:
 
     enable_stable_row_ids=false (default):
-      Both columns return a baseline value of 1, regardless of the
-      actual operation version.
+      Reading either column fails.
 
     enable_stable_row_ids=true:
       Columns reflect actual operation versions. Examples (v1=CREATE):
@@ -3552,13 +3803,8 @@ class TestStableRowIds:
             assert row._row_created_at_version is not None
             assert row._row_last_updated_at_version is not None
 
-    def test_default_behavior_no_stable_row_ids(self, spark):
-        """Test version columns without enable_stable_row_ids.
-
-        Without enable_stable_row_ids the Lance engine still populates
-        _row_created_at_version and _row_last_updated_at_version, but
-        returns a baseline value of 1 instead of the actual operation version.
-        """
+    def test_version_columns_require_stable_row_ids(self, spark):
+        """Test that reading version columns requires enable_stable_row_ids."""
         spark.sql("""
             CREATE TABLE default.test_table (
                 id INT,
@@ -3573,17 +3819,9 @@ class TestStableRowIds:
             (2, 'Bob', 200)
         """)
 
-        result = spark.sql("""
-            SELECT id, _row_created_at_version, _row_last_updated_at_version
-            FROM default.test_table
-            ORDER BY id
-        """).collect()
-
-        assert len(result) == 2
-        for row in result:
-            # Without stable row IDs, Lance returns 1 (baseline) for both columns
-            assert row._row_created_at_version == 1
-            assert row._row_last_updated_at_version == 1
+        for column in ("_row_created_at_version", "_row_last_updated_at_version"):
+            with pytest.raises(Exception, match="requires stable row ids"):
+                spark.sql(f"SELECT id, {column} FROM default.test_table").collect()
 
     @requires_update_or_merge
     def test_cdc_incremental_ingestion_pattern(self, spark):
@@ -3592,12 +3830,12 @@ class TestStableRowIds:
         Simulates a CDC pipeline that tracks the last processed version and
         incrementally processes changes using version tracking columns.
         """
+        # Empty CTAS establishes a single-version baseline for the CDC checkpoints below.
         spark.sql("""
-            CREATE TABLE default.test_table (
-                id INT,
-                name STRING,
-                value INT
-            ) TBLPROPERTIES ('enable_stable_row_ids' = 'true')
+            CREATE TABLE default.test_table USING lance
+            TBLPROPERTIES ('enable_stable_row_ids' = 'true')
+            AS SELECT 0 AS id, CAST(NULL AS STRING) AS name, CAST(NULL AS INT) AS value
+            WHERE false
         """)
 
         # v2: Initial data load
@@ -3720,6 +3958,7 @@ class TestStableRowIds:
             except Exception:
                 print(f"Storage key {key} not set for this backend, skipping")
 
+        spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {catalog_name}.default")
         return catalog_name
 
     def test_catalog_level_stable_row_ids(self, spark):
@@ -3945,6 +4184,29 @@ class TestDQLFullTextSearch:
         assert 1 in ids
         assert 4 in ids
         assert 6 in ids
+
+    def test_lance_multi_match_and_operator(self, spark):
+        """operator=AND requires all query terms within one column, not one hit per column."""
+        rows = spark.sql(
+            "SELECT id FROM default.fts_docs "
+            "WHERE lance_multi_match('apache spark', 'operator=AND', title, body)"
+        ).collect()
+        ids = sorted([r.id for r in rows])
+        assert ids == [1, 4, 6]
+
+        rows = spark.sql(
+            "SELECT id FROM default.fts_docs "
+            "WHERE lance_multi_match('introduction apache', 'operator=AND', title, body)"
+        ).collect()
+        ids = sorted([r.id for r in rows])
+        assert ids == []
+
+        rows = spark.sql(
+            "SELECT id FROM default.fts_docs "
+            "WHERE lance_multi_match('introduction apache', title, body)"
+        ).collect()
+        ids = sorted([r.id for r in rows])
+        assert ids == [1, 4, 6]
 
     def test_show_functions_lists_fts(self, spark):
         """SHOW FUNCTIONS returns all three FTS function names."""

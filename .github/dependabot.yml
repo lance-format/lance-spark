@@ -22,6 +22,6 @@ updates:
       github-actions:
         patterns:
           - "*"
-    # "ci" prefix so Dependabot PR titles pass the pr-title.yml commitlint check.
+    # "ci" prefix so Dependabot PR titles pass the PR Title Check.
     commit-message:
       prefix: "ci"

@@ -125,9 +125,7 @@ case class RefreshIndexExec(
     Seq("build_mode", "rows_per_range").foreach { option =>
       args.find(_.name == option).foreach { _ =>
         throw new IllegalArgumentException(
-          s"$option is not supported for REFRESH INDEX: range mode redistributes and sorts the " +
-            "whole table, which an incremental refresh does not do. Use CREATE INDEX to rebuild " +
-            "with build_mode = 'range'.")
+          s"$option is not supported for REFRESH INDEX. Use num_segments to control build parallelism.")
       }
     }
     args.find(_.name == "num_segments").map(IndexUtils.parseNumSegments)
@@ -167,11 +165,13 @@ case class RefreshIndexExec(
       throw new IllegalStateException(
         s"Index '$indexName' declares no indexed field; rebuild it with CREATE INDEX")
     }
-    if (fieldIds.size() != 1) {
+    // Since Lance 15, fields() may hold only the key and coveringFields() the carried columns.
+    if (fieldIds.size() != 1 || segments.exists(!_.coveringFields().isEmpty)) {
       throw new UnsupportedOperationException(
-        s"REFRESH INDEX does not support index '$indexName': it declares ${fieldIds.size()} " +
-          "fields, and a refreshed segment would only cover the column it is keyed on. Rebuild it " +
-          "with ALTER TABLE ... CREATE INDEX instead.")
+        s"REFRESH INDEX does not support index '$indexName': it declares more than one field, " +
+          "and a refreshed segment would only cover the column it is keyed on. ALTER TABLE ... " +
+          "CREATE INDEX would replace it with an index on one column that carries no other " +
+          "columns.")
     }
     val fieldId = fieldIds.get(0)
     val column = Option(FieldPathUtils.pathByFieldId(ds.getLanceSchema, fieldId)).getOrElse {

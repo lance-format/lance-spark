@@ -16,8 +16,6 @@ package org.lance.spark;
 import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.Transaction;
-import org.lance.WriteDatasetBuilder;
-import org.lance.WriteParams;
 import org.lance.memwal.ShardingSpec;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.errors.ErrorCode;
@@ -43,11 +41,14 @@ import org.lance.spark.function.LanceMultiMatchFunction;
 import org.lance.spark.function.LancePhraseFunction;
 import org.lance.spark.sharding.SparkLanceShardingUtils;
 import org.lance.spark.utils.Optional;
+import org.lance.spark.utils.SchemaConverter;
 import org.lance.spark.utils.Utils;
 import org.lance.spark.write.StagedCommit;
 import org.lance.spark.write.StagedCommitOptions;
 
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.analysis.NamespaceAlreadyExistsException;
 import org.apache.spark.sql.catalyst.analysis.NoSuchFunctionException;
 import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException;
@@ -64,6 +65,8 @@ import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.catalog.TableChange;
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction;
 import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.types.MetadataBuilder;
+import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 import org.apache.spark.sql.util.LanceArrowUtils;
@@ -76,6 +79,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -172,6 +176,21 @@ public abstract class BaseLanceNamespaceSparkCatalog
     return CreateTableSpec.resolve(schema, properties, catalogConfig.getFileFormatVersion());
   }
 
+  /** Replace-time schema and file format version resolution for an existing dataset. */
+  private CreateTableSpec resolveReplaceSpec(
+      StructType schema, Map<String, String> properties, Dataset existingDataset) {
+    try {
+      return CreateTableSpec.resolveForReplace(
+          schema,
+          properties,
+          catalogConfig.getFileFormatVersion(),
+          existingDataset.getLanceFileFormatVersion());
+    } catch (RuntimeException e) {
+      existingDataset.close();
+      throw e;
+    }
+  }
+
   /**
    * Extracts the full dataset URI from an identifier. For LanceIdentifier, uses location(). For
    * path-based regular identifiers, reconstructs the path from namespace and name.
@@ -241,26 +260,48 @@ public abstract class BaseLanceNamespaceSparkCatalog
     }
 
     // Initialize the namespace with proper configuration
-    Map<String, String> namespaceOptions = new HashMap<>(options);
+    Map<String, String> namespaceOptions = buildNamespaceOptions(impl, options);
 
     // Save namespace impl and properties for serialization to workers
     this.namespaceImpl = impl;
     this.namespaceProperties = new HashMap<>(namespaceOptions);
 
     // Use the global buffer allocator
-    LanceRuntime.registerKnownNamespaceImpl(impl);
-    this.namespace = LanceNamespace.connect(impl, namespaceOptions, LanceRuntime.allocator());
+    this.namespace = LanceRuntime.getOrCreateNamespace(impl, namespaceOptions);
 
     // Handle single-level namespace configuration
     if (options.containsKey(CONFIG_SINGLE_LEVEL_NS)) {
       this.singleLevelNs = Boolean.parseBoolean(options.get(CONFIG_SINGLE_LEVEL_NS));
     } else if ("rest".equals(impl)) {
       // For REST: auto-detect based on whether ListNamespaces works
-      this.singleLevelNs = determineSingleLevelNsForRest();
+      this.singleLevelNs = determineSingleLevelNsForRest(this.namespace, this.parentPrefix);
     } else {
       // Default: multi-level namespace mode (manifest mode)
       this.singleLevelNs = false;
     }
+  }
+
+  static Map<String, String> buildNamespaceOptions(String impl, CaseInsensitiveStringMap options) {
+    Map<String, String> namespaceOptions = new HashMap<>(options);
+    if ("hive2".equals(impl)
+        || "hive3".equals(impl)
+        || "org.lance.namespace.hive2.Hive2Namespace".equals(impl)
+        || "org.lance.namespace.hive3.Hive3Namespace".equals(impl)) {
+      Configuration conf = SparkSession.active().sessionState().newHadoopConf();
+      // Discard the case-folded copies before preserving the original Hadoop property names.
+      namespaceOptions.keySet().removeIf(key -> key.startsWith("hadoop."));
+      options
+          .asCaseSensitiveMap()
+          .forEach(
+              (key, value) -> {
+                if (key.regionMatches(true, 0, "hadoop.", 0, "hadoop.".length()) && value != null) {
+                  conf.set(key.substring("hadoop.".length()), value);
+                }
+              });
+      conf.forEach(entry -> namespaceOptions.put("hadoop." + entry.getKey(), entry.getValue()));
+    }
+
+    return namespaceOptions;
   }
 
   @Override
@@ -652,244 +693,43 @@ public abstract class BaseLanceNamespaceSparkCatalog
       Identifier ident, StructType schema, Transform[] partitions, Map<String, String> properties)
       throws TableAlreadyExistsException, NoSuchNamespaceException {
 
-    ShardingSpec shardingSpec = SparkLanceShardingUtils.fromSparkTransforms(partitions);
-
-    // Handle path-based access
-    if (isPathBasedIdentifier(ident)) {
-      return createTableAtPath(ident, schema, properties, shardingSpec);
-    }
-
-    // Require namespace to be configured for namespace-based access
-    if (pathBasedOnly || namespace == null) {
+    boolean pathBased = isPathBasedIdentifier(ident);
+    if (!pathBased && (pathBasedOnly || namespace == null)) {
       throw new IllegalStateException(
           "Namespace not configured. Use 'impl' config for namespace-based access.");
     }
-
-    // Custom LOCATION: register an existing dataset, or create a new one at the given path.
-    String userLocation = properties.get(CREATE_TABLE_PROPERTY_LOCATION);
-    if (userLocation != null && !userLocation.trim().isEmpty()) {
-      return createTableAtLocation(
-          ident, schema, partitions, properties, userLocation, shardingSpec);
-    }
-
-    Identifier actualIdent = transformIdentifierForApi(ident);
-
-    // Build the table ID for credential vending
-    List<String> tableIdList = buildTableId(actualIdent);
-
-    CreateTableSpec spec = resolveCreateSpec(schema, properties);
-    StructType processedSchema = spec.schema();
-    String fileFormatVersion = spec.fileFormatVersion();
-
-    // Create dataset using namespace - WriteDatasetBuilder handles declareTable internally
-    // and properly leverages namespace client for credential vending
-    String location;
-    WriteDatasetBuilder writeBuilder =
-        Dataset.write()
-            .allocator(LanceRuntime.allocator())
-            .namespaceClient(namespace)
-            .tableId(tableIdList)
-            .schema(LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true))
-            .mode(WriteParams.WriteMode.CREATE)
-            .enableStableRowIds(catalogConfig.isEnableStableRowIds(properties))
-            .storageOptions(catalogConfig.getStorageOptions());
-    if (fileFormatVersion != null) {
-      writeBuilder.dataStorageVersion(fileFormatVersion);
-    }
-    // Call describeTable to get initial storage options for Spark dataset wrapper
-    DescribeTableRequest describeRequest = new DescribeTableRequest();
-    tableIdList.forEach(describeRequest::addIdItem);
-    DescribeTableResponse describeResponse;
-    Map<String, String> initialStorageOptions;
-    boolean managedVersioning;
-    Map<String, String> tableProperties = copyUserTableProperties(properties);
-    try (Dataset dataset = writeBuilder.execute()) {
-      location = dataset.uri();
-      describeResponse = namespace.describeTable(describeRequest);
-      initialStorageOptions = describeResponse.getStorageOptions();
-      managedVersioning = Boolean.TRUE.equals(describeResponse.getManagedVersioning());
-      SparkLanceShardingUtils.initializeMemWal(
-          dataset,
-          SparkLanceShardingUtils.fromSparkTransforms(partitions, dataset.getLanceSchema()));
-      Map<String, String> propertiesToPersist =
-          tablePropertiesToPersistOnCreate(properties, managedVersioning);
-      if (!propertiesToPersist.isEmpty()) {
-        persistTableProperties(dataset, propertiesToPersist, managedVersioning, tableIdList);
-      }
-    }
-
-    // Create read options with namespace settings
-    LanceSparkReadOptions readOptions =
-        createReadOptions(
-            location,
-            catalogConfig,
-            Optional.empty(),
-            Optional.of(namespace),
-            Optional.of(tableIdList),
-            name);
-    return createDataset(
-        readOptions,
-        processedSchema,
-        initialStorageOptions,
-        namespaceImpl,
-        namespaceProperties,
-        managedVersioning,
-        fileFormatVersion,
-        tableProperties,
-        null);
-  }
-
-  /**
-   * Handles {@code CREATE TABLE ... LOCATION '<path>'} for namespace-based catalogs. If a Lance
-   * dataset already exists at {@code userLocation}, it is registered as an external table;
-   * otherwise a new dataset is created at that location.
-   */
-  private Table createTableAtLocation(
-      Identifier ident,
-      StructType schema,
-      Transform[] partitions,
-      Map<String, String> properties,
-      String userLocation,
-      ShardingSpec shardingSpec) {
-    Identifier actualIdent = transformIdentifierForApi(ident);
-    List<String> tableIdList = buildTableId(actualIdent);
-    Map<String, String> tableProperties = copyUserTableProperties(properties);
-
-    Optional<ExistingDataset> existing = readExistingDataset(userLocation);
-    if (existing.isPresent()) {
-      // The dataset is registered as it is on storage. Using the schema and version resolved from
-      // the CREATE statement would describe it wrongly -- a v1 blob dataset would be presented as
-      // blob v2, and a null version would let a later write pick Lance's default instead of the
-      // version the dataset actually uses.
-      return registerExistingTable(
-          userLocation,
-          tableIdList,
-          existing.get().schema,
-          tableProperties,
-          existing.get().fileFormatVersion,
-          shardingSpec);
-    }
-
-    CreateTableSpec spec = resolveCreateSpec(schema, properties);
-    StructType processedSchema = spec.schema();
-
-    // Create a new dataset at the requested location.
-    // We use the server-returned location (not userLocation) for both reads and writes so that
-    // the write URI matches what the catalog recorded. The server may normalize the path
-    // (e.g., trailing slash, URI scheme canonicalization).
-    DeclareTableRequest declareRequest = new DeclareTableRequest();
-    tableIdList.forEach(declareRequest::addIdItem);
-    declareRequest.setLocation(userLocation);
-    DeclareTableResponse declareResponse = namespace.declareTable(declareRequest);
-    String location = declareResponse.getLocation();
-    Map<String, String> initialStorageOptions = declareResponse.getStorageOptions();
-    boolean managedVersioning = Boolean.TRUE.equals(declareResponse.getManagedVersioning());
-    String fileFormatVersion = spec.fileFormatVersion();
-
-    try {
-      Map<String, String> merged =
-          LanceRuntime.mergeStorageOptions(
-              catalogConfig.getStorageOptions(), initialStorageOptions);
-      WriteDatasetBuilder writeBuilder =
-          Dataset.write()
-              .allocator(LanceRuntime.allocator())
-              .uri(location)
-              .schema(LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true))
-              .mode(WriteParams.WriteMode.CREATE)
-              .enableStableRowIds(catalogConfig.isEnableStableRowIds(properties))
-              .storageOptions(merged);
-      if (fileFormatVersion != null) {
-        writeBuilder.dataStorageVersion(fileFormatVersion);
-      }
-      try (Dataset dataset = writeBuilder.execute()) {
-        SparkLanceShardingUtils.initializeMemWal(
-            dataset,
-            SparkLanceShardingUtils.fromSparkTransforms(partitions, dataset.getLanceSchema()));
-        Map<String, String> propertiesToPersist =
-            tablePropertiesToPersistOnCreate(properties, managedVersioning);
-        if (!propertiesToPersist.isEmpty()) {
-          persistTableProperties(dataset, propertiesToPersist, managedVersioning, tableIdList);
-        }
-      }
-
-      LanceSparkReadOptions readOptions =
-          createReadOptions(
-              location,
-              catalogConfig,
-              Optional.empty(),
-              Optional.of(namespace),
-              Optional.of(tableIdList),
-              name);
-      return createDataset(
-          readOptions,
-          processedSchema,
-          initialStorageOptions,
-          namespaceImpl,
-          namespaceProperties,
-          managedVersioning,
-          fileFormatVersion,
-          tableProperties,
-          shardingSpec);
-    } catch (Exception e) {
-      // Cleanup declared table on failure
-      deregisterQuietly(tableIdList);
-      throw new RuntimeException("Failed to create table at location: " + location, e);
-    }
-  }
-
-  /**
-   * Creates a table at a direct path. This supports path-based access patterns like
-   * df.write.format("lance").save(path).
-   */
-  private Table createTableAtPath(
-      Identifier ident,
-      StructType schema,
-      Map<String, String> properties,
-      ShardingSpec shardingSpec)
-      throws TableAlreadyExistsException {
-    String datasetUri = getDatasetUri(ident);
-
-    CreateTableSpec spec = resolveCreateSpec(schema, properties);
-    StructType processedSchema = spec.schema();
-    String fileFormatVersion = spec.fileFormatVersion();
-    LanceSparkReadOptions readOptions =
-        createReadOptions(
-            datasetUri, catalogConfig, Optional.empty(), Optional.empty(), Optional.empty(), name);
-
-    Map<String, String> tableProperties = copyUserTableProperties(properties);
-    try {
-      WriteDatasetBuilder writeBuilder =
-          Dataset.write()
-              .allocator(LanceRuntime.allocator())
-              .uri(datasetUri)
-              .schema(LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true))
-              .mode(WriteParams.WriteMode.CREATE)
-              .enableStableRowIds(catalogConfig.isEnableStableRowIds(properties))
-              .storageOptions(readOptions.getStorageOptions());
-      if (fileFormatVersion != null) {
-        writeBuilder.dataStorageVersion(fileFormatVersion);
-      }
-      try (Dataset dataset = writeBuilder.execute()) {
-        SparkLanceShardingUtils.initializeMemWal(dataset, shardingSpec);
-        Map<String, String> propertiesToPersist =
-            tablePropertiesToPersistOnCreate(properties, false);
-        if (!propertiesToPersist.isEmpty()) {
-          persistTableProperties(dataset, propertiesToPersist, false, null);
-        }
-      }
-    } catch (IllegalArgumentException e) {
+    if (!pathBased && tableExists(ident)) {
       throw new TableAlreadyExistsException(ident);
     }
-    return createDataset(
-        readOptions,
-        processedSchema,
-        null,
-        null,
-        null,
-        false,
-        fileFormatVersion,
-        tableProperties,
-        null);
+
+    String userLocation = properties.get(CREATE_TABLE_PROPERTY_LOCATION);
+    if (!pathBased && userLocation != null && !userLocation.trim().isEmpty()) {
+      Optional<ExistingDataset> existing = readExistingDataset(userLocation);
+      if (existing.isPresent()) {
+        // Registration must preserve the existing dataset's schema, format, and config.
+        return registerExistingTable(
+            userLocation,
+            buildTableId(transformIdentifierForApi(ident)),
+            existing.get().schema,
+            copyUserTableProperties(properties),
+            existing.get().fileFormatVersion,
+            SparkLanceShardingUtils.fromSparkTransforms(partitions));
+      }
+    }
+
+    StagedTable staged = stageCreate(ident, schema, partitions, properties);
+    try {
+      staged.commitStagedChanges();
+    } catch (RuntimeException e) {
+      staged.abortStagedChanges();
+      throw e;
+    }
+    try {
+      // Return an ordinary table so subsequent writes cannot reuse the create transaction.
+      return loadTable(ident);
+    } catch (NoSuchTableException e) {
+      throw new IllegalStateException("Created table cannot be loaded: " + ident, e);
+    }
   }
 
   /** Probe whether a Lance dataset already exists at the given location. */
@@ -991,6 +831,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
   public Table alterTable(Identifier ident, TableChange... changes) throws NoSuchTableException {
     Map<String, String> propsToSet = new HashMap<>();
     Set<String> keysToRemove = new HashSet<>();
+    List<StructField> columnsToAdd = new ArrayList<>();
 
     for (TableChange change : changes) {
       if (change instanceof TableChange.SetProperty) {
@@ -999,22 +840,37 @@ public abstract class BaseLanceNamespaceSparkCatalog
       } else if (change instanceof TableChange.RemoveProperty) {
         TableChange.RemoveProperty removeProp = (TableChange.RemoveProperty) change;
         keysToRemove.add(removeProp.property());
+      } else if (change instanceof TableChange.AddColumn) {
+        TableChange.AddColumn addColumn = (TableChange.AddColumn) change;
+        if (addColumn.fieldNames().length != 1
+            || !addColumn.isNullable()
+            || addColumn.position() != null
+            || addColumn.defaultValue() != null) {
+          throw new UnsupportedOperationException(
+              "ADD COLUMNS supports only nullable top-level columns "
+                  + "without a position or default.");
+        }
+        MetadataBuilder metadata = new MetadataBuilder();
+        if (addColumn.comment() != null) {
+          metadata.putString("comment", addColumn.comment());
+        }
+        columnsToAdd.add(
+            new StructField(
+                addColumn.fieldNames()[0], addColumn.dataType(), true, metadata.build()));
       } else {
         throw new UnsupportedOperationException(
             "Unsupported table change type: "
                 + change.getClass().getSimpleName()
-                + ". Only SET/UNSET TBLPROPERTIES is supported.");
+                + ". Only ADD COLUMNS and SET/UNSET TBLPROPERTIES are supported.");
       }
     }
 
-    if (propsToSet.containsKey(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)
-        || keysToRemove.contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)) {
+    if (!columnsToAdd.isEmpty() && (!propsToSet.isEmpty() || !keysToRemove.isEmpty())) {
       throw new UnsupportedOperationException(
-          LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
-              + " can only be set at table creation.");
+          "Adding columns and changing table properties in one operation is not supported.");
     }
 
-    if (propsToSet.isEmpty() && keysToRemove.isEmpty()) {
+    if (columnsToAdd.isEmpty() && propsToSet.isEmpty() && keysToRemove.isEmpty()) {
       // No changes to apply, just return the current table
       return loadTable(ident);
     }
@@ -1022,18 +878,84 @@ public abstract class BaseLanceNamespaceSparkCatalog
     ResolvedTable resolved = resolveIdentifier(ident);
 
     try (Dataset dataset = Utils.openDatasetBuilder(resolved.readOptions).build()) {
-      // Dataset.updateConfig uses replace semantics (overwrites entire config),
-      // so we must read-merge-write to preserve existing properties.
-      Map<String, String> merged = new HashMap<>(dataset.getConfig());
-      merged.putAll(propsToSet);
-      keysToRemove.forEach(merged::remove);
-      boolean managedVersioning =
-          resolved.describeResponse != null
-              && Boolean.TRUE.equals(resolved.describeResponse.getManagedVersioning());
-      updateDatasetConfig(dataset, merged, managedVersioning, resolved.tableIdList);
+      if (!columnsToAdd.isEmpty()) {
+        StructType newColumns =
+            SchemaConverter.processSchemaWithProperties(
+                new StructType(columnsToAdd.toArray(new StructField[0])),
+                dataset.getConfig(),
+                dataset.getLanceFileFormatVersion());
+        Schema arrowSchema = LanceArrowUtils.toArrowSchema(newColumns, "UTC", true);
+        // Arrow conversion can change nested nullability; reject that before committing.
+        StructType roundTripSchema = LanceArrowUtils.fromArrowSchema(arrowSchema);
+        for (int i = 0; i < newColumns.fields().length; i++) {
+          if (!newColumns.fields()[i].dataType().equals(roundTripSchema.fields()[i].dataType())) {
+            throw new UnsupportedOperationException(
+                "Cannot preserve the type of added column '"
+                    + newColumns.fields()[i].name()
+                    + "'.");
+          }
+        }
+        // Native schema-only addition makes existing rows read as null without a backfill.
+        dataset.addColumns(arrowSchema);
+      } else {
+        boolean managedVersioning =
+            resolved.describeResponse != null
+                && Boolean.TRUE.equals(resolved.describeResponse.getManagedVersioning());
+        alterTableProperties(
+            dataset, propsToSet, keysToRemove, managedVersioning, resolved.tableIdList);
+      }
     }
 
     return loadTable(ident);
+  }
+
+  void alterTableProperties(
+      Dataset dataset,
+      Map<String, String> propsToSet,
+      Set<String> keysToRemove,
+      boolean managedVersioning,
+      List<String> tableIdList) {
+    propsToSet = copyUserTableProperties(propsToSet);
+    if (propsToSet.containsKey(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)
+        || keysToRemove.contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)) {
+      throw new UnsupportedOperationException(
+          LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+              + " can only be set at table creation.");
+    }
+    if (propsToSet.isEmpty() && keysToRemove.isEmpty()) {
+      return;
+    }
+    rejectSchemaPropertiesForExistingColumns(dataset.getSchema(), propsToSet);
+    Map<String, String> merged = new HashMap<>(dataset.getConfig());
+    merged.putAll(propsToSet);
+    keysToRemove.forEach(merged::remove);
+    boolean protectSchema =
+        propsToSet.keySet().stream()
+            .anyMatch(key -> SchemaConverter.schemaPropertyColumn(key) != null);
+    updateDatasetConfig(dataset, merged, managedVersioning, tableIdList, protectSchema);
+  }
+
+  /** Allow future column properties for ADD COLUMNS, but reject changes to existing columns. */
+  private static void rejectSchemaPropertiesForExistingColumns(
+      Schema arrowSchema, Map<String, String> propsToSet) {
+    if (propsToSet.isEmpty()) {
+      return;
+    }
+    String[] fieldNames = LanceArrowUtils.fromArrowSchema(arrowSchema).fieldNames();
+    Set<String> existingColumns = new HashSet<>(Arrays.asList(fieldNames));
+    for (String property : propsToSet.keySet()) {
+      String column = SchemaConverter.schemaPropertyColumn(property);
+      if (column != null && existingColumns.contains(column)) {
+        throw new UnsupportedOperationException(
+            "Cannot set property '"
+                + property
+                + "' because column '"
+                + column
+                + "' already exists. Schema and encoding properties must be configured before"
+                + " the column exists. UNSET TBLPROPERTIES removes config without changing"
+                + " the stored schema.");
+      }
+    }
   }
 
   @Override
@@ -1157,6 +1079,9 @@ public abstract class BaseLanceNamespaceSparkCatalog
 
     // Handle path-based access
     if (isPathBasedIdentifier(ident)) {
+      if (tableExistsAtPath(ident)) {
+        throw new TableAlreadyExistsException(ident);
+      }
       return stageCreateAtPath(ident, schema, properties, shardingSpec);
     }
 
@@ -1193,17 +1118,19 @@ public abstract class BaseLanceNamespaceSparkCatalog
             Optional.of(tableIdList),
             name);
 
+    Map<String, String> userProperties = copyUserTableProperties(properties);
     Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
     Map<String, String> merged =
         LanceRuntime.mergeStorageOptions(catalogConfig.getStorageOptions(), initialStorageOptions);
     final StagedCommitOptions commitOptions =
         StagedCommitOptions.of(
-            merged,
-            catalogConfig.isEnableStableRowIds(properties),
-            fileFormatVersion,
-            namespace,
-            tableIdList,
-            managedVersioning);
+                merged,
+                catalogConfig.isEnableStableRowIds(properties),
+                fileFormatVersion,
+                namespace,
+                tableIdList,
+                managedVersioning)
+            .withTableProperties(userProperties);
     StagedCommit stagedCommit = StagedCommit.forNewTable(arrowSchema, location, commitOptions);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
@@ -1215,7 +1142,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
         managedVersioning,
         stagedCommit,
         fileFormatVersion,
-        copyUserTableProperties(properties),
+        userProperties,
         shardingSpec);
   }
 
@@ -1234,12 +1161,14 @@ public abstract class BaseLanceNamespaceSparkCatalog
         createReadOptions(
             datasetUri, catalogConfig, Optional.empty(), Optional.empty(), Optional.empty(), name);
 
+    Map<String, String> userProperties = copyUserTableProperties(properties);
     Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
     final StagedCommitOptions commitOptions =
         StagedCommitOptions.pathBased(
-            catalogConfig.getStorageOptions(),
-            catalogConfig.isEnableStableRowIds(properties),
-            fileFormatVersion);
+                catalogConfig.getStorageOptions(),
+                catalogConfig.isEnableStableRowIds(properties),
+                fileFormatVersion)
+            .withTableProperties(userProperties);
     StagedCommit stagedCommit = StagedCommit.forNewTable(arrowSchema, datasetUri, commitOptions);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
@@ -1251,7 +1180,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
         false,
         stagedCommit,
         fileFormatVersion,
-        copyUserTableProperties(properties),
+        userProperties,
         shardingSpec);
   }
 
@@ -1269,28 +1198,27 @@ public abstract class BaseLanceNamespaceSparkCatalog
 
     ResolvedTable resolved = resolveIdentifier(ident);
     DescribeTableResponse describeResponse = resolved.describeResponse;
-    CreateTableSpec spec = resolveCreateSpec(schema, properties);
-    StructType processedSchema = spec.schema();
-    String fileFormatVersion = spec.fileFormatVersion();
     Map<String, String> initialStorageOptions = describeResponse.getStorageOptions();
     boolean managedVersioning = Boolean.TRUE.equals(describeResponse.getManagedVersioning());
 
-    Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
     Dataset ds = Utils.openDatasetBuilder(resolved.readOptions).build();
+    Map<String, String> userProperties = copyUserTableProperties(properties);
+    Map<String, String> tableProperties = new HashMap<>(ds.getConfig());
+    tableProperties.putAll(userProperties);
+    CreateTableSpec spec = resolveReplaceSpec(schema, properties, ds);
+    StructType processedSchema = spec.schema();
+    Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
     Map<String, String> merged =
         LanceRuntime.mergeStorageOptions(catalogConfig.getStorageOptions(), initialStorageOptions);
-    // Use specified file format version, or fall back to existing table's version
-    if (fileFormatVersion == null) {
-      fileFormatVersion = ds.getLanceFileFormatVersion();
-    }
     final StagedCommitOptions commitOptions =
         StagedCommitOptions.of(
-            merged,
-            catalogConfig.isEnableStableRowIds(properties),
-            fileFormatVersion,
-            namespace,
-            resolved.tableIdList,
-            managedVersioning);
+                merged,
+                catalogConfig.isEnableStableRowIds(properties),
+                spec.fileFormatVersion(),
+                namespace,
+                resolved.tableIdList,
+                managedVersioning)
+            .withTableProperties(userProperties);
     StagedCommit stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
@@ -1301,8 +1229,8 @@ public abstract class BaseLanceNamespaceSparkCatalog
         namespaceProperties,
         managedVersioning,
         stagedCommit,
-        fileFormatVersion,
-        copyUserTableProperties(properties),
+        spec.fragmentFileFormatVersion(),
+        tableProperties,
         shardingSpec);
   }
 
@@ -1314,9 +1242,6 @@ public abstract class BaseLanceNamespaceSparkCatalog
       ShardingSpec shardingSpec)
       throws NoSuchTableException {
     String datasetUri = getDatasetUri(ident);
-    CreateTableSpec spec = resolveCreateSpec(schema, properties);
-    StructType processedSchema = spec.schema();
-    String fileFormatVersion = spec.fileFormatVersion();
 
     LanceSparkReadOptions readOptions =
         createReadOptions(
@@ -1329,16 +1254,18 @@ public abstract class BaseLanceNamespaceSparkCatalog
       throw new NoSuchTableException(ident);
     }
 
-    // Use specified file format version, or fall back to existing table's version
-    if (fileFormatVersion == null) {
-      fileFormatVersion = ds.getLanceFileFormatVersion();
-    }
+    Map<String, String> userProperties = copyUserTableProperties(properties);
+    Map<String, String> tableProperties = new HashMap<>(ds.getConfig());
+    tableProperties.putAll(userProperties);
+    CreateTableSpec spec = resolveReplaceSpec(schema, properties, ds);
+    StructType processedSchema = spec.schema();
     Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
     final StagedCommitOptions commitOptions =
         StagedCommitOptions.pathBased(
-            catalogConfig.getStorageOptions(),
-            catalogConfig.isEnableStableRowIds(properties),
-            fileFormatVersion);
+                catalogConfig.getStorageOptions(),
+                catalogConfig.isEnableStableRowIds(properties),
+                spec.fileFormatVersion())
+            .withTableProperties(userProperties);
     StagedCommit stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
@@ -1349,8 +1276,8 @@ public abstract class BaseLanceNamespaceSparkCatalog
         null,
         false,
         stagedCommit,
-        fileFormatVersion,
-        copyUserTableProperties(properties),
+        spec.fragmentFileFormatVersion(),
+        tableProperties,
         shardingSpec);
   }
 
@@ -1376,16 +1303,15 @@ public abstract class BaseLanceNamespaceSparkCatalog
 
     Identifier actualIdent = transformIdentifierForApi(ident);
     List<String> tableIdList = buildTableId(actualIdent);
-    CreateTableSpec spec = resolveCreateSpec(schema, properties);
-    StructType processedSchema = spec.schema();
-    String fileFormatVersion = spec.fileFormatVersion();
 
     boolean exists = tableExists(ident);
     String location;
     Map<String, String> initialStorageOptions;
     boolean managedVersioning;
+    CreateTableSpec createSpec = null;
 
     if (!exists) {
+      createSpec = resolveCreateSpec(schema, properties);
       DeclareTableRequest declareRequest = new DeclareTableRequest();
       tableIdList.forEach(declareRequest::addIdItem);
       if (userLocation != null && !userLocation.trim().isEmpty()) {
@@ -1413,46 +1339,53 @@ public abstract class BaseLanceNamespaceSparkCatalog
             Optional.of(tableIdList),
             name);
 
-    Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
     Map<String, String> merged =
         LanceRuntime.mergeStorageOptions(catalogConfig.getStorageOptions(), initialStorageOptions);
+    Map<String, String> userProperties = copyUserTableProperties(properties);
+    Map<String, String> tableProperties = new HashMap<>();
+    CreateTableSpec spec;
     StagedCommit stagedCommit;
     if (exists) {
       Dataset ds = Utils.openDatasetBuilder(readOptions).build();
-      if (fileFormatVersion == null) {
-        fileFormatVersion = ds.getLanceFileFormatVersion();
-      }
+      tableProperties.putAll(ds.getConfig());
+      spec = resolveReplaceSpec(schema, properties, ds);
+      Schema arrowSchema = LanceArrowUtils.toArrowSchema(spec.schema(), "UTC", true);
       final StagedCommitOptions commitOptions =
           StagedCommitOptions.of(
-              merged,
-              catalogConfig.isEnableStableRowIds(properties),
-              fileFormatVersion,
-              namespace,
-              tableIdList,
-              managedVersioning);
+                  merged,
+                  catalogConfig.isEnableStableRowIds(properties),
+                  spec.fileFormatVersion(),
+                  namespace,
+                  tableIdList,
+                  managedVersioning)
+              .withTableProperties(userProperties);
       stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
     } else {
+      spec = createSpec;
+      Schema arrowSchema = LanceArrowUtils.toArrowSchema(spec.schema(), "UTC", true);
       final StagedCommitOptions commitOptions =
           StagedCommitOptions.of(
-              merged,
-              catalogConfig.isEnableStableRowIds(properties),
-              fileFormatVersion,
-              namespace,
-              tableIdList,
-              managedVersioning);
+                  merged,
+                  catalogConfig.isEnableStableRowIds(properties),
+                  spec.fileFormatVersion(),
+                  namespace,
+                  tableIdList,
+                  managedVersioning)
+              .withTableProperties(userProperties);
       stagedCommit = StagedCommit.forNewTable(arrowSchema, location, commitOptions);
     }
+    tableProperties.putAll(userProperties);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
         readOptions,
-        processedSchema,
+        spec.schema(),
         initialStorageOptions,
         namespaceImpl,
         namespaceProperties,
         managedVersioning,
         stagedCommit,
-        fileFormatVersion,
-        copyUserTableProperties(properties),
+        spec.fragmentFileFormatVersion(),
+        tableProperties,
         shardingSpec);
   }
 
@@ -1463,47 +1396,51 @@ public abstract class BaseLanceNamespaceSparkCatalog
       Map<String, String> properties,
       ShardingSpec shardingSpec) {
     String datasetUri = getDatasetUri(ident);
-    CreateTableSpec spec = resolveCreateSpec(schema, properties);
-    StructType processedSchema = spec.schema();
-    String fileFormatVersion = spec.fileFormatVersion();
 
     LanceSparkReadOptions readOptions =
         createReadOptions(
             datasetUri, catalogConfig, Optional.empty(), Optional.empty(), Optional.empty(), name);
 
     boolean exists = tableExistsAtPath(ident);
-    Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
+    Map<String, String> userProperties = copyUserTableProperties(properties);
+    Map<String, String> tableProperties = new HashMap<>();
+    CreateTableSpec spec;
     StagedCommit stagedCommit;
     if (exists) {
       Dataset ds = Utils.openDatasetBuilder(readOptions).build();
-      if (fileFormatVersion == null) {
-        fileFormatVersion = ds.getLanceFileFormatVersion();
-      }
+      tableProperties.putAll(ds.getConfig());
+      spec = resolveReplaceSpec(schema, properties, ds);
+      Schema arrowSchema = LanceArrowUtils.toArrowSchema(spec.schema(), "UTC", true);
       final StagedCommitOptions commitOptions =
           StagedCommitOptions.pathBased(
-              catalogConfig.getStorageOptions(),
-              catalogConfig.isEnableStableRowIds(properties),
-              fileFormatVersion);
+                  catalogConfig.getStorageOptions(),
+                  catalogConfig.isEnableStableRowIds(properties),
+                  spec.fileFormatVersion())
+              .withTableProperties(userProperties);
       stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
     } else {
+      spec = resolveCreateSpec(schema, properties);
+      Schema arrowSchema = LanceArrowUtils.toArrowSchema(spec.schema(), "UTC", true);
       final StagedCommitOptions commitOptions =
           StagedCommitOptions.pathBased(
-              catalogConfig.getStorageOptions(),
-              catalogConfig.isEnableStableRowIds(properties),
-              fileFormatVersion);
+                  catalogConfig.getStorageOptions(),
+                  catalogConfig.isEnableStableRowIds(properties),
+                  spec.fileFormatVersion())
+              .withTableProperties(userProperties);
       stagedCommit = StagedCommit.forNewTable(arrowSchema, datasetUri, commitOptions);
     }
+    tableProperties.putAll(userProperties);
     stagedCommit.setShardingSpec(shardingSpec);
     return createStagedDataset(
         readOptions,
-        processedSchema,
+        spec.schema(),
         null,
         null,
         null,
         false,
         stagedCommit,
-        fileFormatVersion,
-        copyUserTableProperties(properties),
+        spec.fragmentFileFormatVersion(),
+        tableProperties,
         shardingSpec);
   }
 
@@ -1620,13 +1557,19 @@ public abstract class BaseLanceNamespaceSparkCatalog
   /**
    * Determines whether to use single-level mode for REST implementations by testing ListNamespaces.
    * If ListNamespaces fails, assumes flat namespace structure and enables single-level mode.
+   * Visible for testing.
    *
    * @return true if ListNamespaces fails (single-level mode), false otherwise
    */
-  private boolean determineSingleLevelNsForRest() {
+  static boolean determineSingleLevelNsForRest(
+      LanceNamespace namespace, Optional<List<String>> parentPrefix) {
     try {
       org.lance.namespace.model.ListNamespacesRequest request =
           new org.lance.namespace.model.ListNamespacesRequest();
+      // Add parent prefix to empty namespace (root)
+      if (parentPrefix.isPresent()) {
+        request.setId(parentPrefix.get());
+      }
       namespace.listNamespaces(request);
       return false;
     } catch (Exception e) {
@@ -1665,58 +1608,75 @@ public abstract class BaseLanceNamespaceSparkCatalog
       return Collections.emptyMap();
     }
 
-    Map<String, String> userProperties = new HashMap<>();
+    Map<String, String> normalizedProperties = new HashMap<>();
+    Map<String, String> optionProperties = new HashMap<>();
+
     for (Map.Entry<String, String> entry : properties.entrySet()) {
-      if (!SPARK_RESERVED_TABLE_PROPERTIES.contains(entry.getKey())) {
-        userProperties.put(entry.getKey(), entry.getValue());
+      String propertyName = entry.getKey();
+
+      if (!propertyName.regionMatches(
+          true, 0, TableCatalog.OPTION_PREFIX, 0, TableCatalog.OPTION_PREFIX.length())) {
+        normalizedProperties.put(propertyName, entry.getValue());
+        continue;
       }
-    }
-    return userProperties.isEmpty() ? Collections.emptyMap() : userProperties;
-  }
 
-  private static Map<String, String> tablePropertiesToPersistOnCreate(
-      Map<String, String> properties, boolean managedVersioning) {
-    if (managedVersioning) {
-      return copyUserTableProperties(properties);
+      // Strip repeated aliases so reserved properties cannot bypass filtering.
+      String normalizedPropertyName = propertyName;
+      do {
+        normalizedPropertyName =
+            normalizedPropertyName.substring(TableCatalog.OPTION_PREFIX.length());
+      } while (normalizedPropertyName.regionMatches(
+          true, 0, TableCatalog.OPTION_PREFIX, 0, TableCatalog.OPTION_PREFIX.length()));
+
+      optionProperties.put(normalizedPropertyName, entry.getValue());
     }
 
-    return Collections.emptyMap();
-  }
+    // OPTIONS override bare properties with the same normalized name.
+    normalizedProperties.putAll(optionProperties);
 
-  private void persistTableProperties(
-      Dataset dataset,
-      Map<String, String> properties,
-      boolean managedVersioning,
-      List<String> tableIdList) {
-    Map<String, String> userProperties = copyUserTableProperties(properties);
-    if (!userProperties.isEmpty()) {
-      Map<String, String> merged = new HashMap<>(dataset.getConfig());
-      merged.putAll(userProperties);
-      updateDatasetConfig(dataset, merged, managedVersioning, tableIdList);
-    }
+    // Classify case-insensitively without changing stored property names.
+    normalizedProperties
+        .entrySet()
+        .removeIf(
+            entry -> {
+              String lowerCasePropertyName = entry.getKey().toLowerCase(Locale.ROOT);
+              return SPARK_RESERVED_TABLE_PROPERTIES.contains(lowerCasePropertyName)
+                  || lowerCasePropertyName.startsWith(LanceSparkCatalogConfig.STORAGE_PREFIX)
+                  || TransactionProperties.isOption(lowerCasePropertyName);
+            });
+
+    return normalizedProperties.isEmpty() ? Collections.emptyMap() : normalizedProperties;
   }
 
   private void updateDatasetConfig(
       Dataset dataset,
       Map<String, String> config,
       boolean managedVersioning,
-      List<String> tableIdList) {
-    if (!managedVersioning) {
-      dataset.updateConfig(config);
-      return;
-    }
-
+      List<String> tableIdList,
+      boolean protectSchema) {
     UpdateMap updateMap = UpdateMap.builder().updates(config).replace(true).build();
-    UpdateConfig updateConfig = UpdateConfig.builder().configUpdates(updateMap).build();
-    CommitBuilder commitBuilder =
-        new CommitBuilder(dataset)
-            .namespaceClient(namespace)
-            .tableId(tableIdList)
-            .namespaceClientManagedVersioning(true);
+    UpdateConfig.Builder updateConfig = UpdateConfig.builder().configUpdates(updateMap);
+    if (protectSchema) {
+      // A config-only update can rebase over ADD COLUMNS. Retaining schema metadata makes
+      // Lance reject concurrent Merge/Overwrite commits, preserving the schema we validated.
+      Map<String, String> metadata = dataset.getSchema().getCustomMetadata();
+      updateConfig.schemaMetadataUpdates(
+          UpdateMap.builder()
+              .updates(metadata == null ? Map.of() : metadata)
+              .replace(true)
+              .build());
+    }
+    CommitBuilder commitBuilder = new CommitBuilder(dataset);
+    if (managedVersioning) {
+      commitBuilder
+          .namespaceClient(namespace)
+          .tableId(tableIdList)
+          .namespaceClientManagedVersioning(true);
+    }
     try (Transaction txn =
             new Transaction.Builder()
                 .readVersion(dataset.version())
-                .operation(updateConfig)
+                .operation(updateConfig.build())
                 .build();
         Dataset committed = commitBuilder.execute(txn)) {
       // auto-close txn and committed dataset

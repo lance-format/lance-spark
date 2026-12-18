@@ -350,6 +350,37 @@ public class LanceScanBuilderTest {
   }
 
   @Test
+  public void testBlobV1VirtualColumnFilterStaysResidualWhileOtherColumnsPushDown() {
+    Metadata blobV1Metadata =
+        new MetadataBuilder()
+            .putString(BlobUtils.LANCE_ENCODING_BLOB_KEY, BlobUtils.LANCE_ENCODING_BLOB_VALUE)
+            .build();
+    StructType schema =
+        new StructType(
+            new StructField[] {
+              DataTypes.createStructField("id", DataTypes.LongType, true),
+              new StructField("payload", DataTypes.BinaryType, true, blobV1Metadata)
+            });
+    LanceScanBuilder builder =
+        new LanceScanBuilder(
+            schema,
+            TestUtils.TestTable1Config.readOptions,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap());
+
+    Predicate onId = TestPredicates.gt("id", 1L);
+    Predicate onSize = TestPredicates.gt("payload" + LanceConstant.BLOB_SIZE_SUFFIX, 5L);
+    Predicate onPos = TestPredicates.gt("payload" + LanceConstant.BLOB_POSITION_SUFFIX, 0L);
+    Predicate[] postScan = builder.pushPredicates(new Predicate[] {onId, onSize, onPos});
+
+    // Blob v1 virtual columns do not exist in Lance, so their filters stay in Spark.
+    assertArrayEquals(new Predicate[] {onSize, onPos}, postScan);
+    assertArrayEquals(new Predicate[] {onId}, builder.pushedPredicates());
+    assertFalse(builder.pushLimit(10));
+  }
+
+  @Test
   public void testResidualPredicateBlocksLimitPushdownWithoutBlobColumn() {
     LanceScanBuilder builder = createBuilder();
     // Unsupported CONTAINS stays in Spark even on a table with no blob columns.
@@ -556,12 +587,12 @@ public class LanceScanBuilderTest {
     Predicate[] equality =
         new Predicate[] {TestPredicates.isNotNull("category"), TestPredicates.eq("category", 5)};
     Optional<String> equalityFilter = LanceScanBuilder.compileExactLookupCountFilter(equality);
-    assertEquals(Optional.of("(category == 5)"), equalityFilter);
+    assertEquals(Optional.of("(`category` == 5)"), equalityFilter);
 
     Predicate[] inList =
         new Predicate[] {TestPredicates.isNotNull("category"), TestPredicates.in("category", 1, 2)};
     Optional<String> inFilter = LanceScanBuilder.compileExactLookupCountFilter(inList);
-    assertEquals(Optional.of("(category IN (1,2))"), inFilter);
+    assertEquals(Optional.of("(`category` IN (1,2))"), inFilter);
   }
 
   @Test
@@ -588,7 +619,7 @@ public class LanceScanBuilderTest {
     LanceScan scan = (LanceScan) builder.build();
     assertEquals(new StructType().add("count", DataTypes.LongType), scan.readSchema());
     LanceInputPartition partition = (LanceInputPartition) scan.planInputPartitions()[0];
-    assertEquals(Optional.of("(x > 0) AND (`b` IS NOT NULL)"), partition.getWhereCondition());
+    assertEquals(Optional.of("(`x` > 0) AND (`b` IS NOT NULL)"), partition.getWhereCondition());
     try (PartitionReader<?> reader = scan.createReaderFactory().createColumnarReader(partition)) {
       assertInstanceOf(LanceCountStarPartitionReader.class, reader);
     }

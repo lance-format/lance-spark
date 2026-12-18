@@ -92,7 +92,8 @@ class LanceSparkSqlExtensionsParser(delegate: ParserInterface) extends ParserInt
     try {
       delegate.parsePlan(sqlText)
     } catch {
-      case _: ParseException => parse(sqlText)
+      // Preserve Spark's syntax error when the extension grammar does not match either.
+      case e: ParseException => Option(parse(sqlText)).getOrElse(throw e)
     }
   }
 
@@ -111,7 +112,8 @@ class LanceSparkSqlExtensionsParser(delegate: ParserInterface) extends ParserInt
     try {
       delegate.parsePlanWithParameters(sqlText, parameterContext)
     } catch {
-      case _: ParseException => parse(sqlText)
+      // Preserve Spark's syntax error when the extension grammar does not match either.
+      case e: ParseException => Option(parse(sqlText)).getOrElse(throw e)
     }
   }
 

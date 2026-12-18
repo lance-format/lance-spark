@@ -50,8 +50,7 @@ These options apply to all index methods:
 
 ### Distributed Index Options
 
-The distributed build used by `zonemap`, `bitmap`, `label_list`, `ngram`, `bloomfilter`,
-`rtree`, `fts` (or `inverted`), and `btree` with `build_mode = 'fragment'` supports:
+All supported index methods use the same distributed build option.
 
 | Option         | Type    | Description                                                                                                                                                                                                                        |
 |----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -74,14 +73,10 @@ For the `zonemap` method, the following options are supported:
 
 For the `btree` method, the following options are supported:
 
-| Option           | Type   | Description                                                                                                                                                                                              |
-|------------------|--------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `zone_size`      | Long   | The number of rows per zone in the B-tree index.                                                                                                                                                         |
-| `build_mode`     | String | Index building mode: 'fragment' builds indexes in parallel by fragment; 'range' repartitions by fragment id, sorts each partition by the indexed column, and builds indexes in parallel by partition. Default is 'fragment'. |
-
-`build_mode = 'range'` partitions on fragment id so each partition holds whole fragments, and takes
-its partition count from the fragment count. Range width is not configurable.
-
+| Option       | Type   | Description                                                      |
+|--------------|--------|------------------------------------------------------------------|
+| `zone_size`  | Long   | The number of rows per zone in the B-tree index.                 |
+| `build_mode` | String | Optional. The only supported value is `'fragment'` (the default). |
 
 ### FTS / Inverted Options
 
@@ -303,15 +298,14 @@ Consider creating an index when:
 
 ## How It Works
 
-The `CREATE INDEX` command operates as follows:
-
-1.  **Index Build Execution**: Lance Spark chooses an execution path based on the index method. `zonemap`, `bitmap`, `label_list`, `ngram`, `bloomfilter`, `rtree`, `fts` (or `inverted`), and fragment-mode `btree` split source fragments into batches and build them in parallel. Range-mode `btree` uses Spark repartitioning and sorted preprocessed data.
-2.  **Metadata Finalization**: Lance Spark merges or commits the resulting index metadata on the driver so the new logical index becomes visible atomically.
-3.  **Transactional Commit**: A new table version is committed with the new index information. The operation is atomic and ensures that concurrent reads are not affected.
+For a trained index, Lance Spark splits the source fragments into contiguous batches.
+Each task builds one segment from its batch. The driver commits the segments together
+in a new table version so readers see the entire index atomically.
 
 ## Notes and Limitations
 
 - **Index Methods**: The `zonemap`, `bitmap`, `label_list`, `ngram`, `bloomfilter`, `rtree`, `btree`, and `fts` (or `inverted`) methods are supported for index creation.
 - **Indexed Column Count**: All supported index methods currently support exactly one indexed column.
 - **Index Replacement**: If you create an index with the same name as an existing one, the old index will be replaced by the new one.
+- **Writers on Older Lance Versions**: Once Lance 15 writes a table with `enable_stable_row_ids = true` that has an index storing row addresses, earlier Lance versions can no longer write it, whichever client created the index. Lance 15 builds every method above except `fts` this way. Upgrade every writer of the table first.
 - **Deferred Training**: With `train = false` the index is registered empty and is populated later, either by re-running `CREATE INDEX` (a full distributed build that replaces the empty index) or through `ALTER TABLE ... OPTIMIZE INDEX` for driver-side incremental maintenance. The table-level `OPTIMIZE` command compacts fragments and does not train deferred indexes.
