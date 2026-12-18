@@ -17,30 +17,44 @@ import org.lance.Version;
 import org.lance.spark.function.LanceMatchFunction;
 import org.lance.spark.function.LanceMultiMatchFunction;
 import org.lance.spark.function.LancePhraseFunction;
+import org.lance.spark.utils.Utils;
+import org.lance.spark.utils.VectorUtils;
 
 import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.analysis.NamespaceAlreadyExistsException;
 import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
+import org.apache.spark.sql.connector.catalog.ColumnDefaultValue;
 import org.apache.spark.sql.connector.catalog.FunctionCatalog;
 import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.StagedTable;
+import org.apache.spark.sql.connector.catalog.StagingTableCatalog;
 import org.apache.spark.sql.connector.catalog.SupportsNamespaces;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.catalog.TableChange;
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction;
+import org.apache.spark.sql.connector.expressions.Expressions;
+import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -815,8 +829,9 @@ public abstract class SparkLanceNamespaceTestBase {
     assertEquals("val2", config.get("key2"));
   }
 
-  @Test
-  public void testAlterStableRowIdsPropertyRejected() throws Exception {
+  @ParameterizedTest
+  @CsvSource({"enable_stable_row_ids", "option.enable_stable_row_ids"})
+  public void testAlterStableRowIdsPropertyRejected(String key) throws Exception {
     String tableName = generateTableName("alter_stable_row_ids");
     String fullName = catalogName + ".default." + tableName;
 
@@ -826,12 +841,63 @@ public abstract class SparkLanceNamespaceTestBase {
     UnsupportedOperationException ex =
         assertThrows(
             UnsupportedOperationException.class,
-            () ->
-                catalog.alterTable(
-                    ident,
-                    TableChange.setProperty(
-                        LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "true")));
+            () -> catalog.alterTable(ident, TableChange.setProperty(key, "true")));
     assertTrue(ex.getMessage().contains("can only be set at table creation"));
+  }
+
+  @ParameterizedTest(name = "pathBased={0}")
+  @CsvSource({"false", "true"})
+  public void testAlterFiltersProperties(boolean pathBased) throws Exception {
+    String tableName = generateTableName("alter_filter");
+    String path = tempDir.resolve(tableName + ".lance").toString();
+    Identifier ident =
+        Identifier.of(
+            pathBased ? new String[0] : new String[] {"default"}, pathBased ? path : tableName);
+    String fullName = catalogName + (pathBased ? ".`" + path + "`" : ".default." + tableName);
+    spark.sql("CREATE TABLE " + fullName + " (id INT) USING lance");
+    List<String> excluded =
+        List.of(
+            "storage.secret_access_key",
+            "OPTION.option.Storage.session_token",
+            "transaction_properties",
+            "OPTION.Transaction_Properties.request",
+            "OPTION.Provider");
+    List<TableChange> changes = new ArrayList<>();
+    excluded.forEach(key -> changes.add(TableChange.setProperty(key, "ignored")));
+    changes.add(TableChange.setProperty("App.Owner", "old"));
+    changes.add(TableChange.setProperty("option.App.Owner", "analytics"));
+    changes.add(TableChange.setProperty("OPTION.Content.lance.encoding", "blob"));
+    changes.add(TableChange.setProperty("option.max_row_per_file", "2"));
+    changes.add(TableChange.setProperty("max_row_per_file", "1"));
+    catalog.alterTable(ident, changes.toArray(new TableChange[0]));
+
+    LanceDataset loaded = (LanceDataset) catalog.loadTable(ident);
+    try (org.lance.Dataset dataset = Utils.openDatasetBuilder(loaded.readOptions()).build()) {
+      Map<String, String> config = dataset.getConfig();
+      excluded.forEach(key -> assertFalse(config.containsKey(key), key));
+      assertEquals("analytics", config.get("App.Owner"));
+      assertEquals("blob", config.get("Content.lance.encoding"));
+      assertEquals("2", config.get("max_row_per_file"));
+      assertFalse(config.containsKey("option.App.Owner"));
+      assertFalse(config.containsKey("OPTION.Content.lance.encoding"));
+      assertFalse(config.containsKey("option.max_row_per_file"));
+      assertFalse(config.containsKey("app.owner"));
+      assertFalse(config.containsKey("content.lance.encoding"));
+      assertEquals(2, dataset.version());
+    }
+    catalog.alterTable(ident, TableChange.setProperty("storage.secret_access_key", "ignored"));
+    try (org.lance.Dataset dataset = Utils.openDatasetBuilder(loaded.readOptions()).build()) {
+      assertEquals(2, dataset.version());
+      // Simulate an old manifest written before property filtering.
+      Map<String, String> legacyConfig = new HashMap<>(dataset.getConfig());
+      legacyConfig.put("option.storage.secret_access_key", "old");
+      dataset.updateConfig(legacyConfig);
+    }
+    catalog.alterTable(ident, TableChange.removeProperty("option.storage.secret_access_key"));
+    try (org.lance.Dataset dataset = Utils.openDatasetBuilder(loaded.readOptions()).build()) {
+      assertFalse(dataset.getConfig().containsKey("option.storage.secret_access_key"));
+      assertEquals("analytics", dataset.getConfig().get("App.Owner"));
+    }
   }
 
   @Test
@@ -957,12 +1023,131 @@ public abstract class SparkLanceNamespaceTestBase {
         assertThrows(
             UnsupportedOperationException.class,
             () -> {
-              catalog.alterTable(
-                  ident,
-                  TableChange.addColumn(
-                      new String[] {"new_col"}, org.apache.spark.sql.types.DataTypes.StringType));
+              catalog.alterTable(ident, TableChange.renameColumn(new String[] {"name"}, "renamed"));
             });
-    assertTrue(ex.getMessage().contains("Only SET/UNSET TBLPROPERTIES is supported"));
+    assertTrue(ex.getMessage().contains("Only ADD COLUMNS and SET/UNSET TBLPROPERTIES"));
+  }
+
+  @Test
+  public void testAddColumnsPreservesRowsAndAllowsWrites() {
+    String fullName = catalogName + ".default." + generateTableName("add_columns");
+    spark.sql("CREATE TABLE " + fullName + " (id INT, name STRING)");
+    spark.sql("INSERT INTO " + fullName + " VALUES (1, 'one'), (2, 'two')");
+    spark.sql(
+        "ALTER TABLE "
+            + fullName
+            + " ADD COLUMNS (score FLOAT COMMENT 'score', details STRUCT<label: STRING>)");
+
+    Dataset<Row> updated = spark.sql("SELECT * FROM " + fullName + " ORDER BY id");
+    assertArrayEquals(new String[] {"id", "name", "score", "details"}, updated.columns());
+    List<Row> rows = updated.collectAsList();
+    assertEquals(2, rows.size());
+    assertEquals(1, rows.get(0).getInt(0));
+    assertEquals("one", rows.get(0).getString(1));
+    assertTrue(rows.get(0).isNullAt(2));
+    assertTrue(rows.get(0).isNullAt(3));
+    assertTrue(rows.get(1).isNullAt(2));
+    assertTrue(rows.get(1).isNullAt(3));
+    assertEquals("score", updated.schema().apply("score").getComment().get());
+
+    spark.sql(
+        "INSERT INTO "
+            + fullName
+            + " VALUES (3, 'three', CAST(1.5 AS FLOAT), named_struct('label', 'new'))");
+    Row inserted =
+        spark.sql("SELECT score, details.label FROM " + fullName + " WHERE id = 3").head();
+    assertEquals(1.5f, inserted.getFloat(0));
+    assertEquals("new", inserted.getString(1));
+    assertArrayEquals(
+        new String[] {"id", "name"},
+        spark.sql("SELECT * FROM " + fullName + " VERSION AS OF 2").columns());
+  }
+
+  @Test
+  public void testAddColumnsRejectsUnsupportedChangesWithoutMutation() throws Exception {
+    String tableName = generateTableName("add_columns_invalid");
+    String fullName = catalogName + ".default." + tableName;
+    spark.sql("CREATE TABLE " + fullName + " (id INT, data STRUCT<value: STRING>)");
+    Identifier ident = Identifier.of(new String[] {"default"}, tableName);
+    long version = getLatestVersion(tableName).getId();
+    TableChange valid = TableChange.addColumn(new String[] {"new_col"}, DataTypes.StringType);
+    TableChange[] invalid = {
+      TableChange.addColumn(new String[] {"data", "nested"}, DataTypes.StringType),
+      TableChange.addColumn(new String[] {"required"}, DataTypes.StringType, false),
+      TableChange.addColumn(
+          new String[] {"positioned"},
+          DataTypes.StringType,
+          true,
+          null,
+          TableChange.ColumnPosition.first(),
+          null),
+      TableChange.addColumn(
+          new String[] {"with_default"},
+          DataTypes.StringType,
+          true,
+          null,
+          null,
+          new ColumnDefaultValue("'value'", Expressions.literal("value"))),
+      TableChange.addColumn(
+          new String[] {"nonnullable_child"},
+          new StructType().add("required", DataTypes.StringType, false))
+    };
+    for (TableChange change : invalid) {
+      assertThrows(
+          UnsupportedOperationException.class, () -> catalog.alterTable(ident, valid, change));
+    }
+    assertThrows(
+        UnsupportedOperationException.class,
+        () -> catalog.alterTable(ident, valid, TableChange.setProperty("key", "value")));
+    assertEquals(version, getLatestVersion(tableName).getId());
+    assertArrayEquals(new String[] {"id", "data"}, spark.table(fullName).columns());
+    assertFalse(getTableConfig(tableName).containsKey("key"));
+  }
+
+  @Test
+  public void testAddColumnsAppliesFutureColumnProperties() {
+    String fullName = catalogName + ".default." + generateTableName("add_vector");
+    spark.sql("CREATE TABLE " + fullName + " (id INT)");
+    spark.sql("INSERT INTO " + fullName + " VALUES (1)");
+    spark.sql(
+        "ALTER TABLE "
+            + fullName
+            + " SET TBLPROPERTIES ('features.arrow.fixed-size-list.size' = '3')");
+    spark.sql("ALTER TABLE " + fullName + " ADD COLUMNS (features ARRAY<FLOAT>)");
+
+    Dataset<Row> table = spark.table(fullName);
+    assertEquals(
+        3L,
+        table
+            .schema()
+            .apply("features")
+            .metadata()
+            .getLong(VectorUtils.ARROW_FIXED_SIZE_LIST_SIZE_KEY));
+    assertTrue(table.head().isNullAt(1));
+    spark.sql(
+        "INSERT INTO "
+            + fullName
+            + " VALUES (2, ARRAY(CAST(1 AS FLOAT), CAST(2 AS FLOAT), CAST(3 AS FLOAT)))");
+    Row inserted = spark.sql("SELECT features FROM " + fullName + " WHERE id = 2").head();
+    assertEquals(List.of(1.0f, 2.0f, 3.0f), inserted.getList(0));
+  }
+
+  @Test
+  public void testAddColumnsWithDuplicateDoesNotPartiallyCommit() throws Exception {
+    String tableName = generateTableName("add_duplicate");
+    String fullName = catalogName + ".default." + tableName;
+    spark.sql("CREATE TABLE " + fullName + " (id INT)");
+    Identifier ident = Identifier.of(new String[] {"default"}, tableName);
+    long version = getLatestVersion(tableName).getId();
+    assertThrows(
+        RuntimeException.class,
+        () ->
+            catalog.alterTable(
+                ident,
+                TableChange.addColumn(new String[] {"new_col"}, DataTypes.StringType),
+                TableChange.addColumn(new String[] {"id"}, DataTypes.StringType)));
+    assertEquals(version, getLatestVersion(tableName).getId());
+    assertArrayEquals(new String[] {"id"}, spark.table(fullName).columns());
   }
 
   @Test
@@ -1057,8 +1242,9 @@ public abstract class SparkLanceNamespaceTestBase {
     spark.sql("CREATE TABLE " + fullOld + " (id BIGINT NOT NULL, name STRING)");
     spark.sql("INSERT INTO " + fullOld + " VALUES (1, 'test')");
 
-    // Rename
-    spark.sql("ALTER TABLE " + fullOld + " RENAME TO " + fullNew);
+    // Spark passes the RENAME TO target to the catalog unresolved, so it must be written
+    // relative to the catalog; a catalog prefix would be taken as a namespace level.
+    spark.sql("ALTER TABLE " + fullOld + " RENAME TO default." + newName);
 
     // Verify new table exists and has data
     Dataset<Row> result = spark.sql("SELECT * FROM " + fullNew);
@@ -1115,9 +1301,200 @@ public abstract class SparkLanceNamespaceTestBase {
         assertThrows(
             AnalysisException.class,
             () -> {
-              spark.sql("ALTER TABLE " + full1 + " RENAME TO " + full2);
+              spark.sql("ALTER TABLE " + full1 + " RENAME TO default." + name2);
             });
-    assertEquals("TABLE_ALREADY_EXISTS", ex.getErrorClass());
+    assertEquals("TABLE_OR_VIEW_ALREADY_EXISTS", ex.getErrorClass());
+  }
+
+  @ParameterizedTest(name = "pathBased={0}, operation={1}")
+  @CsvSource({
+    "false, CREATE",
+    "true, CREATE",
+    "false, CTAS",
+    "true, CTAS",
+    "false, CORTAS",
+    "true, CORTAS"
+  })
+  public void testCreatePersistsTableProperties(boolean pathBased, String operation)
+      throws Exception {
+    String tableName = generateTableName("create_properties");
+    String path = tempDir.resolve(tableName + ".lance").toString();
+    Identifier ident =
+        Identifier.of(
+            pathBased ? new String[0] : new String[] {"default"}, pathBased ? path : tableName);
+    String fullName = catalogName + (pathBased ? ".`" + path + "`" : ".default." + tableName);
+    boolean ordinaryCreate = operation.equals("CREATE");
+    String create = operation.equals("CORTAS") ? "CREATE OR REPLACE TABLE " : "CREATE TABLE ";
+    spark.sql(
+        create
+            + fullName
+            + (ordinaryCreate ? " (id INT)" : "")
+            + " USING lance OPTIONS ('app.option' = 'from-options',"
+            + " 'storage.secret_access_key' = 'test-secret',"
+            + " 'option.storage.secret_access_key' = 'nested-secret',"
+            + " 'option.transaction_properties.request' = 'nested-request',"
+            + " 'transaction_properties.request' = 'create-test', 'max_row_per_file' = '2',"
+            + " 'max_rows_per_group' = '2', 'max_bytes_per_file' = '1048576', 'batch_size' = '2',"
+            + " 'App.Label' = 'MixedCase')"
+            + " TBLPROPERTIES ('app.owner' = 'analytics',"
+            + " 'OPTION.Provider' = 'ignored',"
+            + " 'OPTION.Storage.session_token' = 'test-token')"
+            + (ordinaryCreate ? "" : " AS SELECT 1 AS id"));
+
+    spark.sql("REFRESH TABLE " + fullName);
+    LanceDataset loaded = (LanceDataset) catalog.loadTable(ident);
+    assertEquals("analytics", loaded.properties().get("app.owner"));
+    assertEquals("from-options", loaded.properties().get("app.option"));
+    try (org.lance.Dataset dataset = Utils.openDatasetBuilder(loaded.readOptions()).build()) {
+      assertEquals("analytics", dataset.getConfig().get("app.owner"));
+      assertEquals("from-options", dataset.getConfig().get("app.option"));
+      assertEquals("MixedCase", dataset.getConfig().get("App.Label"));
+      assertFalse(dataset.getConfig().containsKey("app.label"));
+      assertEquals("2", dataset.getConfig().get("max_row_per_file"));
+      assertEquals("2", dataset.getConfig().get("max_rows_per_group"));
+      assertEquals("1048576", dataset.getConfig().get("max_bytes_per_file"));
+      assertEquals("2", dataset.getConfig().get("batch_size"));
+      assertFalse(dataset.getConfig().containsValue("nested-secret"));
+      assertFalse(dataset.getConfig().containsValue("nested-request"));
+      assertTrue(dataset.getConfig().keySet().stream().noneMatch(key -> key.startsWith("option.")));
+      for (String key :
+          List.of(
+              "storage.secret_access_key",
+              "option.storage.secret_access_key",
+              "transaction_properties.request",
+              "option.transaction_properties.request",
+              "OPTION.Provider",
+              "OPTION.Storage.session_token")) {
+        assertFalse(dataset.getConfig().containsKey(key), key);
+      }
+      assertFalse(dataset.getConfig().containsKey(TableCatalog.PROP_PROVIDER));
+      assertFalse(dataset.getConfig().containsKey(TableCatalog.PROP_LOCATION));
+      assertEquals(1, dataset.version());
+      assertEquals(ordinaryCreate ? 0 : 1, dataset.countRows());
+    }
+    spark.sql("INSERT INTO " + fullName + " VALUES (2)");
+    assertEquals(ordinaryCreate ? 1 : 2, spark.table(fullName).count());
+  }
+
+  @ParameterizedTest(name = "optionFirst={0}")
+  @CsvSource({"false", "true"})
+  public void testOptionPrecedence(boolean optionFirst) throws Exception {
+    String tableName = generateTableName("option_precedence");
+    Map<String, String> properties = new LinkedHashMap<>();
+    properties.put(
+        optionFirst ? "option.App.Owner" : "App.Owner", optionFirst ? "option" : "table");
+    properties.put(
+        optionFirst ? "App.Owner" : "option.App.Owner", optionFirst ? "table" : "option");
+    catalog.createTable(
+        Identifier.of(new String[] {"default"}, tableName),
+        new StructType().add("id", DataTypes.IntegerType),
+        new Transform[0],
+        properties);
+    assertEquals(Map.of("App.Owner", "option"), getTableConfig(tableName));
+  }
+
+  @ParameterizedTest(name = "pathBased={0}, createOrReplace={1}")
+  @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+  public void testReplaceMergesTableProperties(boolean pathBased, boolean createOrReplace)
+      throws Exception {
+    String tableName = generateTableName("replace_properties");
+    String path = tempDir.resolve(tableName + ".lance").toString();
+    Identifier ident =
+        Identifier.of(
+            pathBased ? new String[0] : new String[] {"default"}, pathBased ? path : tableName);
+    String fullName = catalogName + (pathBased ? ".`" + path + "`" : ".default." + tableName);
+    spark.sql(
+        "CREATE TABLE "
+            + fullName
+            + " USING lance TBLPROPERTIES ('app.owner' = 'old', 'app.retained' = 'keep')"
+            + " AS SELECT 1 AS id");
+    LanceDataset original = (LanceDataset) catalog.loadTable(ident);
+    Map<String, String> updates = Collections.singletonMap("app.owner", "new");
+    StagingTableCatalog staging = (StagingTableCatalog) catalog;
+    StagedTable aborted =
+        createOrReplace
+            ? staging.stageCreateOrReplace(ident, original.schema(), new Transform[0], updates)
+            : staging.stageReplace(ident, original.schema(), new Transform[0], updates);
+    assertEquals("new", aborted.properties().get("app.owner"));
+    assertEquals("keep", aborted.properties().get("app.retained"));
+    aborted.abortStagedChanges();
+    try (org.lance.Dataset dataset = Utils.openDatasetBuilder(original.readOptions()).build()) {
+      assertEquals("old", dataset.getConfig().get("app.owner"));
+      assertEquals(1, dataset.version());
+      assertEquals(1, dataset.countRows());
+    }
+
+    spark.sql(
+        (createOrReplace ? "CREATE OR REPLACE TABLE " : "REPLACE TABLE ")
+            + fullName
+            + " USING lance OPTIONS ('storage.secret_access_key' = 'test-secret',"
+            + " 'transaction_properties' = '{\"request\":\"replace-test\"}',"
+            + " 'max_row_per_file' = '2')"
+            + " TBLPROPERTIES ('app.owner' = 'new', 'app.added' = 'yes',"
+            + " 'OPTION.Provider' = 'ignored')"
+            + " AS SELECT 2 AS id");
+    spark.sql("REFRESH TABLE " + fullName);
+    LanceDataset loaded = (LanceDataset) catalog.loadTable(ident);
+    assertEquals("keep", loaded.properties().get("app.retained"));
+    try (org.lance.Dataset dataset = Utils.openDatasetBuilder(loaded.readOptions()).build()) {
+      assertEquals("new", dataset.getConfig().get("app.owner"));
+      assertEquals("keep", dataset.getConfig().get("app.retained"));
+      assertEquals("yes", dataset.getConfig().get("app.added"));
+      assertEquals("2", dataset.getConfig().get("max_row_per_file"));
+      assertFalse(dataset.getConfig().containsKey("option.max_row_per_file"));
+      for (String key :
+          List.of(
+              "storage.secret_access_key",
+              "option.storage.secret_access_key",
+              "OPTION.Provider",
+              "transaction_properties",
+              "option.transaction_properties")) {
+        assertFalse(dataset.getConfig().containsKey(key), key);
+      }
+      assertEquals(2, dataset.version());
+    }
+    assertEquals(List.of(RowFactory.create(2)), spark.table(fullName).collectAsList());
+  }
+
+  @Test
+  public void testConcurrentCreateDoesNotOverwrite() throws Exception {
+    String path = tempDir.resolve(generateTableName("concurrent_create") + ".lance").toString();
+    Identifier ident = Identifier.of(new String[0], path);
+    String fullName = catalogName + ".`" + path + "`";
+    StagedTable pending =
+        ((StagingTableCatalog) catalog)
+            .stageCreate(
+                ident,
+                new StructType().add("id", DataTypes.IntegerType),
+                new Transform[0],
+                Collections.singletonMap("app.owner", "loser"));
+    spark.sql(
+        "CREATE TABLE "
+            + fullName
+            + " USING lance TBLPROPERTIES ('app.owner' = 'winner') AS SELECT 7 AS id");
+    assertThrows(RuntimeException.class, pending::commitStagedChanges);
+    pending.abortStagedChanges();
+    LanceDataset loaded = (LanceDataset) catalog.loadTable(ident);
+    try (org.lance.Dataset dataset = Utils.openDatasetBuilder(loaded.readOptions()).build()) {
+      assertEquals(1, dataset.version());
+      assertEquals("winner", dataset.getConfig().get("app.owner"));
+    }
+    assertEquals(List.of(RowFactory.create(7)), spark.table(fullName).collectAsList());
+  }
+
+  @Test
+  public void testFailedCreateCleansUpDeclaration() {
+    String fullName = catalogName + ".default." + generateTableName("failed_create");
+    assertThrows(
+        RuntimeException.class,
+        () ->
+            spark.sql(
+                "CREATE TABLE "
+                    + fullName
+                    + " (id INT) USING lance TBLPROPERTIES ('file_format_version' = 'invalid-format')"));
+    spark.sql("CREATE TABLE " + fullName + " (id INT) USING lance");
+    spark.sql("INSERT INTO " + fullName + " VALUES (1), (2)");
+    assertEquals(2, spark.table(fullName).count());
   }
 
   @Test

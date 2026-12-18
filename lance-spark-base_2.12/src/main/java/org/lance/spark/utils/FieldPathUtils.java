@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.stream.Collectors;
+import java.util.stream.LongStream;
 
 /** Utilities for Lance field paths used by SQL index commands. */
 public final class FieldPathUtils {
@@ -68,11 +69,11 @@ public final class FieldPathUtils {
 
   /** Returns the ids of every field in the schema, nested fields included, in pre-order. */
   public static long[] allFieldIds(LanceSchema schema) {
-    List<Long> ids = new ArrayList<>();
+    LongStream.Builder ids = LongStream.builder();
     for (LanceField field : schema.fields()) {
       collectFieldIds(field, ids);
     }
-    return ids.stream().mapToLong(Long::longValue).toArray();
+    return ids.build().toArray();
   }
 
   public static List<String> parseCanonicalPath(String path) {
@@ -173,8 +174,8 @@ public final class FieldPathUtils {
     }
   }
 
-  private static void collectFieldIds(LanceField field, List<Long> ids) {
-    ids.add((long) field.getId());
+  private static void collectFieldIds(LanceField field, LongStream.Builder ids) {
+    ids.add(field.getId());
     for (LanceField child : field.getChildren()) {
       collectFieldIds(child, ids);
     }

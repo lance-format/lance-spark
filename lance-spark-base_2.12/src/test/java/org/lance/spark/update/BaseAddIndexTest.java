@@ -809,14 +809,12 @@ public abstract class BaseAddIndexTest {
   }
 
   @ParameterizedTest(name = "{0}")
-  @MethodSource("segmentBuildIndexMethods")
-  public void testRepeatedCreateIndexUnderLanceDefaultName(
-      String caseName, String method, String options) {
+  @ValueSource(strings = {"zonemap", "btree"})
+  public void testRepeatedCreateIndexUnderLanceDefaultName(String method) {
     prepareDataset();
 
     String sql =
-        String.format(
-            "alter table %s create index id_idx using %s (id) %s", fullTable, method, options);
+        String.format("alter table %s create index id_idx using %s (id)", fullTable, method);
 
     spark.sql(sql);
     checkIndex("id_idx");
@@ -835,7 +833,7 @@ public abstract class BaseAddIndexTest {
       Assertions.assertEquals(
           fragmentCount,
           coveredFragments,
-          "Expected the recreated " + caseName + " segments to cover all fragments exactly once");
+          "Expected the recreated " + method + " segments to cover all fragments exactly once");
     } finally {
       lanceDataset.close();
     }
@@ -844,12 +842,6 @@ public abstract class BaseAddIndexTest {
     Dataset<Row> query = spark.sql(String.format("select * from %s where id=15", fullTable));
     Assertions.assertEquals(1L, query.count());
     Assertions.assertEquals("text_15", query.collectAsList().get(0).getString(1));
-  }
-
-  private static Stream<Arguments> segmentBuildIndexMethods() {
-    return Stream.of(
-        Arguments.of("zonemap", "zonemap", ""),
-        Arguments.of("btree-range", "btree", "with (build_mode = 'range')"));
   }
 
   @ParameterizedTest(name = "{0}")
@@ -1078,62 +1070,59 @@ public abstract class BaseAddIndexTest {
                     fullTable)));
   }
 
-  @Test
-  public void testBTreeFragmentSupportsNumSegments() {
-    prepareDataset();
-    Dataset<Row> result =
-        spark.sql(
-            String.format(
-                "alter table %s create index idx_btree_seg using btree (id) with (num_segments=3)",
-                fullTable));
+  @ParameterizedTest
+  @ValueSource(strings = {"num_segments=2", "build_mode='fragment', num_segments=2"})
+  public void testBTreeBuildsSegmentsAcrossFragments(String options) throws Exception {
+    prepareEvenFragmentDataset();
+    Row result =
+        spark
+            .sql(
+                String.format(
+                    "alter table %s create index idx_btree_seg using btree (id) with (%s)",
+                    fullTable, options))
+            .first();
+    Assertions.assertEquals(4L, result.getLong(0));
+    Assertions.assertEquals("idx_btree_seg", result.getString(1));
 
-    Assertions.assertEquals("idx_btree_seg", result.collectAsList().get(0).getString(1));
-
-    org.lance.Dataset lanceDataset =
-        Utils.openDatasetBuilder(LanceSparkReadOptions.from(tableDir)).build();
-    try {
-      int fragmentCount = lanceDataset.getFragments().size();
-      int expectedSegmentCount = Math.min(fragmentCount, 3);
+    try (org.lance.Dataset dataset =
+        Utils.openDatasetBuilder(LanceSparkReadOptions.from(tableDir)).build()) {
       List<Index> segments =
-          lanceDataset.getIndexes().stream()
+          dataset.getIndexes().stream()
               .filter(index -> "idx_btree_seg".equals(index.name()))
               .collect(Collectors.toList());
-
-      Assertions.assertEquals(
-          expectedSegmentCount,
-          segments.size(),
-          "Expected BTree num_segments=3 to produce exactly 3 segments (or fewer if fragment count < 3)");
-
-      int coveredFragments =
+      Assertions.assertEquals(2, segments.size());
+      List<Integer> covered =
           segments.stream()
-              .map(index -> index.fragments().orElse(Collections.emptyList()).size())
-              .mapToInt(Integer::intValue)
-              .sum();
+              .flatMap(index -> index.fragments().orElse(Collections.emptyList()).stream())
+              .sorted()
+              .collect(Collectors.toList());
       Assertions.assertEquals(
-          fragmentCount,
-          coveredFragments,
-          "Expected committed BTree segments to cover all fragments exactly once");
-    } finally {
-      lanceDataset.close();
+          dataset.getFragments().stream()
+              .map(Fragment::getId)
+              .sorted()
+              .collect(Collectors.toList()),
+          covered,
+          "The two segments must cover each fragment exactly once");
     }
   }
 
-  @Test
-  public void testBTreeRangeRejectsNumSegments() {
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"build_mode='range'", "BUILD_MODE='range', train=false", "rows_per_range=4"})
+  public void testBTreeRejectsRemovedRangeOptions(String options) {
     prepareDataset();
-    Exception failure =
+    IllegalArgumentException error =
         Assertions.assertThrows(
-            Exception.class,
+            IllegalArgumentException.class,
             () ->
                 spark.sql(
                     String.format(
-                        "alter table %s create index idx_btree_range_seg using btree (id) "
-                            + "with (build_mode='range', num_segments=3)",
-                        fullTable)));
-    Assertions.assertTrue(
-        hasMessageInCauseChain(
-            failure, "num_segments is only supported for BTREE indexes with build_mode='fragment'"),
-        "Expected range-mode BTree to reject num_segments, got: " + failure);
+                        "alter table %s create index idx_removed using btree (id) with (%s)",
+                        fullTable, options)));
+    Assertions.assertEquals(
+        "BTREE range builds are no longer supported. Remove build_mode='range' and rows_per_range.",
+        error.getMessage());
+    Assertions.assertTrue(spark.sql("show indexes from " + fullTable).collectAsList().isEmpty());
   }
 
   @Test
@@ -1156,157 +1145,62 @@ public abstract class BaseAddIndexTest {
   }
 
   @Test
-  public void testCreateBTreeIndexWithRangeMode() {
-    prepareDataset();
-
-    Dataset<Row> result =
-        spark.sql(
-            String.format(
-                "alter table %s create index test_index_btree_param using btree (id) with (zone_size=2048, build_mode='range')",
-                fullTable));
-
-    Assertions.assertEquals(
-        "StructType(StructField(fragments_indexed,LongType,true),StructField(index_name,StringType,true))",
-        result.schema().toString());
-
-    Row row = result.collectAsList().get(0);
-    long fragmentsIndexed = row.getLong(0);
-    String indexName = row.getString(1);
-
-    Assertions.assertTrue(fragmentsIndexed >= 2, "Expected at least 2 fragments to be indexed");
-    Assertions.assertEquals("test_index_btree_param", indexName);
-
-    checkIndex("test_index_btree_param");
-
-    // Verify query using the indexed field with zone_size parameter
-    Dataset<Row> query = spark.sql(String.format("select * from %s where id=15", fullTable));
-    Assertions.assertEquals(1L, query.count());
-    Row r = query.collectAsList().get(0);
-    Assertions.assertEquals(15, r.getInt(0));
-    Assertions.assertEquals("text_15", r.getString(1));
-  }
-
-  @Test
-  public void testRepeatedCreateBTreeRangeIndex() {
-    prepareDataset();
-
-    String sql =
+  public void testCreateBTreeIndexWithStableRowIds() {
+    spark.sql(
         String.format(
-            "alter table %s create index test_range_repeat using btree (id) with (build_mode='range')",
-            fullTable);
+            "create table %s (id int, text string) using lance "
+                + "tblproperties ('enable_stable_row_ids' = 'true')",
+            fullTable));
+    spark.sql(
+        String.format(
+            "insert into %s values (0, 'v0'), (1, 'v1'), (2, 'v2'), (3, 'v3'), (4, 'v4')",
+            fullTable));
+    spark.sql(
+        String.format(
+            "insert into %s values (5, 'v5'), (6, 'v6'), (7, 'v7'), (8, 'v8'), (9, 'v9')",
+            fullTable));
+    // Compact into a new fragment so every surviving row has _rowid != _rowaddr.
+    spark
+        .sql(String.format("optimize %s with (target_rows_per_fragment = 1000)", fullTable))
+        .collect();
+    long differingRows =
+        spark
+            .sql(String.format("select count(*) from %s where _rowid <> _rowaddr", fullTable))
+            .first()
+            .getLong(0);
+    Assertions.assertEquals(10L, differingRows, "Expected all rows to have _rowid != _rowaddr");
 
-    spark.sql(sql);
-    checkIndex("test_range_repeat");
+    spark.sql(String.format("alter table %s create index idx_srid using btree (id)", fullTable));
+    checkIndex("idx_srid");
 
-    int fragmentCount;
-    Set<UUID> firstRunUuids;
-    org.lance.Dataset ds1 = org.lance.Dataset.open().uri(tableDir).build();
-    try {
-      fragmentCount = ds1.getFragments().size();
-      firstRunUuids =
-          ds1.getIndexes().stream()
-              .filter(index -> "test_range_repeat".equals(index.name()))
-              .map(Index::uuid)
-              .collect(Collectors.toSet());
-    } finally {
-      ds1.close();
-    }
+    List<Row> pointRows =
+        spark.sql(String.format("select id, text from %s where id = 7", fullTable)).collectAsList();
+    Assertions.assertEquals(1, pointRows.size());
+    Assertions.assertEquals(7, pointRows.get(0).getInt(0));
+    Assertions.assertEquals("v7", pointRows.get(0).getString(1));
+
+    List<Row> rangeRows =
+        spark
+            .sql(
+                String.format("select id from %s where id >= 3 and id <= 8 order by id", fullTable))
+            .collectAsList();
     Assertions.assertEquals(
-        fragmentCount,
-        firstRunUuids.size(),
-        "Expected one disjoint range segment per fragment on first create");
-
-    // Re-create with the same name: exercises the named segment builds plus atomic replacement at
-    // commit time. The old segments must be replaced, not duplicated.
-    spark.sql(sql);
-    checkIndex("test_range_repeat");
-
-    org.lance.Dataset ds2 = org.lance.Dataset.open().uri(tableDir).build();
-    try {
-      List<Index> segments =
-          ds2.getIndexes().stream()
-              .filter(index -> "test_range_repeat".equals(index.name()))
-              .collect(Collectors.toList());
-      Set<UUID> secondRunUuids = segments.stream().map(Index::uuid).collect(Collectors.toSet());
-      Assertions.assertEquals(
-          fragmentCount,
-          segments.size(),
-          "Expected recreated range index to replace existing segments instead of duplicating them");
-      Assertions.assertTrue(
-          Collections.disjoint(firstRunUuids, secondRunUuids),
-          "Expected the recreated range index to produce fresh segment UUIDs");
-    } finally {
-      ds2.close();
-    }
-
-    // Index must remain queryable after the replacement.
-    Dataset<Row> query = spark.sql(String.format("select * from %s where id=15", fullTable));
-    Assertions.assertEquals(1L, query.count());
-    Assertions.assertEquals("text_15", query.collectAsList().get(0).getString(1));
+        Arrays.asList(3, 4, 5, 6, 7, 8),
+        rangeRows.stream().map(row -> row.getInt(0)).collect(Collectors.toList()));
   }
 
   @Test
-  public void testCreateBTreeIndexWithRowsPerRange() {
-    prepareDataset();
-    Dataset<Row> result =
-        spark.sql(
-            String.format(
-                "alter table %s create index test_index_btree_param using btree (id) "
-                    + "with (zone_size=2048, build_mode='range', rows_per_range=2)",
-                fullTable));
-    Assertions.assertEquals(
-        "StructType(StructField(fragments_indexed,LongType,true),StructField(index_name,StringType,true))",
-        result.schema().toString());
-    Row row = result.collectAsList().get(0);
-    long fragmentsIndexed = row.getLong(0);
-    String indexName = row.getString(1);
-    Assertions.assertTrue(fragmentsIndexed >= 2, "Expected at least 2 fragments to be indexed");
-    Assertions.assertEquals("test_index_btree_param", indexName);
-    checkIndex("test_index_btree_param");
-    // Verify query using the indexed field with zone_size parameter
-    Dataset<Row> query = spark.sql(String.format("select * from %s where id=15", fullTable));
-    Assertions.assertEquals(1L, query.count());
-    Row r = query.collectAsList().get(0);
-    Assertions.assertEquals(15, r.getInt(0));
-    Assertions.assertEquals("text_15", r.getString(1));
-  }
-
-  @Test
-  public void testCreateBTreeIndexWithFragmentMode() {
-    prepareDataset();
-
-    Dataset<Row> result =
-        spark.sql(
-            String.format(
-                "alter table %s create index test_index_btree_fragment using btree (id) "
-                    + "with (build_mode='fragment', num_segments=3)",
-                fullTable));
-
-    Row row = result.collectAsList().get(0);
-    long fragmentsIndexed = row.getLong(0);
-    String indexName = row.getString(1);
-
-    Assertions.assertTrue(fragmentsIndexed >= 2, "Expected at least 2 fragments to be indexed");
-    Assertions.assertEquals("test_index_btree_fragment", indexName);
-
-    checkIndex("test_index_btree_fragment");
-  }
-
-  @ParameterizedTest(name = "{0}")
-  @ValueSource(strings = {"fragment", "range"})
-  public void testCreateBTreeIndexOnNestedFieldsUsesLeafFieldIds(String buildMode) {
+  public void testCreateBTreeIndexOnNestedFieldsUsesLeafFieldIds() {
     prepareNestedDataset();
 
     spark.sql(
         String.format(
-            "alter table %s create index idx_left_value using btree (left_payload.value) "
-                + "with (build_mode='%s')",
-            fullTable, buildMode));
+            "alter table %s create index idx_left_value using btree (left_payload.value)",
+            fullTable));
     spark.sql(
         String.format(
-            "alter table %s create index idx_right_value using btree (right_payload.value) "
-                + "with (build_mode='%s')",
-            fullTable, buildMode));
+            "alter table %s create index idx_right_value using btree (right_payload.value)",
+            fullTable));
 
     org.lance.Dataset lanceDataset = org.lance.Dataset.open().uri(tableDir).build();
     try {
@@ -1327,9 +1221,8 @@ public abstract class BaseAddIndexTest {
   }
 
   @ParameterizedTest(name = "{0}")
-  @MethodSource("leafOnlyIndexMethods")
-  public void testLeafOnlyIndexesRejectContainerFields(
-      String caseName, String method, String options) {
+  @ValueSource(strings = {"btree", "bitmap", "ngram", "bloomfilter"})
+  public void testLeafOnlyIndexesRejectContainerFields(String method) {
     prepareNestedDataset();
 
     Exception failure =
@@ -1338,21 +1231,12 @@ public abstract class BaseAddIndexTest {
             () ->
                 spark.sql(
                     String.format(
-                        "alter table %s create index idx_parent using %s (left_payload) %s",
-                        fullTable, method, options)));
+                        "alter table %s create index idx_parent using %s (left_payload)",
+                        fullTable, method)));
 
     Assertions.assertTrue(
         hasMessageInCauseChain(failure, "Index column must be a leaf field, got: left_payload"),
-        "Expected a leaf-field validation error for " + caseName + ", got: " + failure);
-  }
-
-  private static Stream<Arguments> leafOnlyIndexMethods() {
-    return Stream.of(
-        Arguments.of("btree-fragment", "btree", "with (build_mode='fragment')"),
-        Arguments.of("btree-range", "btree", "with (build_mode='range')"),
-        Arguments.of("bitmap", "bitmap", ""),
-        Arguments.of("ngram", "ngram", ""),
-        Arguments.of("bloomfilter", "bloomfilter", ""));
+        "Expected a leaf-field validation error for " + method + ", got: " + failure);
   }
 
   @Test
@@ -1773,16 +1657,6 @@ public abstract class BaseAddIndexTest {
     spark.sql(
         String.format("alter table %s create index idx_details_btree using btree (id)", fullTable));
     verifyIndexDetails("idx_details_btree", "BTREE");
-  }
-
-  @Test
-  public void testRangeBTreeIndexHasIndexDetails() {
-    prepareDataset();
-    spark.sql(
-        String.format(
-            "alter table %s create index idx_details_range using btree (id) with (build_mode='range')",
-            fullTable));
-    verifyIndexDetails("idx_details_range", "BTREE");
   }
 
   @Test

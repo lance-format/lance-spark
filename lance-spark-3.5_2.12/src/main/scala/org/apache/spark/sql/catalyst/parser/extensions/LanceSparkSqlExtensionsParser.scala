@@ -81,7 +81,8 @@ class LanceSparkSqlExtensionsParser(delegate: ParserInterface) extends ParserInt
     try {
       delegate.parsePlan(sqlText)
     } catch {
-      case _: ParseException => parse(sqlText)
+      // A statement the extension grammar does not match either gets Spark's own syntax error.
+      case e: ParseException => Option(parse(sqlText)).getOrElse(throw e)
     }
   }
 

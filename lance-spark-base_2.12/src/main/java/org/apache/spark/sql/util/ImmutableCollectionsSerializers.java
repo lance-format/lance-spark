@@ -21,14 +21,19 @@ import com.esotericsoftware.kryo.serializers.MapSerializer;
 import com.esotericsoftware.kryo.util.MapReferenceResolver;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Kryo serializers for the JDK immutable collections ({@code List.of}/{@code copyOf}, {@code
@@ -72,6 +77,13 @@ import java.util.Set;
  * collection that a back-reference re-enters <em>while it is still being read</em> -- its immutable
  * copy does not exist yet, so only the mutable buffer could be handed out. That case is detected
  * and rejected with a clear {@link KryoException} rather than silently leaking the buffer.
+ *
+ * <p><b>Unmodifiable views.</b> The {@code Collections.unmodifiableList}/{@code Map} wrappers that
+ * lance-core uses for fields such as {@code Index.metadata} have the same problem: Objenesis skips
+ * their constructor, so the wrapped collection stays {@code null} and lance-core fails with a
+ * {@code NullPointerException} when it reads them. They are rebuilt the same way, through the
+ * public factory over a copy that keeps the element order. Only their exact classes are registered,
+ * so the sorted views, which subclass them, keep Kryo's default serializers and their comparator.
  */
 public final class ImmutableCollectionsSerializers {
 
@@ -90,83 +102,89 @@ public final class ImmutableCollectionsSerializers {
     // reference behavior for every other type; only the immutable-collection ids are rewritten.
     ImmutableAwareReferenceResolver resolver = new ImmutableAwareReferenceResolver();
     kryo.setReferenceResolver(resolver);
-    kryo.addDefaultSerializer(immutableList, new ImmutableListSerializer(resolver));
-    kryo.addDefaultSerializer(immutableSet, new ImmutableSetSerializer(resolver));
-    kryo.addDefaultSerializer(immutableMap, new ImmutableMapSerializer(resolver));
+    // ArrayDeque, not ArrayList: CollectionSerializer.read calls ArrayList.ensureCapacity with the
+    // wire-supplied length before any element is read, so a malformed huge length would eagerly
+    // allocate a giant array. decode() is reachable from caller-controlled write options, so a
+    // non-ArrayList buffer avoids that pre-allocation; ArrayDeque keeps order.
+    kryo.addDefaultSerializer(
+        immutableList, new RebuildingCollectionSerializer(resolver, ArrayDeque::new, List::copyOf));
+    kryo.addDefaultSerializer(
+        immutableSet, new RebuildingCollectionSerializer(resolver, ArrayDeque::new, Set::copyOf));
+    kryo.addDefaultSerializer(
+        immutableMap, new RebuildingMapSerializer(resolver, HashMap::new, Map::copyOf));
+
+    // The unmodifiable views may hold null, which ArrayDeque rejects; LinkedList and LinkedHashMap
+    // accept it, keep the element order and are not pre-sized from the wire length either. Lists
+    // are copied to an ArrayList so the view stays random access.
+    RebuildingCollectionSerializer unmodifiableList =
+        new RebuildingCollectionSerializer(
+            resolver,
+            LinkedList::new,
+            buffer -> Collections.unmodifiableList(new ArrayList<>(buffer)));
+    kryo.register(Collections.unmodifiableList(new ArrayList<>()).getClass(), unmodifiableList);
+    kryo.register(Collections.unmodifiableList(new LinkedList<>()).getClass(), unmodifiableList);
+    kryo.register(
+        Collections.unmodifiableMap(new HashMap<>()).getClass(),
+        new RebuildingMapSerializer(resolver, LinkedHashMap::new, Collections::unmodifiableMap));
   }
 
-  /** Reads elements onto a mutable buffer through Kryo, then rebuilds an immutable {@code List}. */
-  private static final class ImmutableListSerializer extends CollectionSerializer {
+  /** Reads elements onto a mutable buffer through Kryo, then rebuilds the final collection. */
+  private static final class RebuildingCollectionSerializer extends CollectionSerializer {
     private final ImmutableAwareReferenceResolver resolver;
+    private final Supplier<Collection> buffer;
+    private final Function<Collection, Collection> rebuild;
 
-    ImmutableListSerializer(ImmutableAwareReferenceResolver resolver) {
+    RebuildingCollectionSerializer(
+        ImmutableAwareReferenceResolver resolver,
+        Supplier<Collection> buffer,
+        Function<Collection, Collection> rebuild) {
       this.resolver = resolver;
+      this.buffer = buffer;
+      this.rebuild = rebuild;
     }
 
     @Override
     protected Collection create(Kryo kryo, Input input, Class<Collection> type) {
-      // ArrayDeque, not ArrayList: CollectionSerializer.read calls ArrayList.ensureCapacity
-      // with the wire-supplied length before any element is read, so a malformed huge length
-      // would eagerly allocate a giant array. decode() is reachable from caller-controlled write
-      // options, so a non-ArrayList buffer avoids that pre-allocation; ArrayDeque keeps order.
-      return new ArrayDeque<>();
+      return buffer.get();
     }
 
     @Override
     public Collection read(Kryo kryo, Input input, Class<Collection> type) {
       resolver.arm();
-      Collection buffer = super.read(kryo, input, type);
-      Collection immutable = buffer == null ? null : List.copyOf(buffer);
-      resolver.finish(immutable);
-      return immutable;
+      Collection read = super.read(kryo, input, type);
+      Collection rebuilt = read == null ? null : rebuild.apply(read);
+      resolver.finish(rebuilt);
+      return rebuilt;
     }
   }
 
-  /** Reads elements onto a mutable buffer through Kryo, then rebuilds an immutable {@code Set}. */
-  private static final class ImmutableSetSerializer extends CollectionSerializer {
+  /** Reads entries onto a mutable buffer through Kryo, then rebuilds the final map. */
+  private static final class RebuildingMapSerializer extends MapSerializer {
     private final ImmutableAwareReferenceResolver resolver;
+    private final Supplier<Map> buffer;
+    private final Function<Map, Map> rebuild;
 
-    ImmutableSetSerializer(ImmutableAwareReferenceResolver resolver) {
+    RebuildingMapSerializer(
+        ImmutableAwareReferenceResolver resolver,
+        Supplier<Map> buffer,
+        Function<Map, Map> rebuild) {
       this.resolver = resolver;
-    }
-
-    @Override
-    protected Collection create(Kryo kryo, Input input, Class<Collection> type) {
-      // ArrayDeque for the same reason as the list serializer: avoid ArrayList.ensureCapacity
-      // pre-allocating from a hostile wire length. Element order is irrelevant to a set.
-      return new ArrayDeque<>();
-    }
-
-    @Override
-    public Collection read(Kryo kryo, Input input, Class<Collection> type) {
-      resolver.arm();
-      Collection buffer = super.read(kryo, input, type);
-      Collection immutable = buffer == null ? null : Set.copyOf(buffer);
-      resolver.finish(immutable);
-      return immutable;
-    }
-  }
-
-  /** Reads entries onto a mutable buffer through Kryo, then rebuilds an immutable {@code Map}. */
-  private static final class ImmutableMapSerializer extends MapSerializer {
-    private final ImmutableAwareReferenceResolver resolver;
-
-    ImmutableMapSerializer(ImmutableAwareReferenceResolver resolver) {
-      this.resolver = resolver;
+      this.buffer = buffer;
+      this.rebuild = rebuild;
     }
 
     @Override
     protected Map create(Kryo kryo, Input input, Class<Map> type) {
-      return new HashMap<>();
+      return buffer.get();
     }
 
     @Override
     public Map read(Kryo kryo, Input input, Class<Map> type) {
       resolver.arm();
-      Map buffer = super.read(kryo, input, type);
-      Map immutable = buffer == null ? null : Map.copyOf(buffer);
-      resolver.finish(immutable);
-      return immutable;
+      Map read = super.read(kryo, input, type);
+      Map rebuilt = read == null ? null : rebuild.apply(read);
+      resolver.finish(rebuilt);
+      return rebuilt;
     }
   }
 

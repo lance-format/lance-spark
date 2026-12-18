@@ -131,7 +131,7 @@ class IndexUtilsTest {
 
   @Test
   def toJson_filtersBuildModeFromOutput(): Unit = {
-    val args = Seq(LanceNamedArgument("build_mode", "range"))
+    val args = Seq(LanceNamedArgument("build_mode", "fragment"))
     assertEquals("{}", IndexUtils.toJson(args))
   }
 
@@ -151,7 +151,7 @@ class IndexUtilsTest {
   def toJson_filtersAllSparkOnlyOptionsLeavingIndexParams(): Unit = {
     val args = Seq(
       LanceNamedArgument("train", java.lang.Boolean.FALSE),
-      LanceNamedArgument("build_mode", "range"),
+      LanceNamedArgument("build_mode", "fragment"),
       LanceNamedArgument("rows_per_range", java.lang.Long.valueOf(1000000L)),
       LanceNamedArgument("num_segments", java.lang.Integer.valueOf(8)),
       LanceNamedArgument("base_tokenizer", "simple"),

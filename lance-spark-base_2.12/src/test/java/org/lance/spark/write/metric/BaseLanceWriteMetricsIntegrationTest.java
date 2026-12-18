@@ -110,6 +110,7 @@ public abstract class BaseLanceWriteMetricsIntegrationTest {
     spark.sparkContext().addSparkListener(listener);
     sqlListener = new SqlMetricListener();
     spark.listenerManager().register(sqlListener);
+    spark.sql("CREATE NAMESPACE IF NOT EXISTS lance.default");
     spark.sql(String.format("CREATE TABLE %s (id INT, text STRING) USING LANCE;", TABLE));
   }
 
@@ -187,6 +188,7 @@ public abstract class BaseLanceWriteMetricsIntegrationTest {
     OutputMetricsListener retryListener = new OutputMetricsListener();
     spark.sparkContext().addSparkListener(retryListener);
 
+    spark.sql("CREATE NAMESPACE IF NOT EXISTS lance.default");
     String table = "lance.default.write_metrics_retry_test";
     spark.sql(String.format("CREATE TABLE %s (id INT, text STRING) USING LANCE;", table));
 

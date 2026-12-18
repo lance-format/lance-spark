@@ -26,7 +26,6 @@ import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
 import org.lance.spark.function.LanceFragmentIdWithDefaultFunction;
-import org.lance.spark.utils.FieldPathUtils;
 import org.lance.spark.utils.Utils;
 
 import com.google.common.collect.ImmutableList;
@@ -204,9 +203,6 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
                 .removedFragmentIds(removedFragmentIds)
                 .updatedFragments(updatedFragments)
                 .newFragments(newFragments)
-                // Rewritten rows can change any column, so no index may claim the new fragments.
-                // Lance's merge_insert passes every field id for the same reason.
-                .fieldsForPreservingFragBitmap(FieldPathUtils.allFieldIds(dataset.getLanceSchema()))
                 .updateMode(Optional.of(Update.UpdateMode.RewriteRows))
                 .build();
 
@@ -215,9 +211,9 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
                 .writeParams(
                     LanceRuntime.mergeStorageOptions(
                         writeOptions.getStorageOptions(), initialStorageOptions));
-        String fileFormatVersion = writeOptions.getFileFormatVersion();
-        if (fileFormatVersion != null) {
-          commitBuilder.storageFormat(fileFormatVersion);
+        String explicitFileFormatVersion = writeOptions.getExplicitFileFormatVersion();
+        if (explicitFileFormatVersion != null) {
+          commitBuilder.storageFormat(explicitFileFormatVersion);
         }
         if (dataset.hasStableRowIds()
             || Boolean.TRUE.equals(writeOptions.getEnableStableRowIds())) {
@@ -232,7 +228,11 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
               .namespaceClientManagedVersioning(true);
         }
         try (Transaction txn =
-                new Transaction.Builder().readVersion(version).operation(update).build();
+                new Transaction.Builder()
+                    .readVersion(version)
+                    .operation(update)
+                    .transactionProperties(writeOptions.getTransactionProperties())
+                    .build();
             Dataset committed = commitBuilder.execute(txn)) {
           // auto-close txn and committed dataset
         }
@@ -299,7 +299,11 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
             try (ArrowArrayStream arrowStream =
                 ArrowArrayStream.allocateNew(LanceRuntime.allocator())) {
               Data.exportArrayStream(LanceRuntime.allocator(), writeBuffer, arrowStream);
-              return Fragment.create(writeOptions.getDatasetUri(), arrowStream, params);
+              return Fragment.write()
+                  .datasetUri(writeOptions.getDatasetUri())
+                  .data(arrowStream)
+                  .writeParams(params)
+                  .execute();
             }
           };
       FutureTask<List<FragmentMetadata>> fragmentCreationTask =

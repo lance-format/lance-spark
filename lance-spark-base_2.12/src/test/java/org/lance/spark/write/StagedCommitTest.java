@@ -14,9 +14,10 @@
 package org.lance.spark.write;
 
 import org.lance.Dataset;
-import org.lance.WriteParams;
 import org.lance.spark.LanceRuntime;
+import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.TestUtils;
+import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -48,8 +49,7 @@ public class StagedCommitTest {
   private String createDataset(String name) {
     String datasetUri = TestUtils.getDatasetUri(tempDir.toString(), name);
     try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      Dataset.create(allocator, datasetUri, ARROW_SCHEMA, new WriteParams.Builder().build())
-          .close();
+      Dataset.write().allocator(allocator).uri(datasetUri).schema(ARROW_SCHEMA).execute().close();
     }
     return datasetUri;
   }
@@ -62,24 +62,29 @@ public class StagedCommitTest {
         StagedCommit.forNewTable(
             ARROW_SCHEMA,
             datasetUri,
-            StagedCommitOptions.pathBased(Collections.emptyMap(), false, null));
+            StagedCommitOptions.pathBased(Collections.emptyMap(), false, null)
+                .withTableProperties(Collections.singletonMap("app.owner", "analytics")));
     commit.commit();
-    try (Dataset dataset = Dataset.open(datasetUri, LanceRuntime.allocator())) {
+    try (Dataset dataset =
+        Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build()) {
       assertEquals(0, dataset.countRows());
+      assertEquals(1, dataset.version());
+      assertEquals("analytics", dataset.getConfig().get("app.owner"));
     }
   }
 
   @Test
   public void testCommitExistingTable(TestInfo testInfo) {
     String datasetUri = createDataset(testInfo.getTestMethod().get().getName());
-    Dataset dataset = Dataset.open(datasetUri, LanceRuntime.allocator());
+    Dataset dataset = Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build();
     StagedCommit commit =
         StagedCommit.forExistingTable(
             dataset,
             ARROW_SCHEMA,
             StagedCommitOptions.pathBased(Collections.emptyMap(), false, null));
     commit.commit();
-    try (Dataset reopened = Dataset.open(datasetUri, LanceRuntime.allocator())) {
+    try (Dataset reopened =
+        Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build()) {
       assertEquals(0, reopened.countRows());
     }
   }
@@ -99,13 +104,34 @@ public class StagedCommitTest {
   @Test
   public void testAbortExistingTableClosesDataset(TestInfo testInfo) {
     String datasetUri = createDataset(testInfo.getTestMethod().get().getName());
-    Dataset dataset = Dataset.open(datasetUri, LanceRuntime.allocator());
+    Dataset dataset = Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build();
     StagedCommit commit =
         StagedCommit.forExistingTable(
             dataset,
             ARROW_SCHEMA,
             StagedCommitOptions.pathBased(Collections.emptyMap(), false, null));
     commit.abort();
+  }
+
+  @Test
+  public void testFailedCommitDoesNotPersistProperties(TestInfo testInfo) {
+    String datasetUri = createDataset(testInfo.getTestMethod().get().getName());
+    LanceSparkReadOptions readOptions =
+        LanceSparkReadOptions.builder().datasetUri(datasetUri).build();
+    Dataset dataset = Utils.openDatasetBuilder(readOptions).build();
+    StagedCommit commit =
+        StagedCommit.forExistingTable(
+            dataset,
+            ARROW_SCHEMA,
+            StagedCommitOptions.pathBased(Collections.emptyMap(), false, "invalid-format")
+                .withTableProperties(Collections.singletonMap("app.owner", "uncommitted")));
+    IllegalArgumentException error = assertThrows(IllegalArgumentException.class, commit::commit);
+    assertTrue(error.getMessage().contains("file_format_version 'invalid-format'"));
+    assertInstanceOf(IllegalArgumentException.class, error.getCause());
+    try (Dataset reopened = Utils.openDatasetBuilder(readOptions).build()) {
+      assertEquals(1, reopened.version());
+      assertFalse(reopened.getConfig().containsKey("app.owner"));
+    }
   }
 
   @Test
@@ -178,7 +204,8 @@ public class StagedCommitTest {
             datasetUri,
             StagedCommitOptions.pathBased(Collections.emptyMap(), false, "2.1"));
     commit.commit();
-    try (Dataset dataset = Dataset.open(datasetUri, LanceRuntime.allocator())) {
+    try (Dataset dataset =
+        Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build()) {
       assertEquals("2.1", dataset.getLanceFileFormatVersion());
     }
   }
@@ -194,7 +221,8 @@ public class StagedCommitTest {
             StagedCommitOptions.pathBased(Collections.emptyMap(), false, "2.0"));
     commit.setFileFormatVersion("2.1");
     commit.commit();
-    try (Dataset dataset = Dataset.open(datasetUri, LanceRuntime.allocator())) {
+    try (Dataset dataset =
+        Dataset.open().uri(datasetUri).allocator(LanceRuntime.allocator()).build()) {
       assertEquals("2.1", dataset.getLanceFileFormatVersion());
     }
   }
