@@ -841,9 +841,16 @@ public class LanceScanBuilder
       if (!(sortOrder.expression() instanceof FieldReference)) {
         return false;
       }
-      FieldReference reference = (FieldReference) sortOrder.expression();
-      String columnName = reference.fieldNames()[0];
-      builder.setColumnName(columnName);
+      String[] names = ((FieldReference) sortOrder.expression()).fieldNames();
+      // Ordering the whole struct instead of a nested field can discard the winning row.
+      // Nanosecond durations can also tie at Spark precision and need Spark's tie-breaker.
+      if (names.length != 1) {
+        return false;
+      }
+      if (FilterPushDown.containsDayTimeInterval(sparkType(fullSchema, names))) {
+        return false;
+      }
+      builder.setColumnName(names[0]);
       topNSortOrders.add(builder.build());
     }
     this.limit = Optional.of(limit);

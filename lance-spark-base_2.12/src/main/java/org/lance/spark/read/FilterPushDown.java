@@ -22,7 +22,9 @@ import org.apache.spark.sql.connector.expressions.filter.And;
 import org.apache.spark.sql.connector.expressions.filter.Not;
 import org.apache.spark.sql.connector.expressions.filter.Or;
 import org.apache.spark.sql.connector.expressions.filter.Predicate;
+import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.DayTimeIntervalType;
 
 import java.math.BigDecimal;
 import java.sql.Date;
@@ -115,6 +117,10 @@ public class FilterPushDown {
     }
   }
 
+  static boolean containsDayTimeInterval(DataType type) {
+    return type != null && type.existsRecursively(t -> t instanceof DayTimeIntervalType);
+  }
+
   private static boolean isColumnLiteralShape(Predicate predicate) {
     Expression[] children = predicate.children();
     if (children.length == 0) {
@@ -125,6 +131,12 @@ public class FilterPushDown {
     }
     for (int i = 1; i < children.length; i++) {
       if (!(children[i] instanceof Literal)) {
+        return false;
+      }
+      if (containsDayTimeInterval(((Literal<?>) children[i]).dataType())) {
+        // The value is a bare count of microseconds, which Lance does not convert to the column's
+        // duration type, and a typed literal would be compared in the column's unit, while Spark
+        // compares nanosecond values rounded down to microseconds. Let Spark evaluate it.
         return false;
       }
       if (isTimeTypeLiteral((Literal<?>) children[i])) {
