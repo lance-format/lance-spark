@@ -78,7 +78,7 @@ abstract class BaseDurationUnitTest {
   /** id, a duration column per unit, and a nanosecond duration in a struct, a list and a map. */
   private val schema = new Schema((Seq(field("id", new ArrowType.Int(32, true))) ++
     units.map { case (unit, name) => field(name, new ArrowType.Duration(unit)) } ++ Seq(
-      field("payload", ArrowType.Struct.INSTANCE, nanos("nanos")),
+      field("payload", ArrowType.Struct.INSTANCE, nanos("nanos"), field("score", new ArrowType.Int(32, true))),
       field("list", ArrowType.List.INSTANCE, nanos("item")),
       mapOf("map", nanos("value")))).asJava)
 
@@ -129,6 +129,7 @@ abstract class BaseDurationUnitTest {
       }
       payload.setIndexDefined(i)
       payload.getChild("nanos").asInstanceOf[DurationVector].setSafe(i, raw)
+      payload.getChild("score").asInstanceOf[IntVector].setSafe(i, -i)
       val item = list.startNewValue(i)
       list.getDataVector.asInstanceOf[DurationVector].setSafe(item, raw)
       list.endValue(i, 1)
@@ -258,7 +259,7 @@ abstract class BaseDurationUnitTest {
     Seq(false, true).foreach { enabled =>
       val df = spark.read.format("lance")
         .option(LanceSparkReadOptions.CONFIG_TOP_N_PUSH_DOWN, enabled.toString).load(uri)
-      Seq("nanos", "payload", "list").foreach { name =>
+      Seq("nanos", "payload", "list", "payload.score").foreach { name =>
         val rows = df.orderBy(df(name).asc_nulls_last, df("id").desc).limit(1).collect()
         assertEquals(1, rows.head.getInt(0), s"$name topN_push_down=$enabled")
       }
@@ -270,7 +271,7 @@ abstract class BaseDurationUnitTest {
     appendNative(uri)
     val df = spark.read.format("lance").load(uri)
     val zero = "INTERVAL '0 00:00:00' DAY TO SECOND"
-    assertEquals(Seq(0), ids(df.filter(s"payload = named_struct('nanos', $zero)")))
+    assertEquals(Seq(0), ids(df.filter(s"payload = named_struct('nanos', $zero, 'score', 0)")))
     val filtered = df.filter(s"`list` = array($zero)")
     assertEquals(Seq(0), ids(filtered))
     assertFalse(pushed(filtered).contains("=="), pushed(filtered))
@@ -343,7 +344,7 @@ abstract class BaseDurationUnitTest {
       case (value, id) =>
         spark.sql(s"INSERT INTO $table VALUES ($id, " +
           Seq.fill(units.size)(value).mkString(", ") +
-          s", named_struct('nanos', $value), array($value), map('k', $value))")
+          s", named_struct('nanos', $value, 'score', $id), array($value), map('k', $value))")
     }
     // Copying the rows through Spark writes the same values back.
     spark.table(table)
