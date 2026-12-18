@@ -13,4 +13,11 @@
  */
 package org.lance.spark.arrow;
 
-public class DurationUnitTest extends BaseDurationUnitTest {}
+import org.junit.jupiter.api.Test;
+
+public class DurationUnitTest extends BaseDurationUnitTest {
+  @Test
+  public void updateRoundsOnlyRewrittenDurations() {
+    checkUpdatePrecision();
+  }
+}

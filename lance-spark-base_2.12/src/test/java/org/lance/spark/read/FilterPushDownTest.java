@@ -41,7 +41,8 @@ public class FilterPushDownTest {
         };
     Optional<String> whereClause1 = FilterPushDown.compileFiltersToSqlWhereClause(filters1);
     assertTrue(whereClause1.isPresent());
-    assertEquals("(age > 30) AND (salary <= 100000) AND (name IS NOT NULL)", whereClause1.get());
+    assertEquals(
+        "(`age` > 30) AND (`salary` <= 100000) AND (`name` IS NOT NULL)", whereClause1.get());
 
     // Test case 2: GreaterThan, StringContains, LessThan
     Predicate[] filters2 =
@@ -52,7 +53,7 @@ public class FilterPushDownTest {
         };
     Optional<String> whereClause2 = FilterPushDown.compileFiltersToSqlWhereClause(filters2);
     assertTrue(whereClause2.isPresent());
-    assertEquals("(age > 30) AND (salary < 50000)", whereClause2.get());
+    assertEquals("(`age` > 30) AND (`salary` < 50000)", whereClause2.get());
 
     // Test case 3: Empty filters array
     Predicate[] filters3 = new Predicate[] {};
@@ -69,7 +70,8 @@ public class FilterPushDownTest {
         };
     Optional<String> whereClause4 = FilterPushDown.compileFiltersToSqlWhereClause(filters4);
     assertTrue(whereClause4.isPresent());
-    assertEquals("(age > 30) AND (address IS NULL) AND (country == 'USA')", whereClause4.get());
+    assertEquals(
+        "(`age` > 30) AND (`address` IS NULL) AND (`country` == 'USA')", whereClause4.get());
 
     // Test case 5: Not, Or, And combinations
     Predicate[] filters5 =
@@ -82,7 +84,7 @@ public class FilterPushDownTest {
     Optional<String> whereClause5 = FilterPushDown.compileFiltersToSqlWhereClause(filters5);
     assertTrue(whereClause5.isPresent());
     assertEquals(
-        "(NOT (age > 30)) AND ((name IS NOT NULL) OR (address IS NULL)) AND ((salary < 100000) AND (salary >= 50000))",
+        "(NOT (`age` > 30)) AND ((`name` IS NOT NULL) OR (`address` IS NULL)) AND ((`salary` < 100000) AND (`salary` >= 50000))",
         whereClause5.get());
   }
 
@@ -103,7 +105,7 @@ public class FilterPushDownTest {
         new Predicate[] {TestPredicates.gt("age", 30), TestPredicates.in("salary", values)};
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
-    assertEquals("(age > 30) AND (salary IN (500,600))", whereClause.get());
+    assertEquals("(`age` > 30) AND (`salary` IN (500,600))", whereClause.get());
   }
 
   @Test
@@ -115,7 +117,7 @@ public class FilterPushDownTest {
         new Predicate[] {TestPredicates.gt("age", 30), TestPredicates.in("salary", values)};
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
-    assertEquals("(age > 30) AND (salary IN ('500','600'))", whereClause.get());
+    assertEquals("(`age` > 30) AND (`salary` IN ('500','600'))", whereClause.get());
   }
 
   @Test
@@ -123,7 +125,7 @@ public class FilterPushDownTest {
     Predicate[] filters = new Predicate[] {TestPredicates.eq("name", "O'Brien")};
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
-    assertEquals("(name == 'O''Brien')", whereClause.get());
+    assertEquals("(`name` == 'O''Brien')", whereClause.get());
   }
 
   @Test
@@ -132,7 +134,21 @@ public class FilterPushDownTest {
     Predicate[] filters = new Predicate[] {TestPredicates.in("name", values)};
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
-    assertEquals("(name IN ('O''Brien','D''Angelo'))", whereClause.get());
+    assertEquals("(`name` IN ('O''Brien','D''Angelo'))", whereClause.get());
+  }
+
+  @Test
+  public void testColumnNamesRequiringQuoting() {
+    Predicate[] filters =
+        new Predicate[] {
+          TestPredicates.eq("a b", 1),
+          TestPredicates.in("a.b", 2, 3),
+          TestPredicates.isNotNull("a`b")
+        };
+    assertArrayEquals(new String[] {"a.b"}, filters[1].references()[0].fieldNames());
+    Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
+    assertTrue(whereClause.isPresent());
+    assertEquals("(`a b` == 1) AND (`a.b` IN (2,3)) AND (`a``b` IS NOT NULL)", whereClause.get());
   }
 
   @Test
@@ -147,7 +163,7 @@ public class FilterPushDownTest {
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
     assertEquals(
-        "(net_profit >= CAST(100.00 AS DECIMAL(5, 2))) AND (net_profit <= CAST(200.00 AS DECIMAL(5, 2)))",
+        "(`net_profit` >= CAST('100.00' AS DECIMAL(5, 2))) AND (`net_profit` <= CAST('200.00' AS DECIMAL(5, 2)))",
         whereClause.get());
   }
 
@@ -159,7 +175,7 @@ public class FilterPushDownTest {
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
     assertEquals(
-        "(price IN (CAST(100.00 AS DECIMAL(5, 2)),CAST(150.00 AS DECIMAL(5, 2)),CAST(200.00 AS DECIMAL(5, 2))))",
+        "(`price` IN (CAST('100.00' AS DECIMAL(5, 2)),CAST('150.00' AS DECIMAL(5, 2)),CAST('200.00' AS DECIMAL(5, 2))))",
         whereClause.get());
   }
 
@@ -174,7 +190,7 @@ public class FilterPushDownTest {
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
     assertEquals(
-        "(amount > CAST(1234567.89 AS DECIMAL(9, 2))) AND (amount < CAST(0.5 AS DECIMAL(1, 1)))",
+        "(`amount` > CAST('1234567.89' AS DECIMAL(9, 2))) AND (`amount` < CAST('0.5' AS DECIMAL(1, 1)))",
         whereClause.get());
   }
 
@@ -191,7 +207,7 @@ public class FilterPushDownTest {
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
     assertEquals(
-        "(net_paid > CAST(0.00 AS DECIMAL(2, 2))) AND (net_profit > CAST(1.00 AS DECIMAL(3, 2)))",
+        "(`net_paid` > CAST('0.00' AS DECIMAL(2, 2))) AND (`net_profit` > CAST('1.00' AS DECIMAL(3, 2)))",
         whereClause.get());
   }
 
@@ -207,7 +223,7 @@ public class FilterPushDownTest {
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
     assertEquals(
-        "(d_date >= date '2000-08-23') AND (d_date <= date '2000-09-06')", whereClause.get());
+        "(`d_date` >= date '2000-08-23') AND (`d_date` <= date '2000-09-06')", whereClause.get());
   }
 
   @Test
@@ -220,7 +236,7 @@ public class FilterPushDownTest {
     Predicate[] filters = new Predicate[] {TestPredicates.eqTimestampMicros("created_at", micros)};
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
-    assertEquals("(created_at == timestamp '2024-01-15 10:30:00')", whereClause.get());
+    assertEquals("(`created_at` == timestamp '2024-01-15 10:30:00')", whereClause.get());
   }
 
   @Test
@@ -237,7 +253,7 @@ public class FilterPushDownTest {
           new Predicate[] {TestPredicates.eqTimestampMicros("created_at", micros)};
       Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
       assertTrue(whereClause.isPresent());
-      assertEquals("(created_at == timestamp '2024-01-15 10:30:00.123456')", whereClause.get());
+      assertEquals("(`created_at` == timestamp '2024-01-15 10:30:00.123456')", whereClause.get());
     } finally {
       java.util.TimeZone.setDefault(original);
     }
@@ -251,7 +267,7 @@ public class FilterPushDownTest {
     Predicate[] filters = new Predicate[] {TestPredicates.eqTimestampMicros("created_at", micros)};
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
-    assertEquals("(created_at == timestamp '2024-01-15 10:30:00.12')", whereClause.get());
+    assertEquals("(`created_at` == timestamp '2024-01-15 10:30:00.12')", whereClause.get());
   }
 
   @Test
@@ -262,7 +278,7 @@ public class FilterPushDownTest {
     Predicate[] filters = new Predicate[] {TestPredicates.eqTimestampMicros("created_at", micros)};
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
-    assertEquals("(created_at == timestamp '1969-12-31 23:59:59.75')", whereClause.get());
+    assertEquals("(`created_at` == timestamp '1969-12-31 23:59:59.75')", whereClause.get());
   }
 
   @Test
@@ -280,8 +296,23 @@ public class FilterPushDownTest {
     Optional<String> whereClause = FilterPushDown.compileFiltersToSqlWhereClause(filters);
     assertTrue(whereClause.isPresent());
     assertEquals(
-        "(created_at >= timestamp '2024-01-15 00:00:00') AND (created_at < timestamp '2024-01-16 00:00:00')",
+        "(`created_at` >= timestamp '2024-01-15 00:00:00') AND (`created_at` < timestamp '2024-01-16 00:00:00')",
         whereClause.get());
+  }
+
+  @Test
+  public void testTimestampNtzFilterPushDownKeepsMicrosWithoutZone() {
+    long micros = epochMicros("1969-12-31T23:59:59.123456Z");
+    Predicate filter =
+        new Predicate(
+            "=",
+            new Expression[] {
+              FieldReference.column("ts"), new LiteralValue<>(micros, DataTypes.TimestampNTZType)
+            });
+    Optional<String> whereClause =
+        FilterPushDown.compileFiltersToSqlWhereClause(new Predicate[] {filter});
+    assertTrue(whereClause.isPresent());
+    assertEquals("(`ts` == timestamp '1969-12-31 23:59:59.123456')", whereClause.get());
   }
 
   private static long epochMicros(String isoInstant) {

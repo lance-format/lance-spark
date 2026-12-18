@@ -41,6 +41,14 @@ import scala.collection.JavaConverters._
  * - Validates vector dimensions during write
  */
 object LanceArrowWriter {
+  // Timestamps and day-time intervals both use signed microseconds in Spark.
+  private[arrow] def fromMicros(micros: Long, unit: TimeUnit): Long = unit match {
+    case TimeUnit.SECOND => Math.floorDiv(micros, 1000000L)
+    case TimeUnit.MILLISECOND => Math.floorDiv(micros, 1000L)
+    case TimeUnit.MICROSECOND => micros
+    case TimeUnit.NANOSECOND => Math.multiplyExact(micros, 1000L)
+  }
+
   def create(
       schema: StructType,
       timeZoneId: String,
@@ -229,9 +237,17 @@ private[arrow] class FixedSizeListWriter(
     val elementWriter: LanceArrowFieldWriter) extends LanceArrowFieldWriter {
 
   override def setNull(): Unit = {
-    // Child vector must reserve listSize slots even for null rows,
-    // otherwise subsequent rows write to wrong offsets.
-    elementWriter.count += valueVector.getListSize()
+    val end = elementWriter.count + valueVector.getListSize()
+    if (!elementWriter.nullable) {
+      // Keep masked child slots valid when the encoder extracts the parent's validity bitmap.
+      val childVector = elementWriter.valueVector.asInstanceOf[BaseFixedWidthVector]
+      while (elementWriter.count < end) {
+        childVector.setIndexDefined(elementWriter.count)
+        elementWriter.count += 1
+      }
+    } else {
+      elementWriter.count = end
+    }
     valueVector.setNull(count)
   }
 
@@ -247,6 +263,10 @@ private[arrow] class FixedSizeListWriter(
     valueVector.setNotNull(count)
     var i = 0
     while (i < array.numElements()) {
+      if (!elementWriter.nullable && array.isNullAt(i)) {
+        throw new IllegalArgumentException(
+          s"Fixed-size list '$name' has a null element at index $i")
+      }
       elementWriter.write(array, i)
       i += 1
     }
@@ -471,15 +491,7 @@ private[arrow] class TimestampWriter(val valueVector: TimeStampVector)
 
   override def setNull(): Unit = valueVector.setNull(count)
   override def setValue(input: SpecializedGetters, ordinal: Int): Unit = {
-    val micros = input.getLong(ordinal)
-    val value = unit match {
-      // Match Spark's downscaling semantics, including timestamps before the epoch.
-      case TimeUnit.SECOND => Math.floorDiv(micros, 1000000L)
-      case TimeUnit.MILLISECOND => Math.floorDiv(micros, 1000L)
-      case TimeUnit.MICROSECOND => micros
-      case TimeUnit.NANOSECOND => Math.multiplyExact(micros, 1000L)
-    }
-    valueVector.setSafe(count, value)
+    valueVector.setSafe(count, LanceArrowWriter.fromMicros(input.getLong(ordinal), unit))
   }
 }
 
@@ -668,15 +680,7 @@ private[arrow] class DurationWriter(val valueVector: DurationVector) extends Lan
 
   override def setNull(): Unit = {}
   override def setValue(input: SpecializedGetters, ordinal: Int): Unit = {
-    val micros = input.getLong(ordinal)
-    // Round down, as Spark does when it converts a java.time.Duration to microseconds.
-    val value = unit match {
-      case TimeUnit.SECOND => Math.floorDiv(micros, 1000000L)
-      case TimeUnit.MILLISECOND => Math.floorDiv(micros, 1000L)
-      case TimeUnit.MICROSECOND => micros
-      case TimeUnit.NANOSECOND => Math.multiplyExact(micros, 1000L)
-    }
-    valueVector.setSafe(count, value)
+    valueVector.setSafe(count, LanceArrowWriter.fromMicros(input.getLong(ordinal), unit))
   }
 }
 

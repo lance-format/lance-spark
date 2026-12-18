@@ -21,7 +21,7 @@ import org.apache.arrow.vector.types.TimeUnit;
  * {@code DayTimeIntervalType}. Seconds and milliseconds are scaled up, failing on overflow;
  * nanoseconds are rounded down, as for timestamps.
  */
-public class DurationUnitAccessor {
+final class DurationUnitAccessor {
   private final DurationVector accessor;
   private final long multiplier;
   private final long divisor;
@@ -34,7 +34,7 @@ public class DurationUnitAccessor {
     this.divisor = unit == TimeUnit.NANOSECOND ? 1_000L : 1L;
   }
 
-  final long getLong(int rowId) {
+  long getLong(int rowId) {
     long raw = DurationVector.get(accessor.getDataBuffer(), rowId);
     if (multiplier != 1L) {
       return Math.multiplyExact(raw, multiplier);
@@ -42,15 +42,15 @@ public class DurationUnitAccessor {
     return Math.floorDiv(raw, divisor);
   }
 
-  final boolean isNullAt(int rowId) {
+  boolean isNullAt(int rowId) {
     return accessor.isNull(rowId);
   }
 
-  final int getNullCount() {
+  int getNullCount() {
     return accessor.getNullCount();
   }
 
-  final void close() {
+  void close() {
     accessor.close();
   }
 }

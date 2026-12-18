@@ -37,6 +37,7 @@ import org.apache.arrow.vector.UInt2Vector;
 import org.apache.arrow.vector.UInt4Vector;
 import org.apache.arrow.vector.UInt8Vector;
 import org.apache.arrow.vector.ValueVector;
+import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.complex.FixedSizeListVector;
 import org.apache.arrow.vector.complex.LargeListVector;
 import org.apache.arrow.vector.complex.ListVector;
@@ -66,6 +67,7 @@ public class LanceArrowColumnVector extends ColumnVector {
   private LanceLargeArrayAccessor largeArrayAccessor;
   private LargeVarCharAccessor largeVarCharAccessor;
   private LargeVarBinaryAccessor largeVarBinaryAccessor;
+  private VarBinaryAccessor varBinaryAccessor;
   private Float2Accessor float2Accessor;
   private DateMilliAccessor dateMilliAccessor;
   private TimestampUnitAccessor timestampUnitAccessor;
@@ -120,6 +122,8 @@ public class LanceArrowColumnVector extends ColumnVector {
       largeVarCharAccessor = new LargeVarCharAccessor((LargeVarCharVector) vector);
     } else if (vector instanceof LargeVarBinaryVector) {
       largeVarBinaryAccessor = new LargeVarBinaryAccessor((LargeVarBinaryVector) vector);
+    } else if (vector instanceof VarBinaryVector) {
+      varBinaryAccessor = new VarBinaryAccessor((VarBinaryVector) vector);
     } else if (vector instanceof TimeStampSecVector) {
       timestampUnitAccessor =
           new TimestampUnitAccessor((TimeStampSecVector) vector, 1_000_000L, 1L);
@@ -202,6 +206,9 @@ public class LanceArrowColumnVector extends ColumnVector {
     if (largeVarBinaryAccessor != null) {
       largeVarBinaryAccessor.close();
     }
+    if (varBinaryAccessor != null) {
+      varBinaryAccessor.close();
+    }
     if (largeVarCharAccessor != null) {
       largeVarCharAccessor.close();
     }
@@ -265,6 +272,9 @@ public class LanceArrowColumnVector extends ColumnVector {
     }
     if (largeVarBinaryAccessor != null) {
       return largeVarBinaryAccessor.getNullCount() > 0;
+    }
+    if (varBinaryAccessor != null) {
+      return varBinaryAccessor.getNullCount() > 0;
     }
     if (largeVarCharAccessor != null) {
       return largeVarCharAccessor.getNullCount() > 0;
@@ -331,6 +341,9 @@ public class LanceArrowColumnVector extends ColumnVector {
     if (largeVarBinaryAccessor != null) {
       return largeVarBinaryAccessor.getNullCount();
     }
+    if (varBinaryAccessor != null) {
+      return varBinaryAccessor.getNullCount();
+    }
     if (largeVarCharAccessor != null) {
       return largeVarCharAccessor.getNullCount();
     }
@@ -395,6 +408,9 @@ public class LanceArrowColumnVector extends ColumnVector {
     }
     if (largeVarBinaryAccessor != null) {
       return largeVarBinaryAccessor.isNullAt(rowId);
+    }
+    if (varBinaryAccessor != null) {
+      return varBinaryAccessor.isNullAt(rowId);
     }
     if (largeVarCharAccessor != null) {
       return largeVarCharAccessor.isNullAt(rowId);
@@ -566,6 +582,9 @@ public class LanceArrowColumnVector extends ColumnVector {
     }
     if (largeVarBinaryAccessor != null) {
       return largeVarBinaryAccessor.getBinary(rowId);
+    }
+    if (varBinaryAccessor != null) {
+      return varBinaryAccessor.getBinary(rowId);
     }
     if (blobStructAccessor != null) {
       return blobStructAccessor.getBlobReference(rowId);

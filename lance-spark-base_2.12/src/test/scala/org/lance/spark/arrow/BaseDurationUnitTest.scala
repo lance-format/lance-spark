@@ -20,7 +20,7 @@ import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.connector.SupportsMetadata
-import org.apache.spark.sql.types.{ArrayType, DataTypes, DayTimeIntervalType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataTypes, DayTimeIntervalType, MapType, StructType}
 import org.apache.spark.sql.util.LanceArrowUtils
 import org.junit.jupiter.api.Assertions._
 import org.junit.jupiter.api.Test
@@ -63,9 +63,10 @@ abstract class BaseDurationUnitTest {
 
   private def nanos(name: String): Field = field(name, new ArrowType.Duration(TimeUnit.NANOSECOND))
 
-  private def mapOf(name: String, value: Field): Field = {
-    val key =
-      new Field("key", new FieldType(false, ArrowType.Utf8.INSTANCE, null), Seq.empty[Field].asJava)
+  private def mapOf(
+      name: String,
+      value: Field,
+      key: Field = Field.notNullable("key", ArrowType.Utf8.INSTANCE)): Field = {
     val entries =
       new Field(
         "entries",
@@ -114,14 +115,14 @@ abstract class BaseDurationUnitTest {
   }
 
   /** Appends a row per raw value, then a row of nulls, with Lance's own writer. */
-  private def appendNative(uri: String): Unit = {
+  private def appendNative(uri: String, values: Seq[Long] = raws): Unit = {
     val root = VectorSchemaRoot.create(schema, LanceRuntime.allocator())
     root.allocateNew()
     val payload = root.getVector("payload").asInstanceOf[StructVector]
     val list = root.getVector("list").asInstanceOf[ListVector]
     val map = root.getVector("map").asInstanceOf[MapVector]
     val entries = map.getDataVector.asInstanceOf[StructVector]
-    raws.zipWithIndex.foreach { case (raw, i) =>
+    values.zipWithIndex.foreach { case (raw, i) =>
       units.foreach { case (_, name) =>
         root.getVector(name).asInstanceOf[DurationVector].setSafe(i, raw)
       }
@@ -136,8 +137,8 @@ abstract class BaseDurationUnitTest {
       entries.getChild("value").asInstanceOf[DurationVector].setSafe(entry, raw)
       map.endValue(i, 1)
     }
-    (0 to raws.size).foreach(i => root.getVector("id").asInstanceOf[IntVector].setSafe(i, i))
-    root.setRowCount(raws.size + 1)
+    (0 to values.size).foreach(i => root.getVector("id").asInstanceOf[IntVector].setSafe(i, i))
+    root.setRowCount(values.size + 1)
     val reader = new SingleBatchArrowReader(LanceRuntime.allocator(), root)
     try Dataset.write().allocator(LanceRuntime.allocator()).reader(reader).uri(uri)
         .mode(WriteParams.WriteMode.APPEND).execute().close()
@@ -206,6 +207,84 @@ abstract class BaseDurationUnitTest {
     val filtered = df.filter("nanos >= INTERVAL '0.000001' SECOND")
     assertEquals(Seq(2), ids(filtered))
     assertFalse(pushed(filtered).contains(">="), pushed(filtered))
+  }
+
+  @Test
+  def arrowBatchReadsRespectDurationUnits(): Unit = withTable { (spark, _, uri) =>
+    appendNative(uri)
+    val df = spark.read.format("lance")
+      .option(LanceSparkReadOptions.CONFIG_ARROW_BATCH_READS, "true").load(uri)
+    // Project each duration separately so another unsupported field cannot force a fallback.
+    units.foreach { case (unit, name) =>
+      val rows = df.select("id", name).orderBy("id").collect()
+      assertEquals(raws.size + 1, rows.length)
+      raws.indices.foreach { i =>
+        assertEquals(us(micros(unit)(i)), rows(i).get(1), s"$name row $i")
+      }
+      assertTrue(rows.last.isNullAt(1), name)
+    }
+  }
+
+  @Test
+  def durationKeysMustPreserveIdentity(): Unit = {
+    units.foreach { case (unit, _) =>
+      val m = mapOf("m", nanos("value"), Field.notNullable("key", new ArrowType.Duration(unit)))
+      if (unit == TimeUnit.MICROSECOND) {
+        assertEquals(
+          DayTimeIntervalType(),
+          LanceArrowUtils.fromArrowField(m)
+            .asInstanceOf[MapType].keyType)
+      } else {
+        assertThrows(
+          classOf[UnsupportedOperationException],
+          () => {
+            LanceArrowUtils.fromArrowField(m); ()
+          })
+      }
+    }
+    val key =
+      new Field("key", FieldType.notNullable(ArrowType.Struct.INSTANCE), Seq(nanos("part")).asJava)
+    assertThrows(
+      classOf[UnsupportedOperationException],
+      () => {
+        LanceArrowUtils.fromArrowField(mapOf("m", nanos("value"), key)); ()
+      })
+  }
+
+  @Test
+  def topNBreaksTiesInSparkMicroseconds(): Unit = withTable { (spark, _, uri) =>
+    appendNative(uri, Seq(1L, 999L))
+    Seq(false, true).foreach { enabled =>
+      val df = spark.read.format("lance")
+        .option(LanceSparkReadOptions.CONFIG_TOP_N_PUSH_DOWN, enabled.toString).load(uri)
+      val rows = df.orderBy(df("nanos").asc_nulls_last, df("id").desc).limit(1).collect()
+      assertEquals(1, rows.head.getInt(0), s"topN_push_down=$enabled")
+    }
+  }
+
+  def checkUpdatePrecision(): Unit = withTable { (spark, table, uri) =>
+    appendNative(uri)
+    spark.sql(s"UPDATE $table SET id = 7 WHERE id = 2")
+    withDataset(uri) { dataset =>
+      val scanner = dataset.newScan()
+      val batches = scanner.scanBatches()
+      try {
+        val stored = scala.collection.mutable.Map.empty[Int, Long]
+        while (batches.loadNextBatch()) {
+          val batch = batches.getVectorSchemaRoot
+          val ids = batch.getVector("id").asInstanceOf[IntVector]
+          val nanos = batch.getVector("nanos").asInstanceOf[DurationVector]
+          (0 until batch.getRowCount).filterNot(nanos.isNull).foreach { i =>
+            stored(ids.get(i)) = DurationVector.get(nanos.getDataBuffer, i)
+          }
+        }
+        // Only the rewritten row passes through Spark's microsecond representation.
+        assertEquals(Map(0 -> 1L, 1 -> -1L, 7 -> 1000L), stored.toMap)
+      } finally {
+        batches.close()
+        scanner.close()
+      }
+    }
   }
 
   @Test

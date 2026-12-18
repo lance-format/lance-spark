@@ -88,6 +88,11 @@ object LanceArrowUtils {
     LANCE_MAP_VALUE_METADATA_KEY,
     ListChildUtils.LANCE_LIST_CHILD_NAME_METADATA_KEY)
 
+  private def hasNonMicrosDuration(field: Field): Boolean = field.getType match {
+    case d: ArrowType.Duration => d.getUnit != TimeUnit.MICROSECOND
+    case _ => field.getChildren.asScala.exists(hasNonMicrosDuration)
+  }
+
   def fromArrowField(field: Field): DataType = {
     val baseType = convertArrowFieldType(field)
     val udtFqn = field.getMetadata.get(LANCE_UDT_CLASS_KEY)
@@ -200,6 +205,11 @@ object LanceArrowUtils {
             s"Map field ${field.getName} has invalid entries struct: expected key/value children")
         }
         val keyField = entryChildren.get(0)
+        // Rounding on read (ns) or write (s, ms) can collapse distinct map keys.
+        if (hasNonMicrosDuration(keyField)) {
+          throw unsupportedDataTypeError(
+            s"Non-microsecond duration in map key of '${field.getName}'")
+        }
         val valueField = entryChildren.get(1)
         MapType(
           fromArrowField(keyField),

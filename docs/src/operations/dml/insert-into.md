@@ -2,12 +2,19 @@
 
 Add data to existing Lance tables using SQL or DataFrames.
 
+To attach metadata to the same commit, use DataFrame `transaction_properties.<key>`
+options, the JSON `transaction_properties` option, or `LanceSpark.executeSql` for
+a SQL statement. See
+[Per-write Transaction Properties](../../config.md#per-write-transaction-properties)
+for examples, validation and operation-isolation guarantees.
+
 Writes to existing timestamp columns preserve their Arrow unit and timezone.
 Spark uses microsecond precision: second/millisecond columns round values down,
 while nanosecond values lose sub-microsecond precision when read through Spark.
 Conversions outside the target unit's range are rejected. New timestamp columns
 continue to use microseconds. Arrow `duration` columns read as `INTERVAL DAY TO SECOND`
-in any unit, and writes to them keep their unit in the same way. `UPDATE` and `MERGE`
+in any unit, and writes to them keep their unit in the same way. Map keys can contain
+only microsecond durations because rounding can make distinct keys equal. `UPDATE` and `MERGE`
 rewrite each row they change, so nanosecond timestamps and durations in those rows lose
 their sub-microsecond digits even when the command does not set them.
 
