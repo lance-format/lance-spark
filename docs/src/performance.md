@@ -146,6 +146,14 @@ df.write \
 
 ## Read Performance
 
+### Scalar Index Fanout in Per-Fragment Scans
+
+During scan planning, Lance Spark inspects manifest scalar-index coverage without opening index files on the driver and sets per-partition `useScalarIndex` automatically:
+
+- **Uncovered fragments**: fragments appended after `CREATE INDEX` (or queries whose pushed filters reference no indexed columns) run with `useScalarIndex(false)` and native `filter(...)`, avoiding unnecessary scalar-index setup overhead.
+- **Wide-fanout global segments**: when a single scalar-index segment spans more than `scalar_index_max_segment_fragments` (default `16`) live fragments *and* more than `16` planned splits in the scan touch that segment, per-fragment tasks automatically skip redundant global-index evaluation (`useScalarIndex(false)`) while preserving Lance's heuristic late materialization (`Take`) on wide columns.
+- **Fragment-scoped indexes and pruned scans**: small tables, zonemap/sharding-pruned scans with `<= 16` surviving splits, and fragment-scoped indexes (`build_mode = 'fragment'`) keep `useScalarIndex(true)`. Set `scalar_index_max_segment_fragments = -1` to force global segment evaluation regardless of fragment count.
+
 ### I/O Threads
 
 Set via environment variable `LANCE_IO_THREADS` (default: 64).
