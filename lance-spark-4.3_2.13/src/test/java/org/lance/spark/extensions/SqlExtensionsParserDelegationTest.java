@@ -16,13 +16,16 @@ package org.lance.spark.extensions;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.parser.ParseException;
+import org.apache.spark.sql.catalyst.parser.PositionalParameterContext;
 import org.apache.spark.sql.catalyst.parser.SqlStatementSplitResult;
+import org.apache.spark.sql.catalyst.plans.logical.LanceDropTag;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import scala.collection.immutable.List$;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -72,6 +75,26 @@ public class SqlExtensionsParserDelegationTest {
         ParseException.class, () -> spark.sessionState().sqlParser().parsePlan("SELECT (1 + )"));
     Assertions.assertThrows(
         ParseException.class, () -> spark.sql("SELECT (? + )", new Object[] {2}));
+  }
+
+  @Test
+  public void testRejectsPartialExtensionCommands() throws Exception {
+    var parser = spark.sessionState().sqlParser();
+    var params = new PositionalParameterContext(List$.MODULE$.empty());
+    String drop = "ALTER TABLE t DROP TAG ";
+    for (String sql :
+        List.of(
+            drop + "stable-old", drop + "stable!", "VACUUM t WITH (before_version = 7) DRY RUN")) {
+      Assertions.assertThrows(ParseException.class, () -> parser.parsePlan(sql));
+      Assertions.assertThrows(
+          ParseException.class, () -> parser.parsePlanWithParameters(sql, params));
+    }
+    for (String tag : List.of("stable-old", "stable!")) {
+      String sql = drop + "`" + tag + "`;  ";
+      Assertions.assertEquals(tag, ((LanceDropTag) parser.parsePlan(sql)).tagName());
+      Assertions.assertEquals(
+          tag, ((LanceDropTag) parser.parsePlanWithParameters(sql, params)).tagName());
+    }
   }
 
   @Test

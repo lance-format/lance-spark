@@ -14,8 +14,7 @@
 package org.apache.spark.sql.catalyst.parser.extensions
 
 import org.antlr.v4.runtime._
-import org.antlr.v4.runtime.atn.PredictionMode
-import org.antlr.v4.runtime.misc.{Interval, ParseCancellationException}
+import org.antlr.v4.runtime.misc.Interval
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.parser.{ParameterContext, ParseException, ParserInterface, SqlStatementSplitResult, TemporalIdentifier}
@@ -142,28 +141,22 @@ class LanceSparkSqlExtensionsParser(delegate: ParserInterface) extends ParserInt
   }
 
   protected def parse(command: String): LogicalPlan = {
-    val lexer =
-      new LanceSqlExtensionsLexer(new UpperCaseCharStream(CharStreams.fromString(command)))
-    lexer.removeErrorListeners()
-
-    val tokenStream = new CommonTokenStream(lexer)
-    val parser = new LanceSqlExtensionsParser(tokenStream)
-    parser.removeErrorListeners()
-
-    try {
-      // first, try parsing with potentially faster SLL mode
-      parser.getInterpreter.setPredictionMode(PredictionMode.SLL)
-      astBuilder.visit(parser.singleStatement()).asInstanceOf[LogicalPlan]
-    } catch {
-      case _: ParseCancellationException =>
-        // if we fail, parse with LL mode
-        tokenStream.seek(0) // rewind input stream
-        parser.reset()
-
-        // Try Again.
-        parser.getInterpreter.setPredictionMode(PredictionMode.LL)
-        astBuilder.visit(parser.singleStatement()).asInstanceOf[LogicalPlan]
+    val chars = CharStreams.fromString(command.strip().stripSuffix(";"))
+    var invalidToken = false
+    val lexer = new LanceSqlExtensionsLexer(new UpperCaseCharStream(chars)) {
+      // The extension grammar has no whitespace rule. Only whitespace may be skipped.
+      override def notifyListeners(e: LexerNoViableAltException): Unit = {
+        if (e.getStartIndex != chars.index() || !Character.isWhitespace(chars.LA(1))) {
+          invalidToken = true
+        }
+      }
     }
+    val parser = new LanceSqlExtensionsParser(new CommonTokenStream(lexer))
+    parser.removeErrorListeners()
+    val statement = parser.singleStatement()
+    // Never execute a recovered prefix such as DROP TAG stable from DROP TAG stable-old.
+    if (invalidToken || parser.getNumberOfSyntaxErrors != 0) null
+    else astBuilder.visit(statement).asInstanceOf[LogicalPlan]
   }
 }
 
