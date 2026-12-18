@@ -78,7 +78,11 @@ abstract class BaseDurationUnitTest {
   /** id, a duration column per unit, and a nanosecond duration in a struct, a list and a map. */
   private val schema = new Schema((Seq(field("id", new ArrowType.Int(32, true))) ++
     units.map { case (unit, name) => field(name, new ArrowType.Duration(unit)) } ++ Seq(
-      field("payload", ArrowType.Struct.INSTANCE, nanos("nanos"), field("score", new ArrowType.Int(32, true))),
+      field(
+        "payload",
+        ArrowType.Struct.INSTANCE,
+        nanos("nanos"),
+        field("score", new ArrowType.Int(32, true))),
       field("list", ArrowType.List.INSTANCE, nanos("item")),
       mapOf("map", nanos("value")))).asJava)
 
