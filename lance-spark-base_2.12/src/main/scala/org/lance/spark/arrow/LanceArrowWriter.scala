@@ -43,10 +43,17 @@ import scala.collection.JavaConverters._
 object LanceArrowWriter {
   // Timestamps and day-time intervals both use signed microseconds in Spark.
   private[arrow] def fromMicros(micros: Long, unit: TimeUnit): Long = unit match {
-    case TimeUnit.SECOND => Math.floorDiv(micros, 1000000L)
-    case TimeUnit.MILLISECOND => Math.floorDiv(micros, 1000L)
+    case TimeUnit.SECOND => floorToUnit(micros, 1000000L)
+    case TimeUnit.MILLISECOND => floorToUnit(micros, 1000L)
     case TimeUnit.MICROSECOND => micros
     case TimeUnit.NANOSECOND => Math.multiplyExact(micros, 1000L)
+  }
+
+  private def floorToUnit(micros: Long, scale: Long): Long = {
+    val units = Math.floorDiv(micros, scale)
+    // Rounding a negative value down can put it outside Spark's range on the next read.
+    if (units < Long.MinValue / scale) throw new ArithmeticException("microsecond overflow")
+    units
   }
 
   def create(

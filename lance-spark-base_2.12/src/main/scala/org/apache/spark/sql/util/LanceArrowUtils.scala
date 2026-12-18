@@ -88,6 +88,13 @@ object LanceArrowUtils {
     LANCE_MAP_VALUE_METADATA_KEY,
     ListChildUtils.LANCE_LIST_CHILD_NAME_METADATA_KEY)
 
+  // Rounding on read (ns) or write (s, ms) can collapse distinct map keys.
+  private def validateMapKey(name: String, key: Field): Unit = {
+    if (hasNonMicrosDuration(key)) {
+      throw unsupportedDataTypeError(s"Non-microsecond duration in map key of '$name'")
+    }
+  }
+
   private def hasNonMicrosDuration(field: Field): Boolean = field.getType match {
     case d: ArrowType.Duration => d.getUnit != TimeUnit.MICROSECOND
     case _ => field.getChildren.asScala.exists(hasNonMicrosDuration)
@@ -205,11 +212,7 @@ object LanceArrowUtils {
             s"Map field ${field.getName} has invalid entries struct: expected key/value children")
         }
         val keyField = entryChildren.get(0)
-        // Rounding on read (ns) or write (s, ms) can collapse distinct map keys.
-        if (hasNonMicrosDuration(keyField)) {
-          throw unsupportedDataTypeError(
-            s"Non-microsecond duration in map key of '${field.getName}'")
-        }
+        validateMapKey(field.getName, keyField)
         val valueField = entryChildren.get(1)
         MapType(
           fromArrowField(keyField),
@@ -358,21 +361,19 @@ object LanceArrowUtils {
     metadata != null && metadata.json != "{}"
 
   /**
-   * Marks the columns of `schema` that are unsigned integers in `destination`, the Lance schema of
-   * the table being written, so toArrowSchema writes them back unsigned. Columns are matched by
-   * name, including struct fields, list elements and map keys and values. A column is marked only
-   * if its Spark type is the one fromArrowSchema reads that unsigned width as.
+   * Restores destination unsigned widths and duration units on the write schema. This includes
+   * struct fields, list elements and map keys and values, matched by name.
    */
   def markUnsignedForWrite(schema: StructType, destination: Schema): StructType =
-    markUnsignedFields(schema, destination.getFields.asScala)
+    markFieldsForWrite(schema, destination.getFields.asScala)
 
-  private def markUnsignedFields(schema: StructType, destination: Iterable[Field]): StructType = {
+  private def markFieldsForWrite(schema: StructType, destination: Iterable[Field]): StructType = {
     val destinationByName = destination.map(field => field.getName -> field).toMap
     StructType(schema.fields.map { field =>
       destinationByName.get(field.name) match {
         case Some(destinationField) =>
           val (dataType, metadata) =
-            markUnsigned(field.dataType, field.metadata, destinationField)
+            markForWrite(field.dataType, field.metadata, destinationField)
           field.copy(dataType = dataType, metadata = metadata)
         case None => field
       }
@@ -381,10 +382,15 @@ object LanceArrowUtils {
 
   // Returns the data type with nested struct fields marked, and the metadata of this position,
   // which for a list element or map key or value is embedded in its parent's metadata.
-  private def markUnsigned(
+  private def markForWrite(
       dt: DataType,
       metadata: Metadata,
       destination: Field): (DataType, Metadata) = (dt, destination.getType) match {
+    case (_: DayTimeIntervalType, d: ArrowType.Duration) =>
+      // UPDATE COLUMNS can carry a source unit even if the target is plain microseconds.
+      val marked = new MetadataBuilder().withMetadata(metadata)
+        .putString(LANCE_DURATION_UNIT_KEY, d.getUnit.name()).build()
+      (dt, marked)
     case (_, int: ArrowType.Int) if !int.getIsSigned && isUnsignedWidthValid(dt, int.getBitWidth) =>
       val marked = new MetadataBuilder()
         .withMetadata(metadata)
@@ -392,12 +398,12 @@ object LanceArrowUtils {
         .build()
       (dt, marked)
     case (struct: StructType, _: ArrowType.Struct) =>
-      (markUnsignedFields(struct, destination.getChildren.asScala), metadata)
+      (markFieldsForWrite(struct, destination.getChildren.asScala), metadata)
     case (
           ArrayType(elementType, containsNull),
           _: ArrowType.List | _: ArrowType.LargeList |
           _: ArrowType.FixedSizeList) =>
-      val (element, elementMetadata) = markUnsigned(
+      val (element, elementMetadata) = markForWrite(
         elementType,
         parseEmbeddedMetadata(metadata, LANCE_ELEMENT_METADATA_KEY),
         destination.getChildren.get(0))
@@ -406,11 +412,11 @@ object LanceArrowUtils {
         withEmbeddedMetadata(metadata, LANCE_ELEMENT_METADATA_KEY, elementMetadata))
     case (MapType(keyType, valueType, valueContainsNull), _: ArrowType.Map) =>
       val entries = destination.getChildren.get(0).getChildren
-      val (key, keyMetadata) = markUnsigned(
+      val (key, keyMetadata) = markForWrite(
         keyType,
         parseEmbeddedMetadata(metadata, LANCE_MAP_KEY_METADATA_KEY),
         entries.get(0))
-      val (value, valueMetadata) = markUnsigned(
+      val (value, valueMetadata) = markForWrite(
         valueType,
         parseEmbeddedMetadata(metadata, LANCE_MAP_VALUE_METADATA_KEY),
         entries.get(1))
@@ -580,17 +586,16 @@ object LanceArrowUtils {
         val valueMetadata = parseEmbeddedMetadata(metadata, LANCE_MAP_VALUE_METADATA_KEY)
         val mapType = new FieldType(nullable, new ArrowType.Map(false), null, meta.asJava)
         // Note: Map Type struct can not be null, Struct Type key field can not be null
-        new Field(
-          name,
-          mapType,
-          Seq(toArrowField(
-            MapVector.DATA_VECTOR_NAME,
-            new StructType()
-              .add(MapVector.KEY_NAME, keyType, nullable = false, keyMetadata)
-              .add(MapVector.VALUE_NAME, valueType, nullable = valueContainsNull, valueMetadata),
-            nullable = false,
-            timeZoneId,
-            largeVarTypes = largeVarTypes)).asJava)
+        val entries = toArrowField(
+          MapVector.DATA_VECTOR_NAME,
+          new StructType()
+            .add(MapVector.KEY_NAME, keyType, nullable = false, keyMetadata)
+            .add(MapVector.VALUE_NAME, valueType, nullable = valueContainsNull, valueMetadata),
+          nullable = false,
+          timeZoneId,
+          largeVarTypes = largeVarTypes)
+        validateMapKey(name, entries.getChildren.get(0))
+        new Field(name, mapType, Seq(entries).asJava)
       case udt: UserDefinedType[_] =>
         // Unwrap to sqlType for storage (Arrow has no UDT concept). When sqlType is a
         // StructType, stamp the UDT FQN as a field-level metadata marker so the read side

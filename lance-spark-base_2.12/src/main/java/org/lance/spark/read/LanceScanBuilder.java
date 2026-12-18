@@ -69,7 +69,6 @@ import org.apache.spark.sql.connector.read.SupportsPushDownTopN;
 import org.apache.spark.sql.connector.read.SupportsPushDownV2Filters;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
-import org.apache.spark.sql.types.DayTimeIntervalType;
 import org.apache.spark.sql.types.DecimalType;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
@@ -845,7 +844,7 @@ public class LanceScanBuilder
       FieldReference reference = (FieldReference) sortOrder.expression();
       // Two different nanosecond durations may tie at Spark precision. A native limit could
       // discard the row selected by a later sort key before Spark can break the tie.
-      if (sparkType(fullSchema, reference.fieldNames()) instanceof DayTimeIntervalType) {
+      if (FilterPushDown.containsDayTimeInterval(sparkType(fullSchema, reference.fieldNames()))) {
         return false;
       }
       String columnName = reference.fieldNames()[0];

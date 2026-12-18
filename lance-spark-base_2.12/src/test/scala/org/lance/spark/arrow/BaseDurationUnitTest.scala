@@ -94,6 +94,7 @@ abstract class BaseDurationUnitTest {
   private def withSpark(body: SparkSession => Unit): Unit = {
     val spark = SparkSession.builder()
       .appName("duration-unit-test")
+      .config("spark.sql.extensions", "org.lance.spark.extensions.LanceSparkSessionExtensions")
       .master("local[1]")
       .config("spark.sql.catalog.duration_test", "org.lance.spark.LanceNamespaceSparkCatalog")
       .config("spark.sql.shuffle.partitions", "1")
@@ -257,9 +258,56 @@ abstract class BaseDurationUnitTest {
     Seq(false, true).foreach { enabled =>
       val df = spark.read.format("lance")
         .option(LanceSparkReadOptions.CONFIG_TOP_N_PUSH_DOWN, enabled.toString).load(uri)
-      val rows = df.orderBy(df("nanos").asc_nulls_last, df("id").desc).limit(1).collect()
-      assertEquals(1, rows.head.getInt(0), s"topN_push_down=$enabled")
+      Seq("nanos", "payload", "list").foreach { name =>
+        val rows = df.orderBy(df(name).asc_nulls_last, df("id").desc).limit(1).collect()
+        assertEquals(1, rows.head.getInt(0), s"$name topN_push_down=$enabled")
+      }
     }
+  }
+
+  @Test
+  def nestedFilterUsesSparkPrecision(): Unit = withTable { (spark, _, uri) =>
+    appendNative(uri)
+    val df = spark.read.format("lance").load(uri)
+    val zero = "INTERVAL '0 00:00:00' DAY TO SECOND"
+    assertEquals(Seq(0), ids(df.filter(s"payload = named_struct('nanos', $zero)")))
+    val filtered = df.filter(s"`list` = array($zero)")
+    assertEquals(Seq(0), ids(filtered))
+    assertFalse(pushed(filtered).contains("=="), pushed(filtered))
+  }
+
+  @Test
+  def writingRoundedBoundaryRejectsOverflow(): Unit = {
+    Seq(TimeUnit.SECOND -> 1000000L, TimeUnit.MILLISECOND -> 1000L).foreach { case (unit, scale) =>
+      val min = Long.MinValue / scale
+      assertEquals(min, LanceArrowWriter.fromMicros(min * scale, unit))
+      assertThrows(
+        classOf[ArithmeticException],
+        () => {
+          LanceArrowWriter.fromMicros(min * scale - 1, unit); ()
+        })
+    }
+  }
+
+  @Test
+  def generatedMapKeysMustPreserveIdentity(): Unit = withTable { (spark, table, _) =>
+    val projected = spark.table(table).selectExpr("map(named_struct('part', nanos), id) AS m")
+    assertThrows(
+      classOf[UnsupportedOperationException],
+      () => {
+        LanceArrowUtils.toArrowSchema(projected.schema, "UTC", false); ()
+      })
+  }
+
+  @Test
+  def backfillUsesDestinationDurationUnit(): Unit = withTable { (spark, table, uri) =>
+    appendNative(uri)
+    spark.sql(
+      s"CREATE TEMP VIEW duration_source AS SELECT _rowaddr, _fragid, nanos AS micros FROM $table")
+    spark.sql(s"ALTER TABLE $table UPDATE COLUMNS micros FROM duration_source")
+    val rows = spark.table(table).orderBy("id").select("micros").collect()
+    assertEquals(Seq(us(0), us(-1), us(1), null), rows.map(_.get(0)).toSeq)
+    assertEquals(schema, withDataset(uri)(_.getSchema))
   }
 
   def checkUpdatePrecision(): Unit = withTable { (spark, table, uri) =>
@@ -384,17 +432,24 @@ abstract class BaseDurationUnitTest {
   }
 
   @Test
-  def nanosecondWriteOverflowFailsWithoutCommitting(): Unit = withTable { (spark, table, uri) =>
+  def writeOverflowFailsWithoutCommitting(): Unit = withTable { (spark, table, uri) =>
     val version = withDataset(uri)(_.version())
-    // One microsecond more than a nanosecond duration holds.
-    val value = "INTERVAL '106751 23:47:16.854776' DAY TO SECOND"
-    val error = assertThrows(
-      classOf[Exception],
-      () => {
-        spark.sql(s"INSERT INTO $table VALUES (0, NULL, NULL, NULL, $value, NULL, NULL, NULL)"); ()
-      })
-    assertTrue(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
-      .exists(_.isInstanceOf[ArithmeticException]))
-    assertEquals(version, withDataset(uri)(_.version()))
+    val tooLarge = "INTERVAL '106751 23:47:16.854776' DAY TO SECOND"
+    val roundsBelowMin = "INTERVAL '-106751991 04:00:54.775500' DAY TO SECOND"
+    Seq(
+      s"NULL, NULL, NULL, $tooLarge",
+      s"$roundsBelowMin, NULL, NULL, NULL",
+      s"NULL, $roundsBelowMin, NULL, NULL").foreach { values =>
+      val error = assertThrows(
+        classOf[Exception],
+        () => {
+          spark.sql(s"INSERT INTO $table VALUES (0, $values, NULL, NULL, NULL)"); ()
+        })
+      assertTrue(
+        Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
+          .exists(_.isInstanceOf[ArithmeticException]),
+        error.toString)
+      assertEquals(version, withDataset(uri)(_.version()))
+    }
   }
 }
