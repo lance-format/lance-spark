@@ -73,6 +73,16 @@ public class FilterPushDown {
     return Optional.of(whereClause);
   }
 
+  static Optional<String> andConditions(Optional<String> left, Optional<String> right) {
+    if (left.isEmpty()) {
+      return right;
+    }
+    if (right.isEmpty()) {
+      return left;
+    }
+    return Optional.of("(" + left.get() + ") AND (" + right.get() + ")");
+  }
+
   /** Returns true if {@code predicate} references any of the given top-level columns. */
   public static boolean referencesAny(Predicate predicate, Set<String> columns) {
     if (columns.isEmpty()) {
