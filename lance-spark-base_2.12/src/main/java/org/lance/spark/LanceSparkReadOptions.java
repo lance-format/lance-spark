@@ -67,6 +67,16 @@ public class LanceSparkReadOptions implements Serializable {
   public static final String CONFIG_FULL_TEXT_QUERY = "fullTextQuery";
 
   /**
+   * Internal marker for the full-text side of a distributed {@code HYBRID_SEARCH} plan. It keeps
+   * the scan per-fragment even if {@code spark.sql.lance.search.distributed.enabled} is turned off
+   * after analysis. Not meant for users.
+   */
+  public static final String CONFIG_DISTRIBUTED_FTS_SCAN = "distributedFtsScan";
+
+  /** Lance-native predicate for the full-text side of the distributed hybrid plan. */
+  public static final String CONFIG_DISTRIBUTED_FTS_FILTER = "distributedFtsFilter";
+
+  /**
    * Whether executors should rebuild the namespace client and re-fetch storage options via {@code
    * namespace.describeTable()} when opening a dataset for fragment scans.
    *

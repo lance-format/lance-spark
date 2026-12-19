@@ -470,10 +470,14 @@ public class LanceScan
     // Capture as effectively final for use in lambda
     final List<LanceSplit> finalSplits = prunedSplits;
     final DataType partitionKeyType = partitionKeyDataType();
+    // Add runtime predicates to the existing WHERE clause. Rebuilding it from Spark predicates
+    // alone would drop filters such as the one on the full-text side of distributed HYBRID_SEARCH.
     final Optional<String> effectiveWhereCondition =
         runtimePredicatesSnapshot.length == 0
             ? whereConditions
-            : FilterPushDown.compileFiltersToSqlWhereClause(effectivePredicates);
+            : FilterPushDown.andConditions(
+                whereConditions,
+                FilterPushDown.compileFiltersToSqlWhereClause(runtimePredicatesSnapshot));
 
     // readOptions is already pinned to the resolved version by LanceScanBuilder for
     // snapshot isolation across all workers.

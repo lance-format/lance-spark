@@ -138,9 +138,9 @@ public class LanceSearchQuery implements Serializable {
   }
 
   /**
-   * Read options for opening the dataset outside the driver. Only the distributed search path needs
-   * them, but {@code vectorSearch} sets them before knowing which path runs, so the single
-   * namespace partition carries them too. The hybrid and full-text paths leave this unset.
+   * Read options for opening the dataset outside the driver. Only the distributed search paths need
+   * them, but they are set before knowing which path runs, so the namespace partitions carry them
+   * too. The full-text path leaves this unset.
    */
   public LanceSparkReadOptions getReadOptions() {
     return readOptions;

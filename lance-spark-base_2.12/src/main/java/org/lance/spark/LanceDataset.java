@@ -294,6 +294,21 @@ public class LanceDataset
     return readOptions;
   }
 
+  /** Returns a table for scan planning whose schema and reference come from the same snapshot. */
+  public LanceDataset atSnapshot(Dataset snapshot) {
+    return new LanceDataset(
+        readOptions.withRef(Utils.pinOpenedRef(snapshot, readOptions.getRef())),
+        LanceArrowUtils.fromArrowSchema(snapshot.getSchema()),
+        initialStorageOptions,
+        namespaceImpl,
+        namespaceProperties,
+        managedVersioning,
+        null,
+        fileFormatVersion,
+        tableProperties,
+        shardingSpec);
+  }
+
   public Map<String, String> getInitialStorageOptions() {
     return initialStorageOptions;
   }
@@ -329,13 +344,18 @@ public class LanceDataset
         scanSchema = LanceArrowUtils.fromArrowSchema(dataset.getSchema());
       }
     }
-    return new LanceScanBuilder(
-        scanSchema,
-        scanOptions,
-        initialStorageOptions,
-        namespaceImpl,
-        namespaceProperties,
-        shardingSpec);
+    LanceScanBuilder builder =
+        new LanceScanBuilder(
+            scanSchema,
+            scanOptions,
+            initialStorageOptions,
+            namespaceImpl,
+            namespaceProperties,
+            shardingSpec);
+    if (Boolean.parseBoolean(scanMap.get(LanceSparkReadOptions.CONFIG_DISTRIBUTED_FTS_SCAN))) {
+      builder.useDistributedFts(scanMap.get(LanceSparkReadOptions.CONFIG_DISTRIBUTED_FTS_FILTER));
+    }
+    return builder;
   }
 
   private LanceSparkReadOptions mergeScanOptions(CaseInsensitiveStringMap scanMap) {
@@ -358,6 +378,12 @@ public class LanceDataset
                     || key.equalsIgnoreCase(LanceSparkReadOptions.CONFIG_BRANCH)
                     || key.equalsIgnoreCase(LanceSparkReadOptions.CONFIG_TAG));
     merged.putAll(scanMap.asCaseSensitiveMap());
+    merged
+        .keySet()
+        .removeIf(
+            key ->
+                key.equalsIgnoreCase(LanceSparkReadOptions.CONFIG_DISTRIBUTED_FTS_SCAN)
+                    || key.equalsIgnoreCase(LanceSparkReadOptions.CONFIG_DISTRIBUTED_FTS_FILTER));
     LanceSparkReadOptions scanOptions =
         LanceSparkReadOptions.builder()
             .datasetUri(readOptions.getDatasetUri())
