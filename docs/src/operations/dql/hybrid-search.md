@@ -6,7 +6,7 @@ Run vector search and full-text search together from Spark SQL, then rerank the 
     `HYBRID_SEARCH` requires the Lance Spark SQL extension to be enabled. See [Spark SQL Extensions](../../config.md#spark-sql-extensions) for configuration details.
 
 !!! note "Namespace Tables Required"
-    `HYBRID_SEARCH` resolves the `table` argument through a Spark catalog and executes both side queries through the Lance namespace `queryTable` API. Use a Lance namespace catalog table such as `lance.default.documents`, not a raw Lance dataset path.
+    `HYBRID_SEARCH` resolves the `table` argument through a Spark catalog. Use a Lance namespace catalog table such as `lance.default.documents`, not a raw Lance dataset path.
 
 !!! note "Named Arguments"
     Named arguments require Spark 3.5 or later. On Spark 3.4, use the positional form.
@@ -52,22 +52,19 @@ Use positional arguments for simple calls and Spark 3.4 compatibility.
 | `query_vector` | Array numeric literal | Yes | Query vector. |
 | `query` or `search_query` | String | Yes | Full-text query string. |
 | `vector_column` | String | No | Vector column name, or a path such as `payload.vec` for a nested column. Lance defaults to `vector` when omitted. |
-| `search_columns` | Array string literal | No | Text columns to search. When omitted, Lance uses the indexed columns configured for the FTS index. |
+| `search_columns` | Array string literal | No | Text fields to search. Omit this argument or pass `array()` to search fields with row-level full-text indexes, including nested fields such as `payload.body`. List-element indexes are not selected automatically. |
 | `num_results`, `limit`, or `k` | Integer | No | Number of final reranked results. Defaults to `10`. |
 | `candidates`, `num_candidates`, or `candidate_count` | Integer | No | Number of rows to fetch from each side before reranking. Defaults to `num_results + offset`. Values below `num_results + offset` are raised to that minimum. |
 | `rrf_k` | Float | No | Reciprocal rank fusion constant. Defaults to `60.0`. |
 | `columns` | Array string literal | No | Output table columns. `_distance`, `_score`, and `_relevance_score` are always included. Use `array('*')` or omit this argument for all table columns. |
-| `filter` | String | No | SQL filter expression evaluated by Lance on both side queries. |
-| `prefilter` | Boolean | No | Apply `filter` before candidate selection on both the vector and full-text sides when `true`, or after selection when `false`. If omitted, Lance uses its default. |
+| `filter` | String | No | Lance SQL filter applied to both searches. In distributed execution, `filter => ''` is equivalent to omitting it. |
+| `prefilter` | Boolean | No | Apply `filter` before candidate selection when `true` or after selection when `false`. Distributed execution requires a filtered search to say `true` explicitly, and rejects an explicit `false` even without a filter. |
 | `offset` | Integer | No | Number of reranked results to skip after fusion. Defaults to `0`. |
 | `version` | Long | No | Lance table version to search. |
 | `distance_type` | String | No | Distance metric: `l2` (`euclidean`), `cosine`, `dot` (`ip`, `inner_product`), or `hamming`. Aliases are normalized to the canonical name. |
 | `nprobes`, `ef`, `refine_factor` | Integer | No | Vector index search tuning parameters. |
 | `lower_bound`, `upper_bound` | Float | No | Distance bounds. |
 | `bypass_vector_index`, `fast_search`, `with_row_id` | Boolean | No | Lance query options. `with_row_id` adds `_rowid` to the output. `bypass_vector_index` and `fast_search` cannot both be true. |
-
-`spark.sql.lance.search.distributed.enabled` has no effect on `HYBRID_SEARCH`: its vector side
-always runs through the namespace `queryTable` API.
 
 ## Reranking
 
@@ -85,7 +82,31 @@ The result includes the requested table columns plus nullable `_distance` and `_
 
 ## Execution
 
-Spark plans `HYBRID_SEARCH` as a DataSource V2 batch read with one input partition. The partition reader issues one vector `queryTable` request and one full-text `queryTable` request through the Lance namespace API, merges the two result sets in Spark with reciprocal rank fusion, and returns the final rows. With a REST namespace the two side searches can be handled by the REST server, while the final fusion currently happens in the Spark task.
+With `spark.sql.lance.search.distributed.enabled` off (its default), Spark plans `HYBRID_SEARCH`
+as a DataSource V2 batch read with one input partition. The partition reader issues one vector
+`queryTable` request and one full-text `queryTable` request through the Lance namespace API,
+merges the two result sets in Spark with reciprocal rank fusion, and returns the final rows. With a
+REST namespace the two side searches can be handled by the REST server, while the final fusion
+currently happens in the Spark task. Pass `version` to ensure both requests read the same snapshot.
+
+To run both searches as Spark tasks without calling `queryTable`, enable
+[distributed search](../../config.md#distributed-search) with
+`SET spark.sql.lance.search.distributed.enabled=true`.
+
+The vector side uses the same plan as distributed [VECTOR_SEARCH](vector-search.md#execution),
+with `candidates` as its global top k. The full-text side scores all matches before Spark keeps its
+top `candidates` rows. Index discovery and both searches share one snapshot, even without `version`.
+Spark joins the candidate lists on `_rowid`, applies reciprocal rank fusion, skips `offset` and
+returns up to `num_results` rows.
+
+A filtered search on the distributed route must say `prefilter=true` explicitly; omitting
+`prefilter` or setting it to `false` fails during planning rather than silently changing what the
+filter means. Distance bounds (`lower_bound` and `upper_bound`) are not supported. Use namespace
+execution for post-filtering or distance bounds.
+
+Rankings can differ between routes: [full-text scores](fts.md#relevance-score-_score) depend on
+index coverage, and distributed search breaks ties in `_distance` or `_score` by `_rowid`. If a
+tie falls at the `candidates` cutoff, the namespace may return different candidates for fusion.
 
 ## Validation
 

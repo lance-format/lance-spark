@@ -233,6 +233,14 @@ public abstract class BaseSparkDistributedVectorSearchTest {
     List<Row> prefiltered = spark.sql(filtered + ", prefilter => true)").collectAsList();
     assertEquals(1, prefiltered.size(), "prefilter=true yields the true filtered top k");
     assertEquals(4, prefiltered.get(0).getInt(0));
+
+    String unfiltered =
+        "SELECT id, _distance FROM VECTOR_SEARCH(table => '"
+            + fullName
+            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), k => 2";
+    assertEquals(
+        spark.sql(unfiltered + ") ORDER BY id").collectAsList(),
+        spark.sql(unfiltered + ", filter => '') ORDER BY id").collectAsList());
   }
 
   @Test

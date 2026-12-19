@@ -237,16 +237,22 @@ public abstract class BaseLanceRuntimeFilteringTest {
             new Predicate[] {staticPredicate},
             Set.of(1, 2),
             null,
-            null);
+            null,
+            null,
+            null,
+            null,
+            Optional.empty(),
+            Optional.of("`x` <> 200"));
     scan.filter(new Predicate[] {TestPredicates.in("x", 150, 250)});
 
     InputPartition[] partitions = scan.planInputPartitions();
     assertEquals(2, partitions.length);
     for (InputPartition partition : partitions) {
       String where = ((LanceInputPartition) partition).getWhereCondition().get();
-      assertTrue(where.contains("`x` >= 100"));
-      assertTrue(where.contains("`x` IN (150,250)"));
-      assertTrue(where.contains("AND"));
+      assertTrue(where.contains("`x` >= 100"), where);
+      assertTrue(where.contains("`x` <> 200"), where);
+      assertTrue(where.contains("`x` IN (150,250)"), where);
+      assertEquals(3, where.split("\\s+AND\\s+").length, where);
     }
   }
 
@@ -348,7 +354,8 @@ public abstract class BaseLanceRuntimeFilteringTest {
             null,
             null,
             null,
-            Optional.of(1));
+            Optional.of(1),
+            Optional.empty());
     scan.filter(new Predicate[] {TestPredicates.in("x", 50, 150)});
     assertEquals(2, scan.planInputPartitions().length);
   }
@@ -430,6 +437,7 @@ public abstract class BaseLanceRuntimeFilteringTest {
         shardingExpression,
         shardingColumn,
         shardingKeys,
+        Optional.empty(),
         Optional.empty());
   }
 
@@ -443,7 +451,8 @@ public abstract class BaseLanceRuntimeFilteringTest {
       Expression shardingExpression,
       String shardingColumn,
       Map<Integer, Object> shardingKeys,
-      Optional<Integer> limit) {
+      Optional<Integer> limit,
+      Optional<String> extraWhereCondition) {
     Predicate[] staticFilters = staticPredicates != null ? staticPredicates : new Predicate[0];
     Map<String, List<ZoneStats>> zonemapStats = stats != null ? stats : defaultStats();
     Map<String, Set<Integer>> coverage = uncovered != null ? uncovered : Collections.emptyMap();
@@ -458,7 +467,8 @@ public abstract class BaseLanceRuntimeFilteringTest {
     return new LanceScan(
         SCHEMA,
         readOptions,
-        FilterPushDown.compileFiltersToSqlWhereClause(staticFilters),
+        FilterPushDown.andConditions(
+            FilterPushDown.compileFiltersToSqlWhereClause(staticFilters), extraWhereCondition),
         limit,
         Optional.empty(),
         Optional.empty(),

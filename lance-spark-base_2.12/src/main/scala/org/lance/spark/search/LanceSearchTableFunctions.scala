@@ -13,19 +13,23 @@
  */
 package org.lance.spark.search
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{CatalystCompat, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedStar}
-import org.apache.spark.sql.catalyst.expressions.{Ascending, CreateArray, Descending, Expression, Literal, NamedExpression, SortOrder}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, GlobalLimit, Limit, LocalLimit, LogicalPlan, Offset, Project}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Ascending, Attribute, Cast, Coalesce, CreateArray, Descending, Divide, EqualTo, Expression, Least, Literal, NamedExpression, RowNumber, SortOrder, Subtract, WindowExpression, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.plans.FullOuter
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, GlobalLimit, Join, JoinHint, Limit, LocalLimit, LogicalPlan, Offset, Project}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.types.{DataTypes, StructField, StructType}
+import org.apache.spark.sql.types.{DataTypes, DoubleType, FloatType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.lance.{Dataset, DocumentGranularity}
+import org.lance.index.IndexCriteria
 import org.lance.ipc.FullTextQuery
 import org.lance.spark.{LanceDataset, LanceSparkReadOptions, LanceSparkSQLProperties}
 import org.lance.spark.search.LanceSearchQuery.SearchType
-import org.lance.spark.utils.{FullTextQueryUtils, Utils}
+import org.lance.spark.utils.{FieldPathUtils, FullTextQueryUtils, Utils}
 
 import java.util.Locale
 
@@ -33,6 +37,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
 object LanceSearchTableFunctions {
+  private lazy val indexDetailsMapper = new ObjectMapper()
   private val DefaultK: Integer = Integer.valueOf(10)
   private val TableArg = "table"
   private val QueryVectorArg = "query_vector"
@@ -56,7 +61,6 @@ object LanceSearchTableFunctions {
       .orElse(optionalInt(parsed, "k"))
       .getOrElse(DefaultK)
     val outputColumns = optionalStringArray(parsed, ColumnsArg).getOrElse(Seq.empty)
-    val filter = optionalString(parsed, "filter").orNull
     val withRowId = effectiveWithRowId(parsed, outputColumns)
     val offset = optionalInt(parsed, "offset")
     val version = optionalLong(parsed, "version")
@@ -69,34 +73,27 @@ object LanceSearchTableFunctions {
     val requestColumns = namespaceOutputColumns(schemaColumns)
     val schema =
       outputSchema(resolved.table.schema(), schemaColumns, DistanceMetricColumn, withRowId)
+    val distributed = LanceSparkSQLProperties.isSearchDistributedEnabled
 
-    val builder = LanceSearchQuery
-      .builder(SearchType.VECTOR)
+    val query = vectorQueryBuilder(parsed, "VECTOR_SEARCH", distributed)
       .tableId(resolved.table.readOptions().getTableId)
       .namespaceImpl(resolved.table.getNamespaceImpl)
       .namespaceProperties(resolved.table.getNamespaceProperties)
-      // Only the distributed path reads these; it opens the dataset itself.
       .readOptions(resolved.table.readOptions())
       .initialStorageOptions(resolved.table.getInitialStorageOptions)
       .outputColumns(requestColumns.asJava)
       .vector(queryVector.asJava)
       .topK(requestK)
-      .vectorColumn(optionalString(parsed, "vector_column").orNull)
-      .distanceType(optionalString(parsed, "distance_type").orNull)
-      .filter(filter)
       .offset(offset.orNull)
       .version(version.orNull)
       .withRowId(withRowId.orNull)
-      .nprobes(optionalInt(parsed, "nprobes").orNull)
-      .ef(optionalInt(parsed, "ef").orNull)
-      .refineFactor(optionalInt(parsed, "refine_factor").orNull)
-      .lowerBound(optionalFloat(parsed, "lower_bound").orNull)
-      .upperBound(optionalFloat(parsed, "upper_bound").orNull)
-      .bypassVectorIndex(optionalBoolean(parsed, "bypass_vector_index").orNull)
-      .fastSearch(optionalBoolean(parsed, "fast_search").orNull)
-      .prefilter(optionalBoolean(parsed, "prefilter").orNull)
+      .build()
 
-    relation("VECTOR_SEARCH", schema, builder.build(), resolved)
+    if (distributed) {
+      distributedRelation("VECTOR_SEARCH", schema, query, resolved)
+    } else {
+      searchRelation("VECTOR_SEARCH", schema, query, resolved)
+    }
   }
 
   def search(args: Seq[Expression]): LogicalPlan = {
@@ -122,23 +119,8 @@ object LanceSearchTableFunctions {
 
     // Build the canonical FullTextQuery and carry it through the shared scan path via options,
     // instead of the bespoke LanceSearchTable. One column -> match, several -> multi_match.
-    val fullTextQuery =
-      if (searchColumns.size == 1) {
-        FullTextQuery.`match`(queryText, searchColumns.head)
-      } else {
-        FullTextQuery.multiMatch(queryText, searchColumns.asJava)
-      }
-    val options = new java.util.HashMap[String, String]()
-    options.put(
-      LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY,
-      FullTextQueryUtils.fullTextQueryToString(fullTextQuery))
-    version.foreach(v => options.put(LanceSparkReadOptions.CONFIG_VERSION, v.toString))
-
-    val relation = DataSourceV2Relation.create(
-      resolved.table,
-      Some(resolved.catalog),
-      Some(resolved.identifier),
-      new CaseInsensitiveStringMap(options))
+    val fullTextQuery = toFullTextQuery(queryText, searchColumns)
+    val relation = fullTextRelation(fullTextQuery, resolved, version)
 
     // SEARCH is ranked top-k: optional filter, project requested columns + _score, order by
     // _score descending, limit k. k flows to the scan through Spark's limit pushdown; _score is
@@ -194,12 +176,27 @@ object LanceSearchTableFunctions {
       .map(value => Integer.valueOf(math.max(value.intValue(), k.intValue() + offset.intValue())))
       .getOrElse(Integer.valueOf(k.intValue() + offset.intValue()))
     val outputColumns = optionalStringArray(parsed, ColumnsArg).getOrElse(Seq.empty)
-    val filter = optionalString(parsed, "filter").orNull
     val withRowId = effectiveWithRowId(parsed, outputColumns)
     val rrfK = optionalFloat(parsed, "rrf_k").getOrElse(java.lang.Float.valueOf(60.0f))
     val version = optionalLong(parsed, "version")
+    val distributed = LanceSparkSQLProperties.isSearchDistributedEnabled
 
-    val resolved = resolveLanceTable(tableName, version)
+    val loaded = resolveLanceTable(tableName, version)
+    val requestedColumns = optionalStringArray(parsed, SearchColumnsArg).getOrElse(Seq.empty)
+    val (resolved, searchColumns) = if (distributed) {
+      val dataset = Utils.openDatasetBuilder(loaded.table.readOptions())
+        .initialStorageOptions(loaded.table.getInitialStorageOptions)
+        .build()
+      try {
+        val columns =
+          if (requestedColumns.nonEmpty) requestedColumns else indexedFullTextColumns(dataset)
+        (loaded.copy(table = loaded.table.atSnapshot(dataset)), columns)
+      } finally {
+        dataset.close()
+      }
+    } else {
+      (loaded, requestedColumns)
+    }
     Utils.validateFullTextSearchSchema(resolved.table.schema())
     val vectorSchemaColumns =
       hybridSideOutputColumns(resolved.table.schema(), outputColumns, DistanceMetricColumn)
@@ -222,27 +219,17 @@ object LanceSearchTableFunctions {
     val vectorRequestColumns = namespaceOutputColumns(vectorSchemaColumns)
     val ftsRequestColumns = namespaceOutputColumns(ftsSchemaColumns)
 
-    val vectorQuery = LanceSearchQuery
-      .builder(SearchType.VECTOR)
+    val vectorQuery = vectorQueryBuilder(parsed, "HYBRID_SEARCH", distributed)
       .tableId(resolved.table.readOptions().getTableId)
       .namespaceImpl(resolved.table.getNamespaceImpl)
       .namespaceProperties(resolved.table.getNamespaceProperties)
+      .readOptions(resolved.table.readOptions())
+      .initialStorageOptions(resolved.table.getInitialStorageOptions)
       .outputColumns(vectorRequestColumns.asJava)
       .vector(queryVector.asJava)
       .topK(candidateK)
-      .vectorColumn(optionalString(parsed, "vector_column").orNull)
-      .distanceType(optionalString(parsed, "distance_type").orNull)
-      .filter(filter)
       .version(version.orNull)
       .withRowId(java.lang.Boolean.TRUE)
-      .nprobes(optionalInt(parsed, "nprobes").orNull)
-      .ef(optionalInt(parsed, "ef").orNull)
-      .refineFactor(optionalInt(parsed, "refine_factor").orNull)
-      .lowerBound(optionalFloat(parsed, "lower_bound").orNull)
-      .upperBound(optionalFloat(parsed, "upper_bound").orNull)
-      .bypassVectorIndex(optionalBoolean(parsed, "bypass_vector_index").orNull)
-      .fastSearch(optionalBoolean(parsed, "fast_search").orNull)
-      .prefilter(optionalBoolean(parsed, "prefilter").orNull)
       .build()
 
     val ftsQuery = LanceSearchQuery
@@ -252,29 +239,214 @@ object LanceSearchTableFunctions {
       .namespaceProperties(resolved.table.getNamespaceProperties)
       .outputColumns(ftsRequestColumns.asJava)
       .textQuery(queryText)
-      .searchColumns(optionalStringArray(parsed, SearchColumnsArg).getOrElse(Seq.empty).asJava)
+      .searchColumns(searchColumns.asJava)
       .topK(candidateK)
-      .filter(filter)
-      .prefilter(optionalBoolean(parsed, "prefilter").orNull)
+      .filter(vectorQuery.getFilter)
+      .prefilter(vectorQuery.getPrefilter)
       .version(version.orNull)
       .withRowId(java.lang.Boolean.TRUE)
       .build()
 
     val hybridQuery =
       new LanceHybridSearchQuery(vectorQuery, ftsQuery, vectorSchema, ftsSchema, k, offset, rrfK)
-    hybridRelation("HYBRID_SEARCH", schema, hybridQuery, resolved)
+    if (distributed) {
+      distributedHybridRelation("HYBRID_SEARCH", schema, hybridQuery, resolved)
+    } else {
+      hybridRelation("HYBRID_SEARCH", schema, hybridQuery, resolved)
+    }
   }
 
-  private def relation(
+  /**
+   * HYBRID_SEARCH executed by Spark tasks. Each side is planned as its own distributed search and
+   * Spark does the fusion: rank each side's global top `candidates` rows, join the two candidate
+   * lists on `_rowid`, add the reciprocal ranks, then sort, skip `offset` and take `num_results`.
+   */
+  private def distributedHybridRelation(
       functionName: String,
       schema: StructType,
-      query: LanceSearchQuery,
-      resolved: ResolvedLanceTable): LogicalPlan =
-    if (shouldUseDistributed(query)) {
-      distributedRelation(functionName, schema, query, resolved)
-    } else {
-      searchRelation(functionName, schema, query, resolved)
+      query: LanceHybridSearchQuery,
+      resolved: ResolvedLanceTable): LogicalPlan = {
+    // 1. Take the nearest vector candidates across all Spark partitions, breaking ties by row id.
+    val vectorSide = distributedRelation(
+      functionName,
+      query.getVectorSchema,
+      query.getVectorQuery,
+      resolved)
+    def vectorColumn(name: String): Attribute = attribute(vectorSide.output, name)
+    val vectorOrder = Seq(
+      SortOrder(vectorColumn(DistanceMetricColumn), Ascending),
+      SortOrder(vectorColumn(RowIdColumn), Ascending))
+
+    // 2. Take the highest-scoring full-text candidates, breaking ties by row id.
+    val ftsQuery = query.getFullTextQuery
+    val candidateK = ftsQuery.getK
+    val ftsRelation = fullTextRelation(
+      toFullTextQuery(ftsQuery.getTextQuery, ftsQuery.getSearchColumns.asScala.toVector),
+      resolved,
+      distributedQuery = Some(ftsQuery)).withMetadataColumns()
+    def ftsColumn(name: String): Attribute = attribute(ftsRelation.output, name)
+    val ftsProjected = Project(query.getFullTextSchema.fieldNames.toSeq.map(ftsColumn), ftsRelation)
+    val ftsOrder = Seq(
+      SortOrder(ftsColumn(FtsScoreColumn), Descending),
+      SortOrder(ftsColumn(RowIdColumn), Ascending))
+    val ftsLimited =
+      GlobalLimit(
+        Literal(candidateK.intValue()),
+        LocalLimit(
+          Literal(candidateK.intValue()),
+          CatalystCompat.sort(ftsOrder, global = true, ftsProjected)))
+
+    // 3. Number each candidate list independently, starting at rank 1.
+    val (vectorRanked, vectorRank) = withRowNumber(vectorSide, vectorOrder, "_hybrid_vector_rank")
+    val (ftsRanked, ftsRank) = withRowNumber(ftsLimited, ftsOrder, "_hybrid_fts_rank")
+
+    // 4. Join on row id, keeping candidates even when only one side matched.
+    val joined = Join(
+      vectorRanked,
+      ftsRanked,
+      FullOuter,
+      Some(EqualTo(vectorColumn(RowIdColumn), ftsColumn(RowIdColumn))),
+      JoinHint.NONE)
+
+    // 5. Fuse the ranks: the score sums 1 / (rrf_k + rank - 1) over both sides, with a missing
+    // rank counting as zero. Also keep the better rank and the row id for sorting and output.
+    val rrfK = query.getRrfK
+    def rrfTerm(rank: Attribute): Expression =
+      Coalesce(
+        Seq(
+          Divide(
+            Literal(1.0d),
+            Add(Cast(Subtract(rank, Literal(1)), DoubleType), Literal(rrfK.doubleValue()))),
+          Literal(0.0d)))
+    val relevance = Add(rrfTerm(vectorRank), rrfTerm(ftsRank))
+    // Least ignores the null rank of an absent side.
+    val bestRank = Least(Seq(vectorRank, ftsRank))
+    val rowId = Coalesce(Seq(vectorColumn(RowIdColumn), ftsColumn(RowIdColumn)))
+
+    // 6. Build the output columns from the fused scores and values, preserving field metadata.
+    val fusedExpressions: Seq[NamedExpression] = schema.fields.toSeq.map { field =>
+      val expr: Expression = normalizeName(field.name) match {
+        case DistanceMetricColumn => vectorColumn(DistanceMetricColumn)
+        case FtsScoreColumn => ftsColumn(FtsScoreColumn)
+        case HybridScoreColumn => Cast(relevance, FloatType)
+        case RowIdColumn => rowId
+        case _ => Coalesce(Seq(vectorColumn(field.name), ftsColumn(field.name)))
+      }
+      Alias(expr, field.name)(explicitMetadata = Some(field.metadata))
     }
+
+    // 7. Sort by the unrounded score, best rank and row id, then return the requested page.
+    val sorted = CatalystCompat.sort(
+      Seq(
+        SortOrder(relevance, Descending),
+        SortOrder(bestRank, Ascending),
+        SortOrder(rowId, Ascending)),
+      global = true,
+      joined)
+    val offset = query.getOffset
+    val paged =
+      if (offset.intValue() > 0) Offset(Literal(offset.intValue()), sorted) else sorted
+    val k = query.getK
+    val limited =
+      GlobalLimit(Literal(k.intValue()), LocalLimit(Literal(k.intValue()), paged))
+    Project(fusedExpressions, limited)
+  }
+
+  /** Appends a one-based position column for `order`, the row number the RRF ranks come from. */
+  private def withRowNumber(
+      child: LogicalPlan,
+      order: Seq[SortOrder],
+      name: String): (LogicalPlan, Attribute) = {
+    val rowNumber = RowNumber()
+    val rank =
+      Alias(WindowExpression(rowNumber, WindowSpecDefinition(Nil, order, rowNumber.frame)), name)()
+    (Project(child.output :+ rank, child), rank.toAttribute)
+  }
+
+  private def attribute(output: Seq[Attribute], name: String): Attribute =
+    output
+      .find(_.name == name)
+      .getOrElse(throw new IllegalStateException(s"Internal column $name is missing from the plan"))
+
+  private def toFullTextQuery(queryText: String, searchColumns: Seq[String]): FullTextQuery =
+    if (searchColumns.size == 1) {
+      FullTextQuery.`match`(queryText, searchColumns.head)
+    } else {
+      FullTextQuery.multiMatch(queryText, searchColumns.asJava)
+    }
+
+  private def fullTextRelation(
+      fullTextQuery: FullTextQuery,
+      resolved: ResolvedLanceTable,
+      version: Option[java.lang.Long] = None,
+      distributedQuery: Option[LanceSearchQuery] = None): DataSourceV2Relation = {
+    val options = new java.util.HashMap[String, String]()
+    options.put(
+      LanceSparkReadOptions.CONFIG_FULL_TEXT_QUERY,
+      FullTextQueryUtils.fullTextQueryToString(fullTextQuery))
+    distributedQuery.foreach { query =>
+      options.put(LanceSparkReadOptions.CONFIG_DISTRIBUTED_FTS_SCAN, "true")
+      Option(query.getFilter).foreach(options.put(
+        LanceSparkReadOptions.CONFIG_DISTRIBUTED_FTS_FILTER,
+        _))
+    }
+    version.foreach(v => options.put(LanceSparkReadOptions.CONFIG_VERSION, v.toString))
+    DataSourceV2Relation.create(
+      resolved.table,
+      Some(resolved.catalog),
+      Some(resolved.identifier),
+      new CaseInsensitiveStringMap(options))
+  }
+
+  private def indexedFullTextColumns(dataset: Dataset): Seq[String] = {
+    val schema = dataset.getLanceSchema
+    val criteria = new IndexCriteria.Builder().mustSupportFts(true).build()
+    val row = DocumentGranularity.ROW.toRustString
+    val columns = dataset.describeIndices(criteria).asScala.iterator
+      .filter { index =>
+        // Older inverted indexes predate document granularity and are row-level.
+        indexDetailsMapper.readTree(index.getDetailsJson).path("document_granularity").asText(
+          row) == row
+      }
+      .flatMap(_.getFieldIds.asScala.headOption)
+      .flatMap(id => Option(FieldPathUtils.pathByFieldId(schema, id)))
+      .toVector.distinct.sorted
+    require(
+      columns.nonEmpty,
+      "HYBRID_SEARCH without search_columns requires a full-text index on the table; pass " +
+        "search_columns explicitly or create a full-text index")
+    columns
+  }
+
+  private def vectorQueryBuilder(
+      parsed: ParsedArgs,
+      functionName: String,
+      distributed: Boolean): LanceSearchQuery.Builder = {
+    val rawFilter = optionalString(parsed, "filter").orNull
+    val filter = if (distributed && rawFilter == "") null else rawFilter
+    val prefilter = optionalBoolean(parsed, "prefilter").orNull
+    val lowerBound = optionalFloat(parsed, "lower_bound")
+    val upperBound = optionalFloat(parsed, "upper_bound")
+    if (distributed) {
+      validateDistributedQuery(
+        functionName,
+        filter,
+        prefilter,
+        lowerBound.isDefined || upperBound.isDefined)
+    }
+    LanceSearchQuery.builder(SearchType.VECTOR)
+      .filter(filter)
+      .prefilter(prefilter)
+      .lowerBound(lowerBound.orNull)
+      .upperBound(upperBound.orNull)
+      .vectorColumn(optionalString(parsed, "vector_column").orNull)
+      .distanceType(optionalString(parsed, "distance_type").orNull)
+      .nprobes(optionalInt(parsed, "nprobes").orNull)
+      .ef(optionalInt(parsed, "ef").orNull)
+      .refineFactor(optionalInt(parsed, "refine_factor").orNull)
+      .bypassVectorIndex(optionalBoolean(parsed, "bypass_vector_index").orNull)
+      .fastSearch(optionalBoolean(parsed, "fast_search").orNull)
+  }
 
   /** Search served by the namespace itself: one partition, results already globally ranked. */
   private def searchRelation(
@@ -346,29 +518,31 @@ object LanceSearchTableFunctions {
     else Project(rel.output.filterNot(attr => attr.name == RowIdColumn), limited)
   }
 
-  private def shouldUseDistributed(query: LanceSearchQuery): Boolean = {
-    if (!LanceSparkSQLProperties.isSearchDistributedEnabled) return false
+  private def validateDistributedQuery(
+      functionName: String,
+      filter: String,
+      prefilter: java.lang.Boolean,
+      hasDistanceBounds: Boolean): Unit = {
     // A distributed plan can only prefilter, while namespace execution defaults to post-filtering
     // the top k, which returns a different set of rows. Make the user pick.
-    val hasFilter = query.getFilter != null && !query.getFilter.isEmpty
-    if (hasFilter && java.lang.Boolean.TRUE != query.getPrefilter) {
+    if (filter != null && java.lang.Boolean.TRUE != prefilter) {
       throw new IllegalArgumentException(
-        "Distributed VECTOR_SEARCH with a filter requires prefilter=true, which returns the true " +
-          s"filtered top k; disable ${LanceSparkSQLProperties.SEARCH_DISTRIBUTED_ENABLED} to keep " +
-          "namespace post-filter semantics, where the filter is applied after the top k is chosen")
+        s"Distributed $functionName with a filter requires prefilter=true, which returns the " +
+          s"true filtered top k; disable ${LanceSparkSQLProperties.SEARCH_DISTRIBUTED_ENABLED} " +
+          "to keep namespace post-filter semantics, where the filter is applied after the top k " +
+          "is chosen")
     }
-    if (java.lang.Boolean.FALSE == query.getPrefilter) {
+    if (java.lang.Boolean.FALSE == prefilter) {
       throw new IllegalArgumentException(
-        "Distributed VECTOR_SEARCH does not support prefilter=false; disable " +
+        s"Distributed $functionName does not support prefilter=false; disable " +
           s"${LanceSparkSQLProperties.SEARCH_DISTRIBUTED_ENABLED} to use namespace execution")
     }
     // lance-core's Java scanner cannot apply distance bounds yet.
-    if (query.getLowerBound != null || query.getUpperBound != null) {
+    if (hasDistanceBounds) {
       throw new IllegalArgumentException(
-        "Distributed VECTOR_SEARCH does not support lower_bound or upper_bound; disable " +
+        s"Distributed $functionName does not support lower_bound or upper_bound; disable " +
           s"${LanceSparkSQLProperties.SEARCH_DISTRIBUTED_ENABLED} to use namespace execution")
     }
-    true
   }
 
   private def hybridRelation(
