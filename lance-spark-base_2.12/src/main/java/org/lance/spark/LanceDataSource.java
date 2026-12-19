@@ -14,6 +14,7 @@
 package org.lance.spark;
 
 import org.lance.Dataset;
+import org.lance.DatasetNotFoundException;
 import org.lance.spark.utils.Utils;
 
 import org.apache.spark.sql.SparkSession;
@@ -75,7 +76,7 @@ public abstract class LanceDataSource implements SupportsCatalogOptions, DataSou
     LanceSparkReadOptions readOptions = LanceSparkReadOptions.from(options.asCaseSensitiveMap());
     try (Dataset dataset = Utils.openDatasetBuilder(readOptions).build()) {
       return LanceArrowUtils.fromArrowSchema(dataset.getSchema());
-    } catch (IllegalArgumentException e) {
+    } catch (DatasetNotFoundException e) {
       return null;
     }
   }

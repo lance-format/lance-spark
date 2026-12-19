@@ -15,7 +15,9 @@ package org.lance.spark;
 
 import org.lance.CommitBuilder;
 import org.lance.Dataset;
+import org.lance.DatasetNotFoundException;
 import org.lance.Transaction;
+import org.lance.Version;
 import org.lance.memwal.ShardingSpec;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.errors.ErrorCode;
@@ -1250,7 +1252,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
     Dataset ds;
     try {
       ds = Utils.openDatasetBuilder(readOptions).build();
-    } catch (Exception e) {
+    } catch (DatasetNotFoundException e) {
       throw new NoSuchTableException(ident);
     }
 
@@ -1800,13 +1802,13 @@ public abstract class BaseLanceNamespaceSparkCatalog
     if (version.isPresent()) {
       ref = Optional.of(parseVersionRef(version.get()));
     } else if (timestamp.isPresent()) {
+      List<Version> versions;
       try (Dataset dataset = Utils.openDatasetBuilder(baseReadOptions).build()) {
-        ref =
-            Optional.of(
-                LanceRef.ofMain(Utils.findVersion(dataset.listVersions(), timestamp.get())));
-      } catch (IllegalArgumentException e) {
+        versions = dataset.listVersions();
+      } catch (DatasetNotFoundException e) {
         throw new NoSuchTableException(ident);
       }
+      ref = Optional.of(LanceRef.ofMain(Utils.findVersion(versions, timestamp.get())));
     }
 
     LanceSparkReadOptions readOptions =
@@ -1821,7 +1823,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
       fileFormatVersion = dataset.getLanceFileFormatVersion();
       tableProperties = dataset.getConfig();
       readOptions = pinLoadedBranch(readOptions, dataset);
-    } catch (IllegalArgumentException e) {
+    } catch (DatasetNotFoundException e) {
       throw new NoSuchTableException(ident);
     }
 

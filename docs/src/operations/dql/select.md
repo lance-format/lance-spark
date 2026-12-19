@@ -348,6 +348,11 @@ Use `TIMESTAMP AS OF` to query the table as it existed at a specific point in ti
     spark.sql("SELECT * FROM users TIMESTAMP AS OF '2024-01-15 10:30:00'").show();
     ```
 
+If the requested timestamp is not positive or predates the table's earliest retained version,
+Lance raises an `IllegalArgumentException` (`Timestamp must be greater than zero` or
+`No version found with timestamp: ...`) for both namespace-backed and path-based tables, rather
+than reporting a missing table (`NoSuchTableException` from the catalog API).
+
 ## Read Options
 
 These options control how data is read from Lance datasets. They can be set using the `.option()` method when reading data.

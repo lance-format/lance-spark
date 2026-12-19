@@ -16,6 +16,8 @@ package org.lance.spark.write;
 import org.lance.Transaction;
 import org.lance.Version;
 import org.lance.spark.LanceDataSource;
+import org.lance.spark.LanceDataset;
+import org.lance.spark.LanceIdentifier;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSpark;
 import org.lance.spark.LanceSparkReadOptions;
@@ -37,9 +39,14 @@ import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.api.java.UDF1;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException;
+import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.StagingTableCatalog;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
+import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -69,6 +76,7 @@ import static org.apache.spark.sql.functions.lit;
 import static org.apache.spark.sql.functions.udf;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -491,6 +499,163 @@ public abstract class BaseSparkConnectorWriteTest {
                   TestUtils.getDatasetUri(dbPath.toString(), datasetName))
               .save();
         });
+  }
+
+  @Test
+  public void pathBasedCatalogPreservesStorageConfigurationErrors(TestInfo testInfo)
+      throws TableAlreadyExistsException {
+    String badCatalog = "lance_invalid_storage";
+    String prefix = "spark.sql.catalog." + badCatalog;
+    spark.conf().set(prefix, "org.lance.spark.LanceNamespaceSparkCatalog");
+    spark.conf().set(prefix + ".storage.local_fsync", "not_a_boolean");
+
+    String location =
+        TestUtils.getDatasetUri(dbPath.toString(), testInfo.getTestMethod().get().getName());
+    TableCatalog catalog = (TableCatalog) spark.sessionState().catalogManager().catalog(badCatalog);
+    Identifier ident = new LanceIdentifier(location);
+    StructType schema = new StructType().add("id", DataTypes.IntegerType, false);
+
+    assertTrue(
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> catalog.createTable(ident, schema, new Transform[0], Collections.emptyMap()))
+            .getMessage()
+            .contains("local_fsync"));
+    assertTrue(
+        assertThrows(IllegalArgumentException.class, () -> catalog.loadTable(ident))
+            .getMessage()
+            .contains("local_fsync"));
+    assertTrue(
+        assertThrows(IllegalArgumentException.class, () -> catalog.loadTable(ident, 1L))
+            .getMessage()
+            .contains("local_fsync"));
+    assertTrue(
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    ((StagingTableCatalog) catalog)
+                        .stageReplace(ident, schema, new Transform[0], Collections.emptyMap()))
+            .getMessage()
+            .contains("local_fsync"));
+
+    LanceDataSource dataSource =
+        new LanceDataSource() {
+          @Override
+          public LanceDataset createDataset(
+              LanceSparkReadOptions readOptions, StructType sparkSchema) {
+            throw new AssertionError("Unexpected createDataset call");
+          }
+        };
+    Map<String, String> badOptions = new HashMap<>();
+    badOptions.put(LanceSparkReadOptions.CONFIG_DATASET_URI, location);
+    badOptions.put("local_fsync", "not_a_boolean");
+    assertTrue(
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> dataSource.inferSchema(new CaseInsensitiveStringMap(badOptions)))
+            .getMessage()
+            .contains("local_fsync"));
+    assertNull(
+        dataSource.inferSchema(
+            new CaseInsensitiveStringMap(
+                Collections.singletonMap(
+                    LanceSparkReadOptions.CONFIG_DATASET_URI,
+                    TestUtils.getDatasetUri(dbPath.toString(), "non_existent_infer_schema")))));
+
+    // Per-write .option(...) overrides of an invalid catalog default must still succeed on create.
+    testData
+        .write()
+        .format(LanceDataSource.name)
+        .option(LanceDataSource.OPTION_CATALOG, badCatalog)
+        .option(LanceSparkReadOptions.CONFIG_DATASET_URI, location)
+        .option("local_fsync", "false")
+        .save();
+    assertEquals(
+        2,
+        spark
+            .read()
+            .format(LanceDataSource.name)
+            .option(LanceSparkReadOptions.CONFIG_DATASET_URI, location)
+            .load()
+            .count());
+
+    String v2Location =
+        TestUtils.getDatasetUri(
+            dbPath.toString(), testInfo.getTestMethod().get().getName() + "_v2");
+    testData.writeTo(badCatalog + ".`" + v2Location + "`").option("local_fsync", "false").create();
+    assertEquals(
+        2,
+        spark
+            .read()
+            .format(LanceDataSource.name)
+            .option(LanceSparkReadOptions.CONFIG_DATASET_URI, v2Location)
+            .load()
+            .count());
+
+    // Real missing path-based tables still throw NoSuchTableException on loadTable,
+    // timestamp loadTable, and stageReplace.
+    TableCatalog defaultCatalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog("lance");
+    Identifier missingIdent =
+        new LanceIdentifier(
+            TestUtils.getDatasetUri(
+                dbPath.toString(), testInfo.getTestMethod().get().getName() + "_missing"));
+    assertThrows(NoSuchTableException.class, () -> defaultCatalog.loadTable(missingIdent));
+    assertThrows(NoSuchTableException.class, () -> defaultCatalog.loadTable(missingIdent, 1L));
+    assertThrows(
+        NoSuchTableException.class,
+        () ->
+            ((StagingTableCatalog) defaultCatalog)
+                .stageReplace(missingIdent, schema, new Transform[0], Collections.emptyMap()));
+
+    // Normal catalog saveAsTable(Append) to an existing path preserves old rows and appends new.
+    String normalAppendLocation =
+        TestUtils.getDatasetUri(
+            dbPath.toString(), testInfo.getTestMethod().get().getName() + "_append");
+    String normalAppendTable = "lance.`" + normalAppendLocation + "`";
+    testData
+        .write()
+        .format(LanceDataSource.name)
+        .mode(SaveMode.ErrorIfExists)
+        .saveAsTable(normalAppendTable);
+    Dataset<Row> moreData =
+        spark.createDataFrame(
+            Arrays.asList(
+                RowFactory.create(3, "Charlie", RowFactory.create("Tokyo", "Japan")),
+                RowFactory.create(4, "Diana", RowFactory.create("London", "UK"))),
+            testData.schema());
+    moreData
+        .write()
+        .format(LanceDataSource.name)
+        .mode(SaveMode.Append)
+        .saveAsTable(normalAppendTable);
+    List<Integer> appendedIds =
+        spark
+            .read()
+            .format(LanceDataSource.name)
+            .option(LanceSparkReadOptions.CONFIG_DATASET_URI, normalAppendLocation)
+            .load()
+            .orderBy("id")
+            .collectAsList()
+            .stream()
+            .map(row -> row.getInt(0))
+            .collect(Collectors.toList());
+    assertEquals(Arrays.asList(1, 2, 3, 4), appendedIds);
+
+    // Non-positive timestamps and timestamps predating the earliest retained version throw
+    // IllegalArgumentException directly (matching namespace-backed tables).
+    assertTrue(
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> defaultCatalog.loadTable(new LanceIdentifier(location), 1L))
+            .getMessage()
+            .contains("No version found with timestamp"));
+    assertTrue(
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> defaultCatalog.loadTable(new LanceIdentifier(location), 0L))
+            .getMessage()
+            .contains("Timestamp must be greater than zero"));
   }
 
   @Test
