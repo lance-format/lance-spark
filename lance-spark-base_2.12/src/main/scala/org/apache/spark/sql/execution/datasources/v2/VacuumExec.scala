@@ -31,9 +31,27 @@ case class VacuumExec(
   override def output: Seq[Attribute] = VacuumOutputType.SCHEMA
 
   private def buildPolicy(): CleanupPolicy = {
-    val builder = CleanupPolicy.builder()
-    val argsMap = args.map(t => (t.name, t)).toMap
+    val duplicateArgs = args.groupBy(_.name).collect {
+      case (name, values) if values.size > 1 => name
+    }.toSeq.sorted
+    if (duplicateArgs.nonEmpty) {
+      throw new IllegalArgumentException(
+        s"Duplicate VACUUM options: ${duplicateArgs.mkString(", ")}")
+    }
 
+    val argsMap = args.map(t => (t.name, t)).toMap
+    val supported = Set(
+      "before_version",
+      "before_timestamp_millis",
+      "delete_unverified",
+      "error_if_tagged_old_versions")
+    val unsupported = argsMap.keySet.diff(supported).toSeq.sorted
+    if (unsupported.nonEmpty) {
+      throw new IllegalArgumentException(
+        s"Unsupported VACUUM options: ${unsupported.mkString(", ")}")
+    }
+
+    val builder = CleanupPolicy.builder()
     argsMap.get("before_version").map(t => builder.withBeforeVersion(t.value.asInstanceOf[Long]))
     argsMap
       .get("before_timestamp_millis")
