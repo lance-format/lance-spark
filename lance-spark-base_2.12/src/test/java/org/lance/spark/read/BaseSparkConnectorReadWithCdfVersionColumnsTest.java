@@ -17,22 +17,27 @@ import org.lance.spark.LanceDataSource;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.TestUtils;
 
+import org.apache.spark.SparkException;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public abstract class BaseSparkConnectorReadWithCdfVersionColumnsTest {
+  @TempDir static Path tempDir;
   private static SparkSession spark;
-  private static String dbPath;
   private static Dataset<Row> data;
 
   @BeforeAll
@@ -43,15 +48,17 @@ public abstract class BaseSparkConnectorReadWithCdfVersionColumnsTest {
             .master("local")
             .config("spark.sql.catalog.lance", "org.lance.spark.LanceNamespaceSparkCatalog")
             .getOrCreate();
-    dbPath = TestUtils.TestTable1Config.dbPath;
-    data =
-        spark
-            .read()
-            .format(LanceDataSource.name)
-            .option(
-                LanceSparkReadOptions.CONFIG_DATASET_URI,
-                TestUtils.getDatasetUri(dbPath, TestUtils.TestTable1Config.datasetName))
-            .load();
+    String uri = tempDir.resolve("test_dataset1_stable_row_ids.lance").toString();
+    TestUtils.TestTable1Config.writeWithStableRowIds(spark, uri);
+    data = load(uri);
+  }
+
+  private static Dataset<Row> load(String uri) {
+    return spark
+        .read()
+        .format(LanceDataSource.name)
+        .option(LanceSparkReadOptions.CONFIG_DATASET_URI, uri)
+        .load();
   }
 
   @AfterAll
@@ -81,6 +88,18 @@ public abstract class BaseSparkConnectorReadWithCdfVersionColumnsTest {
   @Test
   public void readAllWithoutVersionColumns() {
     validateData(data, TestUtils.TestTable1Config.expectedValues);
+  }
+
+  @Test
+  public void readingVersionColumnsRequiresStableRowIds() {
+    Dataset<Row> withoutStableRowIds = load(TestUtils.TestTable1Config.datasetUri);
+    SparkException thrown =
+        assertThrows(
+            SparkException.class,
+            () -> withoutStableRowIds.select("x", "_row_created_at_version").collectAsList());
+    assertTrue(
+        thrown.getMessage().contains("requires stable row ids"),
+        String.valueOf(thrown.getMessage()));
   }
 
   @Test

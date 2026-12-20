@@ -22,6 +22,8 @@ import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.BaseLargeVariableWidthVector;
+import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
@@ -137,7 +139,8 @@ public final class ArrowBatchAdapter {
           vector = new BigIntVector(signed64Field(name), allocator);
           owned.add(vector);
           load(nativeVector, vector, allocator);
-        } else if (containsFixedSizeList(nativeVector.getField())) {
+        } else if (containsFixedSizeList(nativeVector.getField())
+            || hasTruncatedData(nativeVector)) {
           vector = toListField(nativeVector.getField()).createVector(allocator);
           owned.add(vector);
           load(nativeVector, vector, allocator);
@@ -333,14 +336,51 @@ public final class ArrowBatchAdapter {
   }
 
   /**
+   * The end offset of the values of {@code vector}, if it is a var-width vector whose data buffer
+   * Arrow Java before 18.3.0 imported too small, else -1. That importer sizes the data buffer of a
+   * sliced array as {@code last - first} (its first and last offsets), though the offsets index
+   * from the start of the producer's buffer, so reading a value past that size throws. Lance
+   * returns such slices for a pushed filter with OFFSET (lance-spark#689).
+   */
+  private static long truncatedDataEnd(FieldVector vector) {
+    int count = vector.getValueCount();
+    long first;
+    long last;
+    if (count == 0) {
+      return -1;
+    } else if (vector instanceof BaseVariableWidthVector) {
+      ArrowBuf offsets = vector.getOffsetBuffer();
+      first = offsets.getInt(0);
+      last = offsets.getInt((long) count * BaseVariableWidthVector.OFFSET_WIDTH);
+    } else if (vector instanceof BaseLargeVariableWidthVector) {
+      ArrowBuf offsets = vector.getOffsetBuffer();
+      first = offsets.getLong(0);
+      last = offsets.getLong((long) count * BaseLargeVariableWidthVector.OFFSET_WIDTH);
+    } else {
+      return -1;
+    }
+    long capacity = vector.getDataBuffer().capacity();
+    return first > 0 && capacity < last && capacity == last - first ? last : -1;
+  }
+
+  /** Whether {@code vector} or a descendant has a truncated data buffer. */
+  private static boolean hasTruncatedData(FieldVector vector) {
+    return truncatedDataEnd(vector) >= 0
+        || vector.getChildrenFromFields().stream().anyMatch(ArrowBatchAdapter::hasTruncatedData);
+  }
+
+  /**
    * Loads {@code source} into {@code target}, a vector of {@code toListField(source.getField())} or
    * a signed 64-bit vector over an unsigned one, sharing or moving the buffers of {@code source}
    * rather than copying values. A FixedSizeList becomes a List over the same child values: element
    * {@code i} of a FixedSizeList of size {@code n} is child range {@code [i * n, (i + 1) * n)},
-   * also for null entries, so only an offsets buffer is new.
+   * also for null entries, so only an offsets buffer is new. A truncated data buffer ({@link
+   * #truncatedDataEnd}) is shared with its full size.
    */
   private static void load(FieldVector source, FieldVector target, BufferAllocator allocator) {
-    if (!containsFixedSizeList(source.getField()) && !isUnsigned64(source.getField())) {
+    if (!containsFixedSizeList(source.getField())
+        && !isUnsigned64(source.getField())
+        && !hasTruncatedData(source)) {
       // Same type on both sides: move the buffers.
       source.makeTransferPair(target).transfer();
       return;
@@ -356,6 +396,13 @@ public final class ArrowBatchAdapter {
         // loadFieldBuffers takes its own reference to the offsets.
         target.loadFieldBuffers(node, Arrays.asList(fixed.getValidityBuffer(), offsets));
       }
+    } else if (truncatedDataEnd(source) >= 0) {
+      ArrowBuf data = source.getDataBuffer();
+      // The size Arrow Java 18.3.0 imports it with. The offsets index this whole range of the
+      // producer's buffer, and reads stay bounds-checked against it.
+      ArrowBuf whole = data.getReferenceManager().deriveBuffer(data, 0, truncatedDataEnd(source));
+      target.loadFieldBuffers(
+          node, Arrays.asList(source.getValidityBuffer(), source.getOffsetBuffer(), whole));
     } else {
       target.loadFieldBuffers(node, source.getFieldBuffers());
     }

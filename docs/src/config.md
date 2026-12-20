@@ -667,7 +667,7 @@ Most users treat Spark as a 3 level hierarchy with 1 level namespace.
 
 Some namespace implementations have a flat 2-level hierarchy of **root namespace → table**. The `LanceNamespaceSparkCatalog` provides a configuration `single_level_ns` to enable single-level mode with a virtual "default" namespace.
 
-**DirectoryNamespace**: By default, uses multi-level namespace mode with manifest-based storage. Tables are stored with hash-prefixed paths for better scalability.
+**DirectoryNamespace**: By default, uses multi-level namespace mode with manifest-based storage. Tables are stored with hash-prefixed paths for better scalability. A table can only be created in a namespace that exists, so create the namespace first.
 
 === "Multi-level namespace (default, recommended)"
     ```python
@@ -693,6 +693,13 @@ Some namespace implementations have a flat 2-level hierarchy of **root namespace
     # Use the virtual "default" namespace (no CREATE NAMESPACE needed)
     spark.sql("CREATE TABLE lance.default.users (id INT, name STRING)")
     ```
+
+!!! warning "Names with `$` or `%` can lock out earlier Lance versions"
+    Once Lance 15 or later creates, drops or renames a table or namespace in a directory catalog that
+    has or gets a name containing `$` or `%`, earlier Lance versions may no longer be able to open the
+    catalog, even after that name is gone. Upgrade every client of such a catalog first. A table that
+    Lance 14 named ``db.`a$b` `` appears to Lance 15 as `db.a.b`; once every client is upgraded,
+    rename it back with ``ALTER TABLE db.a.b RENAME TO db.`a$b` ``.
 
 **RestNamespace**: If `ListNamespaces` returns an error, `single_level_ns=true` is automatically enabled.
 
@@ -859,6 +866,10 @@ df.writeTo("lance.ns.users") \
     .tableProperty("file_format_version", "2.2") \
     .create()
 ```
+
+A `file_format_version` write option, such as `.option("file_format_version", "2.1")`, overrides
+the table's version for the create. If it is below `2.2` while the blob columns are blob v2, the
+create is rejected before any data is written.
 
 Setting only `file_format_version` does not enable blob encoding. Without
 `<column>.lance.encoding = blob`, the column is written as plain `BINARY`.

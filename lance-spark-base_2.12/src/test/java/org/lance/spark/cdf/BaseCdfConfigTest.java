@@ -50,6 +50,7 @@ public abstract class BaseCdfConfigTest {
             .getOrCreate();
 
     try {
+      spark.sql("CREATE NAMESPACE IF NOT EXISTS " + catalogName + ".default");
       String tableName = "cdf_cfg_" + UUID.randomUUID().toString().replace("-", "");
       String fqn = catalogName + ".default." + tableName;
 
@@ -107,6 +108,7 @@ public abstract class BaseCdfConfigTest {
             .getOrCreate();
 
     try {
+      spark.sql("CREATE NAMESPACE IF NOT EXISTS " + catalogName + ".default");
       String tableName = "cdf_cfg_" + UUID.randomUUID().toString().replace("-", "");
       String fqn = catalogName + ".default." + tableName;
 
