@@ -13,12 +13,17 @@
  */
 package org.lance.spark.internal;
 
+import org.lance.namespace.DirectoryNamespace;
 import org.lance.namespace.LanceNamespace;
+import org.lance.namespace.RestNamespace;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.read.LanceInputPartition;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.Map;
+import java.util.UUID;
 
 /** Owns a namespace client created on an executor for one Spark task or scan handle. */
 public final class ExecutorNamespace implements AutoCloseable {
@@ -57,9 +62,40 @@ public final class ExecutorNamespace implements AutoCloseable {
     }
 
     LanceNamespace namespace =
-        LanceRuntime.getOrCreateNamespace(namespaceImpl, namespaceProperties);
+        isolateConnection(LanceRuntime.getOrCreateNamespace(namespaceImpl, namespaceProperties));
     readOptions.setNamespace(namespace);
     return new ExecutorNamespace(readOptions, namespace);
+  }
+
+  private static LanceNamespace isolateConnection(LanceNamespace namespace) {
+    if (!(namespace instanceof AutoCloseable)
+        || namespace instanceof DirectoryNamespace
+        || namespace instanceof RestNamespace) {
+      return namespace;
+    }
+
+    // Rust retains native clients; cached Java credential callbacks must stay task-local.
+    String connectionId = UUID.randomUUID().toString();
+    return (LanceNamespace)
+        Proxy.newProxyInstance(
+            LanceNamespace.class.getClassLoader(),
+            new Class<?>[] {LanceNamespace.class, AutoCloseable.class},
+            (proxy, method, arguments) -> {
+              switch (method.getName()) {
+                case "namespaceId":
+                  return namespace.namespaceId() + ";connection=" + connectionId;
+                case "equals":
+                  return proxy == arguments[0];
+                case "hashCode":
+                  return System.identityHashCode(proxy);
+                default:
+                  try {
+                    return method.invoke(namespace, arguments);
+                  } catch (InvocationTargetException invocationFailure) {
+                    throw invocationFailure.getCause();
+                  }
+              }
+            });
   }
 
   @Override

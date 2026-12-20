@@ -15,10 +15,16 @@ package org.lance.spark.update;
 
 import org.lance.Fragment;
 import org.lance.Transaction;
+import org.lance.compaction.CompactionTask;
+import org.lance.namespace.LanceNamespace;
+import org.lance.namespace.model.DescribeTableRequest;
+import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.operation.CreateIndex;
 import org.lance.spark.LanceDataset;
 import org.lance.spark.utils.Utils;
 
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.spark.TaskContext;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
@@ -36,10 +42,17 @@ import scala.collection.JavaConverters;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 public abstract class BaseOptimizeTest {
   protected String catalogName = "lance_test";
@@ -55,7 +68,7 @@ public abstract class BaseOptimizeTest {
     spark =
         SparkSession.builder()
             .appName("lance-optimize-test")
-            .master("local[10]") // 10 tasks to make sure that the fragment number is 10
+            .master("local[10,2]") // 10 tasks to make sure that the fragment number is 10
             .config(
                 "spark.sql.catalog." + catalogName, "org.lance.spark.LanceNamespaceSparkCatalog")
             .config(
@@ -107,6 +120,177 @@ public abstract class BaseOptimizeTest {
         spark.sql(String.format("optimize %s with (target_rows_per_fragment=5)", fullTable));
 
     Assertions.assertEquals("[10,2,10,2]", result.collectAsList().get(0).toString());
+  }
+
+  @Test
+  public void testOptimizeExecutorNamespaceIsReconstructedAndClosed() {
+    prepareDataset();
+    String namespaceTable = configureExecutorNamespace(true, "");
+
+    Assertions.assertEquals(
+        "[10,2,10,2]",
+        spark
+            .sql("optimize " + namespaceTable + " with (target_rows_per_fragment=5)")
+            .collectAsList()
+            .get(0)
+            .toString());
+
+    Assertions.assertEquals(2, RecordingNamespace.EXECUTOR_INITIALIZATIONS.get());
+    Assertions.assertTrue(RecordingNamespace.EXECUTOR_DESCRIPTIONS.get() > 0);
+    Assertions.assertEquals(2, RecordingNamespace.EXECUTOR_CLOSES.get());
+    Assertions.assertEquals(
+        IntStream.range(0, 10)
+            .mapToObj(index -> String.format("[%d,text_%d]", index, index))
+            .collect(Collectors.toList()),
+        spark.table(fullTable).orderBy("id").collectAsList().stream()
+            .map(Row::toString)
+            .collect(Collectors.toList()));
+  }
+
+  @Test
+  public void testOptimizeExecutorNamespaceIsSkippedWhenRefreshDisabled() {
+    prepareDataset();
+    String namespaceTable = configureExecutorNamespace(false, "open_and_close");
+
+    Assertions.assertEquals(
+        "[10,1,10,1]", spark.sql("optimize " + namespaceTable).collectAsList().get(0).toString());
+    Assertions.assertEquals(0, RecordingNamespace.EXECUTOR_INITIALIZATIONS.get());
+    Assertions.assertEquals(10L, spark.table(fullTable).count());
+  }
+
+  @Test
+  public void testOptimizeExecutorNamespaceIsSkippedForPathAccess() throws Exception {
+    prepareDataset();
+    configureExecutorNamespace(true, "open_and_close");
+    TableCatalog catalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);
+    LanceDataset table =
+        (LanceDataset) catalog.loadTable(Identifier.of(new String[] {"default"}, tableName));
+
+    Assertions.assertEquals(
+        "[10,1,10,1]",
+        spark
+            .sql("optimize refresh_test.`" + table.readOptions().getDatasetUri() + "`")
+            .collectAsList()
+            .get(0)
+            .toString());
+    Assertions.assertEquals(0, RecordingNamespace.EXECUTOR_INITIALIZATIONS.get());
+    Assertions.assertEquals(10L, spark.table(fullTable).count());
+  }
+
+  @Test
+  public void testOptimizeExecutorNamespaceIsReconstructedOnRetry() {
+    prepareDataset();
+    String namespaceTable = configureExecutorNamespace(true, "first_attempt");
+
+    Assertions.assertEquals(
+        "[10,1,10,1]", spark.sql("optimize " + namespaceTable).collectAsList().get(0).toString());
+    Assertions.assertEquals(Set.of(0, 1), RecordingNamespace.EXECUTOR_ATTEMPTS);
+    Assertions.assertEquals(2, RecordingNamespace.EXECUTOR_INITIALIZATIONS.get());
+    Assertions.assertEquals(2, RecordingNamespace.EXECUTOR_CLOSES.get());
+    Assertions.assertEquals(10L, spark.table(fullTable).count());
+  }
+
+  @Test
+  public void testOptimizeExecutorNamespaceClosesAfterOpenFailure() throws Exception {
+    prepareDataset();
+    String namespaceTable = configureExecutorNamespace(true, "open_and_close");
+    long originalVersion;
+    try (org.lance.Dataset dataset = openDataset(tableName)) {
+      originalVersion = dataset.version();
+    }
+
+    Exception failure =
+        Assertions.assertThrows(
+            Exception.class, () -> spark.sql("optimize " + namespaceTable).collectAsList());
+
+    Assertions.assertTrue(
+        exceptionChainMessages(failure).contains("executor namespace open failure"));
+    Assertions.assertTrue(RecordingNamespace.EXECUTOR_INITIALIZATIONS.get() > 0);
+    Assertions.assertEquals(
+        RecordingNamespace.EXECUTOR_INITIALIZATIONS.get(),
+        RecordingNamespace.EXECUTOR_CLOSES.get());
+    try (org.lance.Dataset dataset = openDataset(tableName)) {
+      Assertions.assertEquals(originalVersion, dataset.version());
+      Assertions.assertEquals(10, dataset.getFragments().size());
+    }
+  }
+
+  @Test
+  public void testOptimizeExecutorNamespaceClosesAfterRewriteFailure() throws Exception {
+    prepareDataset();
+    spark.sql(
+        "create table "
+            + catalogName
+            + ".default.rewrite_failure (id int, text string) using lance");
+    spark.sql("insert into " + catalogName + ".default.rewrite_failure values (99, 'other')");
+    String namespaceTable = configureExecutorNamespace(true, "rewrite");
+    long originalVersion;
+    try (org.lance.Dataset dataset = openDataset(tableName)) {
+      originalVersion = dataset.version();
+    }
+
+    Exception failure =
+        Assertions.assertThrows(
+            Exception.class, () -> spark.sql("optimize " + namespaceTable).collectAsList());
+
+    Assertions.assertTrue(
+        Stream.iterate(failure, Objects::nonNull, Throwable::getCause)
+            .anyMatch(
+                cause ->
+                    cause instanceof IOException
+                        && Arrays.stream(cause.getStackTrace())
+                            .anyMatch(
+                                frame ->
+                                    frame.getClassName().equals(CompactionTask.class.getName()))),
+        "Expected failure from native compaction, not dataset opening");
+    Assertions.assertTrue(RecordingNamespace.EXECUTOR_DESCRIPTIONS.get() > 0);
+    Assertions.assertEquals(
+        RecordingNamespace.EXECUTOR_INITIALIZATIONS.get(),
+        RecordingNamespace.EXECUTOR_CLOSES.get());
+    try (org.lance.Dataset dataset = openDataset(tableName)) {
+      Assertions.assertEquals(originalVersion, dataset.version());
+      Assertions.assertEquals(10, dataset.getFragments().size());
+    }
+  }
+
+  @Test
+  public void testOptimizeExecutorNamespaceCloseFailurePreventsCommit() throws Exception {
+    prepareDataset();
+    String namespaceTable = configureExecutorNamespace(true, "close");
+    long originalVersion;
+    try (org.lance.Dataset dataset = openDataset(tableName)) {
+      originalVersion = dataset.version();
+    }
+
+    Exception failure =
+        Assertions.assertThrows(
+            Exception.class, () -> spark.sql("optimize " + namespaceTable).collectAsList());
+
+    Assertions.assertTrue(
+        exceptionChainMessages(failure).contains("executor namespace close failure"));
+    Assertions.assertTrue(RecordingNamespace.EXECUTOR_DESCRIPTIONS.get() > 0);
+    Assertions.assertEquals(
+        RecordingNamespace.EXECUTOR_INITIALIZATIONS.get(),
+        RecordingNamespace.EXECUTOR_CLOSES.get());
+    try (org.lance.Dataset dataset = openDataset(tableName)) {
+      Assertions.assertEquals(originalVersion, dataset.version());
+      Assertions.assertEquals(10, dataset.getFragments().size());
+    }
+  }
+
+  private String configureExecutorNamespace(boolean credentialRefresh, String failureMode) {
+    RecordingNamespace.EXECUTOR_INITIALIZATIONS.set(0);
+    RecordingNamespace.EXECUTOR_DESCRIPTIONS.set(0);
+    RecordingNamespace.EXECUTOR_CLOSES.set(0);
+    RecordingNamespace.EXECUTOR_ATTEMPTS.clear();
+    String prefix = "spark.sql.catalog.refresh_test";
+    spark.conf().set(prefix, "org.lance.spark.LanceNamespaceSparkCatalog");
+    spark.conf().set(prefix + ".impl", RecordingNamespace.class.getName());
+    spark.conf().set(prefix + ".root", tempDir.toString());
+    spark.conf().set(prefix + ".failure_mode", failureMode);
+    spark.conf().set(prefix + ".executor_credential_refresh", Boolean.toString(credentialRefresh));
+    return "refresh_test.default." + tableName;
   }
 
   @Test
@@ -540,5 +724,67 @@ public abstract class BaseOptimizeTest {
         .map(Fragment::getId)
         .sorted()
         .collect(Collectors.toList());
+  }
+
+  public static class RecordingNamespace implements LanceNamespace, AutoCloseable {
+    static final AtomicInteger EXECUTOR_INITIALIZATIONS = new AtomicInteger();
+    static final AtomicInteger EXECUTOR_DESCRIPTIONS = new AtomicInteger();
+    static final AtomicInteger EXECUTOR_CLOSES = new AtomicInteger();
+    static final Set<Integer> EXECUTOR_ATTEMPTS = ConcurrentHashMap.newKeySet();
+
+    private LanceNamespace delegate;
+    private int attemptNumber = -1;
+    private String failureMode;
+
+    @Override
+    public void initialize(Map<String, String> properties, BufferAllocator allocator) {
+      failureMode = properties.get("failure_mode");
+      delegate =
+          LanceNamespace.connect(
+              "dir", Collections.singletonMap("root", properties.get("root")), allocator);
+      TaskContext context = TaskContext.get();
+      if (context != null) {
+        attemptNumber = context.attemptNumber();
+        EXECUTOR_INITIALIZATIONS.incrementAndGet();
+        EXECUTOR_ATTEMPTS.add(attemptNumber);
+      }
+    }
+
+    @Override
+    public String namespaceId() {
+      return "optimize-recording";
+    }
+
+    @Override
+    public DescribeTableResponse describeTable(DescribeTableRequest request) {
+      if (attemptNumber >= 0) {
+        EXECUTOR_DESCRIPTIONS.incrementAndGet();
+        if ("open_and_close".equals(failureMode)
+            || ("first_attempt".equals(failureMode) && attemptNumber == 0)) {
+          throw new IllegalStateException("executor namespace open failure");
+        }
+        if ("rewrite".equals(failureMode)) {
+          return delegate.describeTable(
+              new DescribeTableRequest().id(List.of("default", "rewrite_failure")));
+        }
+      }
+      return delegate.describeTable(request);
+    }
+
+    @Override
+    public void close() throws Exception {
+      try {
+        if (delegate instanceof AutoCloseable) {
+          ((AutoCloseable) delegate).close();
+        }
+      } finally {
+        if (attemptNumber >= 0) {
+          EXECUTOR_CLOSES.incrementAndGet();
+          if ("open_and_close".equals(failureMode) || "close".equals(failureMode)) {
+            throw new IllegalStateException("executor namespace close failure");
+          }
+        }
+      }
+    }
   }
 }
