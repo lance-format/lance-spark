@@ -25,6 +25,8 @@ any credentials it requires, and access to the backing storage.
 Dataset opens retain the catalog's runtime session and configured cache backends.
 Namespaces should return `expires_at_millis` with temporary storage credentials so Lance
 knows when to refresh them.
+Keep the bundled Lance SDK: 15.0.0 includes the registry ownership fix that releases
+closed task-owned namespace clients while catalog sessions remain open.
 
 The catalog option `spark.sql.catalog.{name}.executor_credential_refresh` defaults to `true`.
 Set it to `false` before initializing the catalog to use only the storage options obtained
