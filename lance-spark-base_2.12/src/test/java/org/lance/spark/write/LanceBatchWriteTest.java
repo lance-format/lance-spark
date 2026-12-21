@@ -25,6 +25,7 @@ import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.LanceSparkWriteOptions;
 import org.lance.spark.TestUtils;
 import org.lance.spark.clustering.TableContext;
+import org.lance.spark.utils.BlobUtils;
 
 import org.apache.arrow.dataset.scanner.Scanner;
 import org.apache.arrow.memory.BufferAllocator;
@@ -45,6 +46,7 @@ import org.apache.spark.sql.connector.write.DataWriter;
 import org.apache.spark.sql.connector.write.DataWriterFactory;
 import org.apache.spark.sql.connector.write.WriterCommitMessage;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.LanceArrowUtils;
 import org.junit.jupiter.api.Test;
@@ -1012,6 +1014,43 @@ public class LanceBatchWriteTest {
     batchWrite.commit(new WriterCommitMessage[0]);
 
     assertEquals("2.2", stagedCommit.getFileFormatVersion());
+  }
+
+  /**
+   * A write-time {@code file_format_version} below 2.2 cannot store the blob v2 columns a staged
+   * create resolved, so the write fails before any data file is written.
+   */
+  @Test
+  public void testStagedWriteRejectsWriteTimeVersionThatCannotStoreBlobV2(TestInfo testInfo) {
+    String datasetName = testInfo.getTestMethod().get().getName();
+    String datasetUri = TestUtils.getDatasetUri(tempDir.toString(), datasetName);
+
+    StructType sparkSchema =
+        new StructType()
+            .add(
+                "data",
+                DataTypes.BinaryType,
+                true,
+                new MetadataBuilder()
+                    .putString(
+                        BlobUtils.ARROW_EXTENSION_NAME_KEY, BlobUtils.ARROW_EXTENSION_BLOB_V2)
+                    .build());
+    StagedCommit stagedCommit =
+        StagedCommit.forNewTable(
+            LanceArrowUtils.toArrowSchema(sparkSchema, "UTC", true, false),
+            datasetUri,
+            StagedCommitOptions.pathBased(Collections.emptyMap(), false, "2.2"));
+    LanceSparkWriteOptions writeOptions =
+        LanceSparkWriteOptions.from(datasetUri).toBuilder().fileFormatVersion("2.1").build();
+
+    IllegalArgumentException ex =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                new LanceBatchWrite(
+                    sparkSchema, writeOptions, false, null, null, null, null, false, stagedCommit));
+    assertTrue(ex.getMessage().contains("Blob v2 columns [data]"), ex.getMessage());
+    assertTrue(ex.getMessage().contains("'2.1'"), ex.getMessage());
   }
 
   /**

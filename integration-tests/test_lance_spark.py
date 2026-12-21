@@ -15,6 +15,8 @@ Test organization follows the Lance documentation structure:
 import json
 import os
 import time
+import urllib.error
+import urllib.request
 import pytest
 from packaging.version import Version
 from pyspark.sql.types import StructType, StructField, IntegerType, StringType, DoubleType, BinaryType
@@ -259,13 +261,13 @@ class TestDDLTable:
         assert "test_table" not in table_names
 
 
-@pytest.mark.requires_rest
 class TestDDLRenameTable:
-    """Test ALTER TABLE ... RENAME TO operations.
+    """Test ALTER TABLE ... RENAME TO operations."""
 
-    Rename is only supported on REST-based backends (e.g. LanceDB Cloud).
-    Tests are auto-skipped on directory-based backends via the ``requires_rest`` marker.
-    """
+    @pytest.fixture(autouse=True)
+    def _skip_glue(self, spark):
+        if getattr(spark, "_lance_backend", None) == "glue":
+            pytest.skip("The Glue namespace does not support rename")
 
     def test_rename_table(self, spark):
         """Rename succeeds and data is preserved under the new name."""
@@ -302,7 +304,7 @@ class TestDDLRenameTable:
         spark.sql("CREATE TABLE default.test_table (id INT)")
         spark.sql("CREATE TABLE default.test_table_renamed (id INT)")
 
-        with pytest.raises(Exception, match="TABLE_ALREADY_EXISTS"):
+        with pytest.raises(Exception, match="TABLE_OR_VIEW_ALREADY_EXISTS"):
             spark.sql(
                 "ALTER TABLE default.test_table RENAME TO default.test_table_renamed"
             )
@@ -1327,6 +1329,67 @@ class TestDDLIndex:
 
 class TestDDLOptimize:
     """Test DDL OPTIMIZE operations for compacting table fragments."""
+
+    @pytest.mark.parametrize("credential_refresh", [True, False])
+    def test_optimize_rotates_expired_credentials(
+        self, spark, test_table, rotating_azure_namespace, credential_refresh,
+    ):
+        state = rotating_azure_namespace
+        spark.sql(f"CREATE TABLE {test_table} (id INT)")
+        for value in range(4):
+            spark.sql(f"INSERT INTO {test_table} VALUES ({value})")
+        spark.sql(f"ALTER TABLE {test_table} CREATE INDEX refresh_idx USING btree (id)")
+        location = _table_location(spark, test_table)
+        state["location"] = location
+        probe_url = state["blob_url"] + "?restype=container&comp=list&"
+        with pytest.raises(urllib.error.HTTPError) as expired:
+            urllib.request.urlopen(probe_url + state["expired_token"], timeout=10)
+        assert expired.value.code == 403
+
+        jvm = spark._jvm
+        catalog = "refresh_enabled" if credential_refresh else "refresh_disabled"
+        prefix = f"spark.sql.catalog.{catalog}"
+        spark.conf.set(prefix, "org.lance.spark.LanceNamespaceSparkCatalog")
+        spark.conf.set(prefix + ".impl", "rest")
+        spark.conf.set(prefix + ".uri", state["uri"])
+        spark.conf.set(prefix + ".executor_credential_refresh", str(credential_refresh).lower())
+        driver_options = (
+            jvm.org.lance.spark.LanceSparkReadOptions.builder()
+            .datasetUri(location)
+            .catalogName(LANCE_CATALOG)
+            .storageOptions(_java_hash_map(spark, _lance_storage_options(spark)))
+            .build()
+        )
+        dataset = jvm.org.lance.spark.utils.Utils.openDatasetBuilder(driver_options).build()
+        try:
+            original_version = dataset.version()
+            command = f"OPTIMIZE {catalog}.{test_table}"
+            if not credential_refresh:
+                from py4j.protocol import Py4JJavaError
+                with pytest.raises(Py4JJavaError) as failure:
+                    spark.sql(command).collect()
+                assert "403" in str(failure.value)
+                assert state["old_reads"] == 0
+                assert state["new_writes"] == 0
+                assert not state["errors"]
+                assert dataset.latestVersion() == original_version
+                return
+
+            result = spark.sql(command).collect()[0]
+            assert result.fragments_removed > 0
+            assert result.fragments_added > 0
+            assert state["old_reads"] > 0
+            assert state["new_writes"] > 0
+            assert state["renewals"] > 1
+            assert not state["errors"]
+            with pytest.raises(urllib.error.HTTPError) as retired:
+                urllib.request.urlopen(probe_url + state["retired_token"], timeout=10)
+            assert retired.value.code == 403
+        finally:
+            dataset.close()
+
+        assert [row.id for row in spark.table(test_table).orderBy("id").collect()] == list(range(4))
+        assert spark.sql(f"SELECT * FROM {test_table} WHERE id = 2").collect()[0].id == 2
 
     def test_optimize_without_args(self, spark):
         """Test OPTIMIZE without options."""
@@ -3626,6 +3689,12 @@ class TestDQLBranchRead:
     def test_existing_table_wins_over_branch_identifier(self, spark):
         if getattr(spark, "_lance_backend", None) == "glue":
             pytest.skip("Glue table identifiers are database.table")
+        if spark.conf.get(f"spark.sql.catalog.{LANCE_CATALOG}.impl") == "dir":
+            # BaseBranchDDLTest covers this through a directory namespace that resolves the
+            # branch identifier to another table.
+            pytest.skip(
+                "A directory namespace cannot create a table under another table's name"
+            )
         spark.sql("CREATE TABLE default.test_table (id INT, name STRING)")
         spark.sql("INSERT INTO default.test_table VALUES (1, 'branch_row')")
         spark.sql("ALTER TABLE default.test_table CREATE BRANCH audit")
@@ -3749,12 +3818,11 @@ class TestStableRowIds:
 
     Version column behavior with and without enable_stable_row_ids
     ---------------------------------------------------------------
-    The Lance engine always populates _row_created_at_version and
-    _row_last_updated_at_version, but the values differ:
+    The Lance engine populates _row_created_at_version and
+    _row_last_updated_at_version only for tables with stable row IDs:
 
     enable_stable_row_ids=false (default):
-      Both columns return a baseline value of 1, regardless of the
-      actual operation version.
+      Reading either column fails.
 
     enable_stable_row_ids=true:
       Columns reflect actual operation versions. Examples (v1=CREATE):
@@ -3795,13 +3863,8 @@ class TestStableRowIds:
             assert row._row_created_at_version is not None
             assert row._row_last_updated_at_version is not None
 
-    def test_default_behavior_no_stable_row_ids(self, spark):
-        """Test version columns without enable_stable_row_ids.
-
-        Without enable_stable_row_ids the Lance engine still populates
-        _row_created_at_version and _row_last_updated_at_version, but
-        returns a baseline value of 1 instead of the actual operation version.
-        """
+    def test_version_columns_require_stable_row_ids(self, spark):
+        """Test that reading version columns requires enable_stable_row_ids."""
         spark.sql("""
             CREATE TABLE default.test_table (
                 id INT,
@@ -3816,17 +3879,9 @@ class TestStableRowIds:
             (2, 'Bob', 200)
         """)
 
-        result = spark.sql("""
-            SELECT id, _row_created_at_version, _row_last_updated_at_version
-            FROM default.test_table
-            ORDER BY id
-        """).collect()
-
-        assert len(result) == 2
-        for row in result:
-            # Without stable row IDs, Lance returns 1 (baseline) for both columns
-            assert row._row_created_at_version == 1
-            assert row._row_last_updated_at_version == 1
+        for column in ("_row_created_at_version", "_row_last_updated_at_version"):
+            with pytest.raises(Exception, match="requires stable row ids"):
+                spark.sql(f"SELECT id, {column} FROM default.test_table").collect()
 
     @requires_update_or_merge
     def test_cdc_incremental_ingestion_pattern(self, spark):
@@ -3963,6 +4018,7 @@ class TestStableRowIds:
             except Exception:
                 print(f"Storage key {key} not set for this backend, skipping")
 
+        spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {catalog_name}.default")
         return catalog_name
 
     def test_catalog_level_stable_row_ids(self, spark):

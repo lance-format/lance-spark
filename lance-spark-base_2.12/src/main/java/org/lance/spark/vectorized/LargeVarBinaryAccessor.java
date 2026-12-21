@@ -33,7 +33,10 @@ public class LargeVarBinaryAccessor {
   }
 
   final byte[] getBinary(int rowId) {
-    return accessor.get(rowId);
+    if (accessor.isNull(rowId)) {
+      return null;
+    }
+    return VarWidthValues.get(accessor, rowId);
   }
 
   final boolean isNullAt(int rowId) {
