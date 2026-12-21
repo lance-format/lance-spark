@@ -206,8 +206,12 @@ CREATE TABLE t (id BIGINT, dt STRING) USING lance PARTITIONED BY (dt);
 CREATE TABLE t (id BIGINT, dt STRING) USING lance TBLPROPERTIES ('partition_by' = 'dt');
 ```
 
+In `partition_by`, the arguments of a transform are columns or integers, as in `bucket(16, id)`.
+
 An existing table is organized by the first installed provider that recognizes it, else by the
-built-in one when it has a MemWAL sharding spec, else it is a plain table.
+built-in one when it has a MemWAL sharding spec, else it is a plain table. Install a provider in
+every session that writes to or replaces its tables: a session without it writes them as plain
+tables, and a table it replaces keeps the provider's metadata.
 `clustering_scheme` and `partition_by` can only be given when a table is created or replaced; they
 are not stored as table properties, and `SHOW TBLPROPERTIES` and `SHOW CREATE TABLE` show the
 table's provider and keys under these names.

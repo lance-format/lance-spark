@@ -26,7 +26,9 @@ import java.util.Optional;
  * are found through {@link java.util.ServiceLoader} and selected by {@link #name()}.
  *
  * <p>What a provider keeps on a table to recognize it belongs in the table metadata, under keys
- * that start with its name and a dot: replacing the table removes those keys.
+ * that start with its name and a dot: replacing the table removes those keys. A provider must be
+ * installed in every session that writes to or replaces its tables: a session without it takes them
+ * for plain tables and leaves those keys on a table it replaces.
  */
 public interface ClusteringSchemeProvider {
 

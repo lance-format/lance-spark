@@ -245,6 +245,16 @@ public abstract class BasePartitionedWriteTest {
         String.format(
             timed, prefix + "_z", "", String.format(named, ", 'partition_by' = '" + years + "'")));
     assertEquals("years(ts)", ClusteringKeys.render(TestProvider.lastKeys));
+    // So do buckets of several columns and integers of ten digits.
+    String wide = "bucket(4, id, region), big(1000000000, id)";
+    spark.sql(
+        String.format(
+            plain, prefix + "_v", " PARTITIONED BY (" + wide + ")" + String.format(named, "")));
+    Transform[] wideFromClause = TestProvider.lastKeys;
+    spark.sql(
+        String.format(
+            plain, prefix + "_w", String.format(named, ", 'partition_by' = '" + wide + "'")));
+    assertArrayEquals(wideFromClause, TestProvider.lastKeys);
     // It registers the table; the keys are not stored as table properties.
     assertTrue(TestProvider.registered);
     try (org.lance.Dataset dataset = open(prefix + "_b")) {
