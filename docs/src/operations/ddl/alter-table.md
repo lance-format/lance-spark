@@ -63,24 +63,37 @@ If a SET names any protected existing column, the entire statement is rejected.
 Concurrent column additions can cause a commit conflict. Retry only if the columns named by
 the schema or encoding properties still do not exist; otherwise, SET is rejected.
 
-The `enable_stable_row_ids` property also can only be set at table creation;
-both SET and UNSET through `ALTER TABLE` are rejected. Reading the `_row_created_at_version`
-and `_row_last_updated_at_version` metadata columns requires stable row IDs, so set it when
-creating a table whose row versions you will read.
+## Enable Stable Row IDs
+
+Enable stable row IDs on an existing table with a metadata-only commit:
 
 ```sql
--- Correct: set at creation time
-CREATE TABLE users (id BIGINT, name STRING)
-    TBLPROPERTIES ('enable_stable_row_ids' = 'true');
-
--- Existing table: copy it into a new one, whose
--- row versions start over with the copy
-CREATE TABLE users_v2
-    TBLPROPERTIES ('enable_stable_row_ids' = 'true')
-    AS SELECT * FROM users;
-
--- Rejected: this property is creation-only
 ALTER TABLE users SET TBLPROPERTIES ('enable_stable_row_ids' = 'true');
+```
+
+Running this on a table that already has stable row IDs enabled is an idempotent no-op.
+Enabling stable row IDs is one-way: setting `'enable_stable_row_ids' = 'false'` and
+`UNSET TBLPROPERTIES ('enable_stable_row_ids')` are rejected.
+
+Before migrating an existing table:
+
+- **Drop secondary indexes first**: migration is refused if any secondary indexes exist on the
+  table. Drop them with `ALTER TABLE users DROP INDEX <name>`, run the migration, and recreate
+  them afterwards.
+- **Quiesce concurrent writers**: stop concurrent writes while running the migration so commits
+  do not conflict with the metadata-only transition.
+- **Existing `_rowid` values change**: at the migration commit, rows are assigned stable row IDs
+  that differ from their previous row-address-based `_rowid` values. Migration cannot be reversed.
+
+```sql
+-- If the table has secondary indexes, drop them before migrating
+ALTER TABLE users DROP INDEX idx_id;
+
+-- Enable stable row IDs (metadata-only commit)
+ALTER TABLE users SET TBLPROPERTIES ('enable_stable_row_ids' = 'true');
+
+-- Recreate indexes afterwards
+ALTER TABLE users CREATE INDEX idx_id USING btree (id);
 ```
 
 ## Rename Table

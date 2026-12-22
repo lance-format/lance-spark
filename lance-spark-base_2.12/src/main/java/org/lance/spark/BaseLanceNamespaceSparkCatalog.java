@@ -16,6 +16,7 @@ package org.lance.spark;
 import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.Transaction;
+import org.lance.index.Index;
 import org.lance.memwal.ShardingSpec;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.errors.ErrorCode;
@@ -78,6 +79,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -105,6 +107,10 @@ public abstract class BaseLanceNamespaceSparkCatalog
                   TableCatalog.PROP_LOCATION,
                   TableCatalog.PROP_OWNER,
                   TableCatalog.PROP_PROVIDER)));
+
+  private static final Set<String> SYSTEM_INDEX_NAMES =
+      Collections.unmodifiableSet(
+          new HashSet<>(Arrays.asList("__lance_frag_reuse", "__lance_mem_wal")));
 
   private static final String CONFIG_IMPL = "impl";
 
@@ -915,24 +921,132 @@ public abstract class BaseLanceNamespaceSparkCatalog
       Set<String> keysToRemove,
       boolean managedVersioning,
       List<String> tableIdList) {
-    propsToSet = copyUserTableProperties(propsToSet);
-    if (propsToSet.containsKey(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)
-        || keysToRemove.contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)) {
-      throw new UnsupportedOperationException(
-          LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
-              + " can only be set at table creation.");
+    for (String key : keysToRemove) {
+      if (isEnableStableRowIdsKey(key)) {
+        throw new UnsupportedOperationException(
+            "Cannot unset "
+                + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+                + "; disabling stable row IDs is not supported.");
+      }
     }
-    if (propsToSet.isEmpty() && keysToRemove.isEmpty()) {
+
+    Map<String, String> remainingProps = new HashMap<>(copyUserTableProperties(propsToSet));
+    boolean hasStableRowIdsChange = false;
+    String enableStableRowIdsValue = null;
+    Iterator<Map.Entry<String, String>> it = remainingProps.entrySet().iterator();
+    while (it.hasNext()) {
+      Map.Entry<String, String> entry = it.next();
+      if (LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(
+          entry.getKey())) {
+        if (hasStableRowIdsChange
+            && !String.valueOf(enableStableRowIdsValue)
+                .equalsIgnoreCase(String.valueOf(entry.getValue()))) {
+          throw new IllegalArgumentException(
+              "Conflicting values for "
+                  + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+                  + ": '"
+                  + enableStableRowIdsValue
+                  + "' and '"
+                  + entry.getValue()
+                  + "'.");
+        }
+        hasStableRowIdsChange = true;
+        enableStableRowIdsValue = entry.getValue();
+        it.remove();
+      }
+    }
+
+    boolean needsStableRowIdMigration = false;
+    if (hasStableRowIdsChange) {
+      boolean enableStableRowIds =
+          parseStrictBoolean(
+              LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, enableStableRowIdsValue);
+      if (!enableStableRowIds) {
+        throw new UnsupportedOperationException(
+            "Cannot set "
+                + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+                + " to false; disabling stable row IDs is not supported.");
+      }
+      if (!dataset.hasStableRowIds()) {
+        List<String> existingIndexes = listUserIndexNames(dataset);
+        if (!existingIndexes.isEmpty()) {
+          throw new UnsupportedOperationException(
+              "Cannot enable stable row IDs on a table with existing secondary indexes: ["
+                  + String.join(", ", existingIndexes)
+                  + "]. Drop these indexes first, re-run ALTER TABLE ... SET TBLPROPERTIES ('"
+                  + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+                  + "' = 'true'), and recreate them afterwards.");
+        }
+        needsStableRowIdMigration = true;
+      }
+    }
+
+    // Validate remaining property changes before committing the irreversible row-ID migration.
+    rejectSchemaPropertiesForExistingColumns(dataset.getSchema(), remainingProps);
+
+    Set<String> effectiveKeysToRemove = new HashSet<>(keysToRemove);
+    if (needsStableRowIdMigration) {
+      dataset.migrateToStableRowIds();
+      // Remove any stale enable_stable_row_ids config entry (e.g. 'false' set at table creation)
+      // so subsequent writes rely on the manifest flag rather than a stale table property.
+      for (String existingKey : dataset.getConfig().keySet()) {
+        if (LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(existingKey)) {
+          effectiveKeysToRemove.add(existingKey);
+        }
+      }
+    }
+
+    if (remainingProps.isEmpty() && effectiveKeysToRemove.isEmpty()) {
       return;
     }
-    rejectSchemaPropertiesForExistingColumns(dataset.getSchema(), propsToSet);
+
     Map<String, String> merged = new HashMap<>(dataset.getConfig());
-    merged.putAll(propsToSet);
-    keysToRemove.forEach(merged::remove);
+    merged.putAll(remainingProps);
+    effectiveKeysToRemove.forEach(merged::remove);
     boolean protectSchema =
-        propsToSet.keySet().stream()
+        remainingProps.keySet().stream()
             .anyMatch(key -> SchemaConverter.schemaPropertyColumn(key) != null);
     updateDatasetConfig(dataset, merged, managedVersioning, tableIdList, protectSchema);
+  }
+
+  static String stripOptionPrefix(String propertyName) {
+    String normalized = propertyName;
+    while (normalized.regionMatches(
+        true, 0, TableCatalog.OPTION_PREFIX, 0, TableCatalog.OPTION_PREFIX.length())) {
+      normalized = normalized.substring(TableCatalog.OPTION_PREFIX.length());
+    }
+    return normalized;
+  }
+
+  private static boolean isEnableStableRowIdsKey(String propertyName) {
+    return propertyName != null
+        && LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(
+            stripOptionPrefix(propertyName));
+  }
+
+  private static boolean parseStrictBoolean(String property, String value) {
+    if ("true".equalsIgnoreCase(value)) {
+      return true;
+    }
+    if ("false".equalsIgnoreCase(value)) {
+      return false;
+    }
+    throw new IllegalArgumentException(
+        "Invalid value for " + property + ": '" + value + "'. Expected 'true' or 'false'.");
+  }
+
+  private static boolean isSystemIndex(String indexName) {
+    return indexName != null
+        && SYSTEM_INDEX_NAMES.stream().anyMatch(name -> name.equalsIgnoreCase(indexName));
+  }
+
+  private static List<String> listUserIndexNames(Dataset dataset) {
+    return dataset.getIndexes().stream()
+        .map(Index::name)
+        .filter(name -> name != null && !isSystemIndex(name))
+        .distinct()
+        .sorted()
+        .collect(Collectors.toList());
   }
 
   /** Allow future column properties for ADD COLUMNS, but reject changes to existing columns. */
@@ -1621,12 +1735,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
       }
 
       // Strip repeated aliases so reserved properties cannot bypass filtering.
-      String normalizedPropertyName = propertyName;
-      do {
-        normalizedPropertyName =
-            normalizedPropertyName.substring(TableCatalog.OPTION_PREFIX.length());
-      } while (normalizedPropertyName.regionMatches(
-          true, 0, TableCatalog.OPTION_PREFIX, 0, TableCatalog.OPTION_PREFIX.length()));
+      String normalizedPropertyName = stripOptionPrefix(propertyName);
 
       optionProperties.put(normalizedPropertyName, entry.getValue());
     }
