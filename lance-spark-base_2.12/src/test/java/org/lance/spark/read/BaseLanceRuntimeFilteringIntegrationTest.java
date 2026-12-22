@@ -57,6 +57,7 @@ import java.nio.file.Path;
 import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -352,24 +353,175 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
   }
 
   /**
-   * With stable row IDs, {@code _rowid} no longer encodes the fragment, so Lance applies the
-   * runtime {@code IN} filter natively but no fragment is pruned.
+   * With stable row IDs, {@code _rowid} is resolved to physical row addresses on the driver via
+   * {@code Dataset.getRowAddresses}, so runtime joins prune fragments even after {@code UPDATE},
+   * {@code DELETE}, and {@code OPTIMIZE} move rows to new fragments where {@code _rowid !=
+   * _rowaddr}.
    */
   @Test
-  public void testRowIdJoinFiltersNativelyWithStableRowIds() {
+  public void testRowIdJoinPrunesFragmentsWithStableRowIds() {
     String fact = createFact(defaultCatalog, false, false, true);
-    Dataset<Row> joined = joinOnCapturedRowIds(fact);
+    String capturedPath = tempDir.resolve("captured_stable_rowids_" + suffix()).toString();
+    spark.sql("SELECT _rowid AS rid, id, k FROM " + fact).write().parquet(capturedPath);
+
+    // Mutate and compact so surviving rows move to new fragments while retaining their _rowid.
+    spark.sql("UPDATE " + fact + " SET payload = 'v_3_0_updated' WHERE id = 30");
+    spark.sql("DELETE FROM " + fact + " WHERE id = 32");
+    spark.sql("OPTIMIZE " + fact + " WITH (target_rows_per_fragment = 5)");
+
+    // Confirm _rowid != _rowaddr and multiple fragments remain.
+    long diverged = spark.sql("SELECT * FROM " + fact + " WHERE _rowid != _rowaddr").count();
+    assertTrue(diverged > 0, "Expected _rowid to differ from _rowaddr after mutation/compaction");
+    long totalFragments =
+        spark.sql("SELECT DISTINCT shiftrightunsigned(_rowaddr, 32) FROM " + fact).count();
+    assertTrue(totalFragments >= 2, "Expected multiple fragments after OPTIMIZE");
+
+    spark.conf().set("spark.sql.adaptive.enabled", "true");
+    spark.conf().unset("spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly");
+    spark.conf().unset("spark.sql.optimizer.dynamicPartitionPruning.fallbackFilterRatio");
+    spark.conf().unset("spark.sql.autoBroadcastJoinThreshold");
+    spark.read().parquet(capturedPath).createOrReplaceTempView("captured_stable_rowids");
+
+    Dataset<Row> joined =
+        spark.sql(
+            "SELECT /*+ BROADCAST(c) */ f.id, f.payload FROM "
+                + fact
+                + " f JOIN captured_stable_rowids c ON f._rowid = c.rid WHERE c.id = 30");
 
     assertEquals(
-        Arrays.asList("30:v_3_0", "31:v_3_1", "32:v_3_2"),
+        Collections.singletonList("30:v_3_0_updated"),
         joined.collectAsList().stream()
             .map(row -> row.getInt(0) + ":" + row.getString(1))
-            .sorted()
             .collect(Collectors.toList()));
-    assertTrue(LanceScanTestHelper.hasLanceRuntimeFilters(joined));
+    assertRuntimePruned(joined);
     Map<String, String> metadata = runtimeMetadata(joined);
     assertEquals("[_rowid]", metadata.get("runtimeFilterColumns"), metadata.toString());
-    assertEquals(metadata.get("originalFragmentCount"), metadata.get("numPartitions"));
+    assertEquals("1", metadata.get("numPartitions"), metadata.toString());
+
+    // Joining against only deleted row IDs resolves to zero fragments and zero rows.
+    // Disable AQE so the empty BatchScan stays in the final plan (with AQE enabled, Spark folds
+    // the 0-partition scan into LocalTableScan <empty>).
+    spark.conf().set("spark.sql.adaptive.enabled", "false");
+    spark.conf().set("spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly", "false");
+    spark.conf().set("spark.sql.optimizer.dynamicPartitionPruning.fallbackFilterRatio", "10");
+    Dataset<Row> deletedJoin =
+        spark.sql(
+            "SELECT /*+ BROADCAST(c) */ f.id, f.payload FROM "
+                + fact
+                + " f JOIN captured_stable_rowids c ON f._rowid = c.rid WHERE c.id = 32");
+    assertTrue(deletedJoin.collectAsList().isEmpty());
+    Map<String, String> deletedMetadata = runtimeMetadata(deletedJoin);
+    assertEquals(
+        "[_rowid]", deletedMetadata.get("runtimeFilterColumns"), deletedMetadata.toString());
+    assertEquals("0", deletedMetadata.get("numPartitions"), deletedMetadata.toString());
+  }
+
+  /**
+   * Static {@code _rowid = x} and {@code _rowid IN (...)} predicates on a stable row ID table
+   * resolve row IDs on the driver and prune fragments — including after {@code UPDATE}, {@code
+   * DELETE}, and {@code OPTIMIZE} rewrite physical row addresses — and prune to zero partitions for
+   * missing/deleted row IDs. {@code _rowaddr} pruning on stable tables continues to work.
+   */
+  @Test
+  public void testStaticRowIdAndRowAddrPruningWithStableRowIds() {
+    String fact = createFact(defaultCatalog, false, false, true);
+    long deletedRowId =
+        spark.sql("SELECT _rowid FROM " + fact + " WHERE id = 20").first().getLong(0);
+
+    // Mutate and compact while keeping >= 3 fragments.
+    spark.sql("UPDATE " + fact + " SET payload = 'v_3_0_updated' WHERE id = 30");
+    spark.sql("DELETE FROM " + fact + " WHERE id = 20");
+    spark.sql("OPTIMIZE " + fact + " WITH (target_rows_per_fragment = 4)");
+
+    // Pick two rows in distinct fragments (where _rowid != _rowaddr).
+    List<Row> rows =
+        spark
+            .sql(
+                "SELECT id, _rowid, _rowaddr, shiftrightunsigned(_rowaddr, 32) AS frag, payload"
+                    + " FROM "
+                    + fact
+                    + " ORDER BY frag, id")
+            .collectAsList();
+    Row first = rows.get(0);
+    Row second =
+        rows.stream()
+            .filter(r -> r.getLong(3) != first.getLong(3))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("Expected at least 2 fragments"));
+    long totalFragments = rows.stream().map(r -> r.getLong(3)).distinct().count();
+    assertTrue(totalFragments >= 3, "Expected >= 3 fragments, got " + totalFragments);
+
+    // Static _rowid = x (without projecting _rowid) prunes to 1 fragment.
+    Dataset<Row> eqNoRowId =
+        spark.sql("SELECT id, payload FROM " + fact + " WHERE _rowid = " + first.getLong(1));
+    assertEquals(
+        Collections.singletonList(RowFactory.create(first.getInt(0), first.getString(4))),
+        eqNoRowId.collectAsList());
+    Map<String, String> eqMeta = LanceScanTestHelper.extractLanceScanMetadata(eqNoRowId);
+    assertNotNull(eqMeta);
+    assertEquals("1", eqMeta.get("numPartitions"), eqMeta.toString());
+    assertEquals(String.valueOf(totalFragments), eqMeta.get("originalFragmentCount"));
+
+    // Static _rowid IN (...) across two fragments (with duplicate and missing/deleted IDs) prunes
+    // to 2 fragments.
+    long nonexistentRowId = 999_999_999L;
+    Dataset<Row> inQuery =
+        spark.sql(
+            String.format(
+                "SELECT id, _rowid FROM %s WHERE _rowid IN (%d, %d, %d, %d, %d) ORDER BY id",
+                fact,
+                first.getLong(1),
+                second.getLong(1),
+                first.getLong(1),
+                deletedRowId,
+                nonexistentRowId));
+    List<Row> expectedIn =
+        first.getInt(0) < second.getInt(0)
+            ? Arrays.asList(
+                RowFactory.create(first.getInt(0), first.getLong(1)),
+                RowFactory.create(second.getInt(0), second.getLong(1)))
+            : Arrays.asList(
+                RowFactory.create(second.getInt(0), second.getLong(1)),
+                RowFactory.create(first.getInt(0), first.getLong(1)));
+    assertEquals(expectedIn, inQuery.collectAsList());
+    Map<String, String> inMeta = LanceScanTestHelper.extractLanceScanMetadata(inQuery);
+    assertNotNull(inMeta);
+    assertEquals("2", inMeta.get("numPartitions"), inMeta.toString());
+
+    // Static _rowid = <nonexistent> and _rowid IN (<deleted>, <nonexistent>) prune to 0 partitions.
+    Dataset<Row> missingEq =
+        spark.sql("SELECT id FROM " + fact + " WHERE _rowid = " + nonexistentRowId);
+    assertTrue(missingEq.collectAsList().isEmpty());
+    Map<String, String> missingEqMeta = LanceScanTestHelper.extractLanceScanMetadata(missingEq);
+    assertNotNull(missingEqMeta);
+    assertEquals("0", missingEqMeta.get("numPartitions"), missingEqMeta.toString());
+
+    Dataset<Row> missingIn =
+        spark.sql(
+            String.format(
+                "SELECT id FROM %s WHERE _rowid IN (%d, %d)",
+                fact, deletedRowId, nonexistentRowId));
+    assertTrue(missingIn.collectAsList().isEmpty());
+    Map<String, String> missingInMeta = LanceScanTestHelper.extractLanceScanMetadata(missingIn);
+    assertNotNull(missingInMeta);
+    assertEquals("0", missingInMeta.get("numPartitions"), missingInMeta.toString());
+
+    // Pushed COUNT(*) with all fragments pruned returns 0 (not NULL).
+    assertEquals(
+        Collections.singletonList(RowFactory.create(0L)),
+        spark
+            .sql("SELECT COUNT(*) FROM " + fact + " WHERE _rowid = " + nonexistentRowId)
+            .collectAsList());
+
+    // _rowaddr pruning on stable row ID table still works.
+    Dataset<Row> rowAddrQuery =
+        spark.sql("SELECT id FROM " + fact + " WHERE _rowaddr = " + second.getLong(2));
+    assertEquals(
+        Collections.singletonList(RowFactory.create(second.getInt(0))),
+        rowAddrQuery.collectAsList());
+    Map<String, String> rowAddrMeta = LanceScanTestHelper.extractLanceScanMetadata(rowAddrQuery);
+    assertNotNull(rowAddrMeta);
+    assertEquals("1", rowAddrMeta.get("numPartitions"), rowAddrMeta.toString());
   }
 
   /**
@@ -884,10 +1036,9 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
     String table = catalog + ".default.fact_" + suffix();
     spark.sql(
         String.format(
-            "CREATE TABLE %s (id INT, k INT, payload STRING) USING lance%s%s",
-            table,
-            partitioned ? " PARTITIONED BY (k)" : "",
-            stableRowIds ? " TBLPROPERTIES ('enable_stable_row_ids' = 'true')" : ""));
+            "CREATE TABLE %s (id INT, k INT, payload STRING) USING lance%s"
+                + " TBLPROPERTIES ('enable_stable_row_ids' = '%s')",
+            table, partitioned ? " PARTITIONED BY (k)" : "", stableRowIds));
     for (int key = 0; key < 5; key++) {
       int currentKey = key;
       String values =

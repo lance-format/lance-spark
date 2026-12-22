@@ -16,8 +16,15 @@ package org.lance.spark.read;
 import org.apache.spark.sql.connector.expressions.filter.Predicate;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -353,5 +360,152 @@ public class RowAddressFilterAnalyzerTest {
     Predicate[] filters = new Predicate[] {TestPredicates.eq("_rowaddr", null)};
     Optional<Set<Integer>> result = RowAddressFilterAnalyzer.extractTargetFragmentIds(filters);
     assertFalse(result.isPresent());
+  }
+
+  @Test
+  public void testStableRowIdEqualToResolvesFragment() {
+    Map<Long, Long> addresses = Map.of(42L, (3L << 32) | 7L);
+    AtomicInteger calls = new AtomicInteger();
+    Function<List<Long>, List<Long>> resolver =
+        ids -> {
+          calls.incrementAndGet();
+          List<Long> out = new ArrayList<>(ids.size());
+          for (Long id : ids) {
+            out.add(addresses.get(id));
+          }
+          return out;
+        };
+
+    Predicate[] filters = new Predicate[] {TestPredicates.eq("_rowid", 42L)};
+    Optional<Set<Integer>> result =
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(filters, false, resolver);
+    assertEquals(Optional.of(Set.of(3)), result);
+    assertEquals(1, calls.get());
+  }
+
+  @Test
+  public void testStableRowIdInBatchesDeduplicatesAndSkipsMissing() {
+    Map<Long, Long> addresses = new HashMap<>();
+    addresses.put(10L, (1L << 32) | 0L);
+    addresses.put(20L, (4L << 32) | 5L);
+    // 99L is missing/deleted (maps to null)
+    List<List<Long>> capturedCalls = new ArrayList<>();
+    Function<List<Long>, List<Long>> resolver =
+        ids -> {
+          capturedCalls.add(new ArrayList<>(ids));
+          List<Long> out = new ArrayList<>(ids.size());
+          for (Long id : ids) {
+            out.add(addresses.get(id));
+          }
+          return out;
+        };
+
+    Predicate[] filters = new Predicate[] {TestPredicates.in("_rowid", 10L, 20L, 10L, 99L, null)};
+    Optional<Set<Integer>> result =
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(filters, false, resolver);
+    assertEquals(Optional.of(Set.of(1, 4)), result);
+    assertEquals(1, capturedCalls.size());
+    assertEquals(List.of(10L, 20L, 99L), capturedCalls.get(0));
+  }
+
+  @Test
+  public void testStableRowIdAllMissingPrunesToEmptySet() {
+    Function<List<Long>, List<Long>> resolver = ids -> Collections.nCopies(ids.size(), null);
+
+    Optional<Set<Integer>> eqResult =
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(
+            new Predicate[] {TestPredicates.eq("_rowid", 999L)}, false, resolver);
+    assertEquals(Optional.of(Collections.emptySet()), eqResult);
+
+    Optional<Set<Integer>> inResult =
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(
+            new Predicate[] {TestPredicates.in("_rowid", 998L, 999L)}, false, resolver);
+    assertEquals(Optional.of(Collections.emptySet()), inResult);
+  }
+
+  @Test
+  public void testStableRowIdEmptyAndNullOnlyInSkipResolver() {
+    Function<List<Long>, List<Long>> failIfCalled =
+        ids -> {
+          throw new AssertionError("Resolver should not be called for empty or all-null IN");
+        };
+
+    assertEquals(
+        Optional.of(Collections.emptySet()),
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(
+            new Predicate[] {TestPredicates.in("_rowid")}, false, failIfCalled));
+    assertEquals(
+        Optional.of(Collections.emptySet()),
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(
+            new Predicate[] {TestPredicates.in("_rowid", (Object) null)}, false, failIfCalled));
+  }
+
+  @Test
+  public void testStableRowIdUnconstrainedOrAndNotSkipResolver() {
+    Function<List<Long>, List<Long>> failIfCalled =
+        ids -> {
+          throw new AssertionError("Resolver should not be called when pruning is impossible");
+        };
+
+    assertFalse(
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(
+                new Predicate[] {
+                  TestPredicates.or(
+                      TestPredicates.eq("_rowid", 10L), TestPredicates.eq("name", "Alice"))
+                },
+                false,
+                failIfCalled)
+            .isPresent());
+    assertFalse(
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(
+                new Predicate[] {TestPredicates.not(TestPredicates.eq("_rowid", 10L))},
+                false,
+                failIfCalled)
+            .isPresent());
+    assertFalse(
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(
+                new Predicate[] {TestPredicates.eq("_rowid", null)}, false, failIfCalled)
+            .isPresent());
+    assertFalse(
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(
+                new Predicate[] {TestPredicates.eq("_rowid", "bad")}, false, failIfCalled)
+            .isPresent());
+  }
+
+  @Test
+  public void testStableRowIdAndOrAndMixedRowAddrUseSingleBatchedCall() {
+    Map<Long, Long> addresses = Map.of(10L, (1L << 32) | 0L, 20L, (2L << 32) | 0L);
+    AtomicInteger calls = new AtomicInteger();
+    Function<List<Long>, List<Long>> resolver =
+        ids -> {
+          calls.incrementAndGet();
+          List<Long> out = new ArrayList<>(ids.size());
+          for (Long id : ids) {
+            out.add(addresses.get(id));
+          }
+          return out;
+        };
+
+    // (_rowid = 10 OR _rowid = 20) AND _rowaddr IN (frag 2, frag 3) -> {2}
+    Predicate[] filters =
+        new Predicate[] {
+          TestPredicates.or(TestPredicates.eq("_rowid", 10L), TestPredicates.eq("_rowid", 20L)),
+          TestPredicates.in("_rowaddr", 2L << 32, 3L << 32)
+        };
+    Optional<Set<Integer>> result =
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(filters, false, resolver);
+    assertEquals(Optional.of(Set.of(2)), result);
+    assertEquals(1, calls.get());
+  }
+
+  @Test
+  public void testStableRowIdNullResolverResultFallsBackToNoPruning() {
+    Predicate[] filters = new Predicate[] {TestPredicates.eq("_rowid", 10L)};
+    assertFalse(
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(filters, false, ids -> null).isPresent());
+    assertFalse(
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(
+                filters, false, ids -> Collections.emptyList())
+            .isPresent());
   }
 }

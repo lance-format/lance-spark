@@ -26,20 +26,30 @@ import org.apache.spark.sql.connector.expressions.filter.Predicate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
- * Analyzes pushed Spark predicates to extract target fragment IDs from {@code _rowaddr}
- * constraints.
+ * Analyzes pushed Spark predicates to extract target fragment IDs from {@code _rowaddr} and {@code
+ * _rowid} constraints.
  *
- * <p>Since {@code _rowaddr = (fragment_id << 32) | row_index}, we can extract the fragment ID from
- * any {@code _rowaddr} constant value and prune fragments that cannot match. This provides
- * fragment-level pruning analogous to partition pruning in traditional Spark data sources —
- * eliminating unnecessary fragment opens, scan setup, and task scheduling.
+ * <p>Since {@code _rowaddr = (fragment_id << 32) | row_index}, we can extract the fragment ID
+ * directly from any {@code _rowaddr} constant value (and from {@code _rowid} on datasets without
+ * stable row IDs, where {@code _rowid == _rowaddr}). On datasets with stable row IDs, logical
+ * {@code _rowid} literals are resolved in a single batch via a caller-supplied resolver (backed by
+ * {@code Dataset.getRowAddresses}) to obtain physical row addresses and extract their fragment IDs.
+ *
+ * <p>This provides fragment-level pruning analogous to partition pruning in traditional Spark data
+ * sources — eliminating unnecessary fragment opens, scan setup, and task scheduling.
  *
  * <p>This also serves as a correctness fix for a lance-core bug where {@code Fragment.newScan()}
  * returns wrong results for {@code _rowaddr} filters on non-matching fragments (see
@@ -67,7 +77,7 @@ public final class RowAddressFilterAnalyzer {
    *     pruning can be applied
    */
   public static Optional<Set<Integer>> extractTargetFragmentIds(Predicate[] predicates) {
-    return extractTargetFragmentIds(predicates, false);
+    return extractTargetFragmentIds(predicates, false, null);
   }
 
   /**
@@ -77,135 +87,213 @@ public final class RowAddressFilterAnalyzer {
    */
   public static Optional<Set<Integer>> extractTargetFragmentIds(
       Predicate[] predicates, boolean rowIdIsRowAddress) {
-    Set<String> columns = rowIdIsRowAddress ? ROW_ADDR_AND_ROW_ID : ROW_ADDR_ONLY;
+    return extractTargetFragmentIds(predicates, rowIdIsRowAddress, null);
+  }
+
+  /**
+   * Extracts the set of fragment IDs that could match the given predicates based on {@code
+   * _rowaddr} and {@code _rowid} constraints.
+   *
+   * <p>When {@code rowIdIsRowAddress} is {@code true}, {@code _rowid} values are decoded directly
+   * via bit-shift and {@code rowIdResolver} is not invoked. When {@code rowIdIsRowAddress} is
+   * {@code false} and {@code rowIdResolver} is non-null, all distinct {@code _rowid} literals that
+   * contribute to pruning are resolved in a single batched call to {@code rowIdResolver}. Each
+   * returned physical row address yields a fragment ID, while {@code null} entries denote missing
+   * or deleted row IDs (which match no fragment).
+   *
+   * @param predicates the V2 predicates (treated as implicit AND)
+   * @param rowIdIsRowAddress true when the dataset does not use stable row IDs
+   * @param rowIdResolver optional batch resolver mapping logical row IDs to physical row addresses
+   *     (aligned positionally, with {@code null} for missing/deleted rows)
+   * @return present with the set of matching fragment IDs (possibly empty if unsatisfiable); empty
+   *     if no pruning can be applied
+   */
+  public static Optional<Set<Integer>> extractTargetFragmentIds(
+      Predicate[] predicates,
+      boolean rowIdIsRowAddress,
+      Function<List<Long>, List<Long>> rowIdResolver) {
     if (predicates == null || predicates.length == 0) {
       return Optional.empty();
     }
 
-    Set<Integer> result = null;
+    Set<String> directAddressColumns = rowIdIsRowAddress ? ROW_ADDR_AND_ROW_ID : ROW_ADDR_ONLY;
+    boolean resolveStableRowIds = !rowIdIsRowAddress && rowIdResolver != null;
+
+    // Pass 1: build an in-memory constraint AST so unconstrained subtrees (e.g. OR with a
+    // non-_rowid branch or NOT) never trigger dataset opens or JNI calls.
+    Constraint root = null;
     for (Predicate predicate : predicates) {
-      Optional<Set<Integer>> fragmentIds = analyzePredicate(predicate, columns);
-      if (fragmentIds.isPresent()) {
-        if (result == null) {
-          result = new HashSet<>(fragmentIds.get());
-        } else {
-          result.retainAll(fragmentIds.get());
+      Constraint constraint =
+          analyzePredicate(predicate, directAddressColumns, resolveStableRowIds);
+      if (constraint != null) {
+        root = root == null ? constraint : new AndConstraint(root, constraint);
+      }
+    }
+    if (root == null) {
+      return Optional.empty();
+    }
+
+    // Pass 2: collect all distinct logical _rowid literals from pruning-contributing nodes and
+    // resolve them in a single batched call.
+    Set<Long> uniqueRowIds = new LinkedHashSet<>();
+    root.collectRowIds(uniqueRowIds);
+
+    Map<Long, Integer> rowIdToFragmentId = Collections.emptyMap();
+    if (!uniqueRowIds.isEmpty()) {
+      List<Long> rowIdList = new ArrayList<>(uniqueRowIds);
+      List<Long> addresses = rowIdResolver.apply(rowIdList);
+      if (addresses == null || addresses.size() != rowIdList.size()) {
+        LOG.warn(
+            "Row ID resolution returned {} addresses for {} row IDs; skipping _rowid pruning",
+            addresses == null ? "null" : addresses.size(),
+            rowIdList.size());
+        return Optional.empty();
+      }
+      rowIdToFragmentId = new HashMap<>(addresses.size());
+      for (int i = 0; i < rowIdList.size(); i++) {
+        Long address = addresses.get(i);
+        if (address != null) {
+          rowIdToFragmentId.put(
+              rowIdList.get(i), FragmentAwareJoinUtils.extractFragmentId(address));
         }
       }
     }
 
-    if (result == null) {
-      return Optional.empty();
-    }
+    // Pass 3: evaluate the constraint tree into target fragment IDs.
+    Set<Integer> result = root.evaluate(rowIdToFragmentId);
     return Optional.of(Collections.unmodifiableSet(result));
   }
 
-  /**
-   * Recursively analyzes a single predicate to extract fragment IDs from {@code _rowaddr}
-   * constraints.
-   *
-   * <p>CONTRACT: when present, the returned Set is always a fresh mutable {@link HashSet} that is
-   * not aliased by any other reference. Callers may freely mutate it (e.g. via {@code retainAll} or
-   * {@code addAll}) without affecting other results.
-   */
-  private static Optional<Set<Integer>> analyzePredicate(Predicate predicate, Set<String> columns) {
+  private static Constraint analyzePredicate(
+      Predicate predicate, Set<String> directAddressColumns, boolean resolveStableRowIds) {
     if (predicate instanceof And) {
-      return analyzeAnd((And) predicate, columns);
+      return analyzeAnd((And) predicate, directAddressColumns, resolveStableRowIds);
     }
     if (predicate instanceof Or) {
-      return analyzeOr((Or) predicate, columns);
+      return analyzeOr((Or) predicate, directAddressColumns, resolveStableRowIds);
     }
     if (predicate instanceof Not) {
       // Cannot safely prune for NOT predicates — any fragment might match the negation.
-      return Optional.empty();
+      return null;
     }
     switch (predicate.name()) {
       case "=":
-        return analyzeEqualTo(predicate, columns);
+        return analyzeEqualTo(predicate, directAddressColumns, resolveStableRowIds);
       case "IN":
-        return analyzeIn(predicate, columns);
+        return analyzeIn(predicate, directAddressColumns, resolveStableRowIds);
       default:
         // Range predicates on _rowaddr could in principle compute the range of fragment IDs
         // covered (e.g. _rowaddr >= X AND _rowaddr < Y). Conservatively skipped for now.
-        return Optional.empty();
+        return null;
     }
   }
 
-  private static Optional<Set<Integer>> analyzeEqualTo(Predicate predicate, Set<String> columns) {
+  private static Constraint analyzeEqualTo(
+      Predicate predicate, Set<String> directAddressColumns, boolean resolveStableRowIds) {
     Expression[] children = predicate.children();
     if (children.length != 2
         || !(children[0] instanceof NamedReference)
         || !(children[1] instanceof Literal)) {
-      return Optional.empty();
+      return null;
     }
-    if (!columns.contains(columnName((NamedReference) children[0]))) {
-      return Optional.empty();
+    String column = columnName((NamedReference) children[0]);
+    boolean isDirectAddress = directAddressColumns.contains(column);
+    boolean isStableRowId =
+        !isDirectAddress && resolveStableRowIds && LanceConstant.ROW_ID.equals(column);
+    if (!isDirectAddress && !isStableRowId) {
+      return null;
     }
-    Optional<Long> rowAddr = toLong(((Literal<?>) children[1]).value());
-    if (!rowAddr.isPresent()) {
-      return Optional.empty();
+    Optional<Long> parsed = toLong(((Literal<?>) children[1]).value(), column);
+    if (!parsed.isPresent()) {
+      return null;
     }
-    int fragmentId = FragmentAwareJoinUtils.extractFragmentId(rowAddr.get());
-    Set<Integer> result = new HashSet<>();
-    result.add(fragmentId);
-    return Optional.of(result);
+    if (isDirectAddress) {
+      int fragmentId = FragmentAwareJoinUtils.extractFragmentId(parsed.get());
+      return new FragmentConstraint(Collections.singleton(fragmentId));
+    }
+    return new RowIdConstraint(Collections.singleton(parsed.get()));
   }
 
-  private static Optional<Set<Integer>> analyzeIn(Predicate predicate, Set<String> columns) {
+  private static Constraint analyzeIn(
+      Predicate predicate, Set<String> directAddressColumns, boolean resolveStableRowIds) {
     Expression[] children = predicate.children();
     if (children.length == 0 || !(children[0] instanceof NamedReference)) {
-      return Optional.empty();
+      return null;
     }
-    if (!columns.contains(columnName((NamedReference) children[0]))) {
-      return Optional.empty();
+    String column = columnName((NamedReference) children[0]);
+    boolean isDirectAddress = directAddressColumns.contains(column);
+    boolean isStableRowId =
+        !isDirectAddress && resolveStableRowIds && LanceConstant.ROW_ID.equals(column);
+    if (!isDirectAddress && !isStableRowId) {
+      return null;
     }
-    Set<Integer> fragmentIds = new HashSet<>();
-    // Empty values list → Optional.of(emptySet) means "no fragment can match" (IN([]) is
-    // unsatisfiable). Optional.empty() means "no pruning info available". Spark is unlikely
-    // to push IN([]), but we handle it defensively.
+    if (isDirectAddress) {
+      Set<Integer> fragmentIds = new HashSet<>();
+      // Empty values list (or all-null values) -> empty fragment set means "no fragment can match"
+      // (IN([]) and IN(NULL) are unsatisfiable in a WHERE clause).
+      for (int i = 1; i < children.length; i++) {
+        if (!(children[i] instanceof Literal)) {
+          return null;
+        }
+        Object value = ((Literal<?>) children[i]).value();
+        if (value == null) {
+          continue;
+        }
+        Optional<Long> rowAddr = toLong(value, column);
+        if (!rowAddr.isPresent()) {
+          return null;
+        }
+        fragmentIds.add(FragmentAwareJoinUtils.extractFragmentId(rowAddr.get()));
+      }
+      return new FragmentConstraint(fragmentIds);
+    }
+
+    Set<Long> rowIds = new LinkedHashSet<>();
     for (int i = 1; i < children.length; i++) {
       if (!(children[i] instanceof Literal)) {
-        return Optional.empty();
+        return null;
       }
-      Optional<Long> rowAddr = toLong(((Literal<?>) children[i]).value());
-      if (!rowAddr.isPresent()) {
-        return Optional.empty();
+      Object value = ((Literal<?>) children[i]).value();
+      if (value == null) {
+        continue;
       }
-      fragmentIds.add(FragmentAwareJoinUtils.extractFragmentId(rowAddr.get()));
+      Optional<Long> rowId = toLong(value, column);
+      if (!rowId.isPresent()) {
+        return null;
+      }
+      rowIds.add(rowId.get());
     }
-    return Optional.of(fragmentIds);
+    // Empty or all-null IN list cannot match any row; no need to call rowIdResolver.
+    if (rowIds.isEmpty()) {
+      return new FragmentConstraint(Collections.emptySet());
+    }
+    return new RowIdConstraint(rowIds);
   }
 
-  private static Optional<Set<Integer>> analyzeAnd(And predicate, Set<String> columns) {
-    Optional<Set<Integer>> left = analyzePredicate(predicate.left(), columns);
-    Optional<Set<Integer>> right = analyzePredicate(predicate.right(), columns);
+  private static Constraint analyzeAnd(
+      And predicate, Set<String> directAddressColumns, boolean resolveStableRowIds) {
+    Constraint left = analyzePredicate(predicate.left(), directAddressColumns, resolveStableRowIds);
+    Constraint right =
+        analyzePredicate(predicate.right(), directAddressColumns, resolveStableRowIds);
 
-    if (left.isPresent() && right.isPresent()) {
-      Set<Integer> intersection = new HashSet<>(left.get());
-      intersection.retainAll(right.get());
-      return Optional.of(intersection);
+    if (left != null && right != null) {
+      return new AndConstraint(left, right);
     }
-    if (left.isPresent()) {
-      return left;
-    }
-    if (right.isPresent()) {
-      return right;
-    }
-    return Optional.empty();
+    return left != null ? left : right;
   }
 
-  private static Optional<Set<Integer>> analyzeOr(Or predicate, Set<String> columns) {
-    Optional<Set<Integer>> left = analyzePredicate(predicate.left(), columns);
-    Optional<Set<Integer>> right = analyzePredicate(predicate.right(), columns);
+  private static Constraint analyzeOr(
+      Or predicate, Set<String> directAddressColumns, boolean resolveStableRowIds) {
+    Constraint left = analyzePredicate(predicate.left(), directAddressColumns, resolveStableRowIds);
+    Constraint right =
+        analyzePredicate(predicate.right(), directAddressColumns, resolveStableRowIds);
 
-    // For OR, both sides must constrain _rowaddr to allow pruning — otherwise any fragment
-    // could match via the unconstrained side.
-    if (left.isPresent() && right.isPresent()) {
-      Set<Integer> union = new HashSet<>(left.get());
-      union.addAll(right.get());
-      return Optional.of(union);
+    // For OR, both sides must constrain row address / row ID to allow pruning — otherwise any
+    // fragment could match via the unconstrained side.
+    if (left != null && right != null) {
+      return new OrConstraint(left, right);
     }
-    return Optional.empty();
+    return null;
   }
 
   private static String columnName(NamedReference ref) {
@@ -219,7 +307,7 @@ public final class RowAddressFilterAnalyzer {
    * type (Float, Double, BigDecimal, BigInteger, String, etc.), falling back to no-pruning rather
    * than crashing the query.
    */
-  private static Optional<Long> toLong(Object value) {
+  private static Optional<Long> toLong(Object value, String column) {
     if (value instanceof Long) {
       return Optional.of((Long) value);
     } else if (value instanceof Integer) {
@@ -230,8 +318,103 @@ public final class RowAddressFilterAnalyzer {
       return Optional.of(((Byte) value).longValue());
     }
     LOG.warn(
-        "Unsupported _rowaddr value type for fragment pruning: {}",
+        "Unsupported {} value type for fragment pruning: {}",
+        column,
         value != null ? value.getClass().getSimpleName() : "null");
     return Optional.empty();
+  }
+
+  private interface Constraint {
+    void collectRowIds(Set<Long> out);
+
+    /** Returns a fresh mutable set of matching fragment IDs. */
+    Set<Integer> evaluate(Map<Long, Integer> rowIdToFragmentId);
+  }
+
+  private static final class FragmentConstraint implements Constraint {
+    private final Set<Integer> fragmentIds;
+
+    FragmentConstraint(Set<Integer> fragmentIds) {
+      this.fragmentIds = fragmentIds;
+    }
+
+    @Override
+    public void collectRowIds(Set<Long> out) {}
+
+    @Override
+    public Set<Integer> evaluate(Map<Long, Integer> rowIdToFragmentId) {
+      return new HashSet<>(fragmentIds);
+    }
+  }
+
+  private static final class RowIdConstraint implements Constraint {
+    private final Set<Long> rowIds;
+
+    RowIdConstraint(Set<Long> rowIds) {
+      this.rowIds = rowIds;
+    }
+
+    @Override
+    public void collectRowIds(Set<Long> out) {
+      out.addAll(rowIds);
+    }
+
+    @Override
+    public Set<Integer> evaluate(Map<Long, Integer> rowIdToFragmentId) {
+      Set<Integer> result = new HashSet<>();
+      for (Long rowId : rowIds) {
+        Integer fragmentId = rowIdToFragmentId.get(rowId);
+        if (fragmentId != null) {
+          result.add(fragmentId);
+        }
+      }
+      return result;
+    }
+  }
+
+  private static final class AndConstraint implements Constraint {
+    private final Constraint left;
+    private final Constraint right;
+
+    AndConstraint(Constraint left, Constraint right) {
+      this.left = left;
+      this.right = right;
+    }
+
+    @Override
+    public void collectRowIds(Set<Long> out) {
+      left.collectRowIds(out);
+      right.collectRowIds(out);
+    }
+
+    @Override
+    public Set<Integer> evaluate(Map<Long, Integer> rowIdToFragmentId) {
+      Set<Integer> result = left.evaluate(rowIdToFragmentId);
+      result.retainAll(right.evaluate(rowIdToFragmentId));
+      return result;
+    }
+  }
+
+  private static final class OrConstraint implements Constraint {
+    private final Constraint left;
+    private final Constraint right;
+
+    OrConstraint(Constraint left, Constraint right) {
+      this.left = left;
+      this.right = right;
+    }
+
+    @Override
+    public void collectRowIds(Set<Long> out) {
+      left.collectRowIds(out);
+      right.collectRowIds(out);
+    }
+
+    @Override
+    public Set<Integer> evaluate(Map<Long, Integer> rowIdToFragmentId) {
+      Set<Integer> result = left.evaluate(rowIdToFragmentId);
+      result.addAll(right.evaluate(rowIdToFragmentId));
+      return result;
+    }
   }
 }
