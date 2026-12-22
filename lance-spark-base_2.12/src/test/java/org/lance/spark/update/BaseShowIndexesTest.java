@@ -89,7 +89,17 @@ public abstract class BaseShowIndexesTest {
   }
 
   private void prepareDataset() {
-    spark.sql(String.format("create table %s (id int, text string) using lance;", fullTable));
+    prepareDataset("");
+  }
+
+  private void prepareDataset(String tableProperties) {
+    String propsClause =
+        tableProperties == null || tableProperties.isEmpty()
+            ? ""
+            : " tblproperties (" + tableProperties + ")";
+    spark.sql(
+        String.format(
+            "create table %s (id int, text string) using lance%s;", fullTable, propsClause));
     // First insert to create initial fragments
     spark.sql(
         String.format(
@@ -430,7 +440,8 @@ public abstract class BaseShowIndexesTest {
 
   @Test
   public void testShowIndexesFiltersFragmentReuseIndex() {
-    prepareDataset();
+    // Fragment reuse indexes via defer_index_remap = true require non-stable row IDs.
+    prepareDataset("'enable_stable_row_ids' = 'false'");
 
     // Use one index segment over all fragments so compaction rewrites indexed data. Distributed
     // CREATE INDEX produces per-task segments that the compaction planner keeps in separate bins.
