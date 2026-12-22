@@ -335,13 +335,89 @@ public abstract class BaseUpdateColumnsBackfillTest {
             ((TableCatalog) spark.sessionState().catalogManager().catalog(catalogName))
                 .loadTable(Identifier.of(new String[] {"default"}, tableName));
     try (Dataset dataset = Utils.openDatasetBuilder(table.readOptions()).build()) {
-      List<BlobFile> blobs = dataset.takeBlobs(rowAddresses, "payload");
+      List<BlobFile> blobs = dataset.takeBlobsByAddresses(rowAddresses, "payload");
       assertEquals(2, blobs.size());
       try (BlobFile firstBlob = blobs.get(0);
           BlobFile secondBlob = blobs.get(1)) {
         assertArrayEquals(new byte[] {1, 2}, firstBlob.read());
         assertArrayEquals(new byte[] {5, 6}, secondBlob.read());
       }
+    }
+  }
+
+  @Test
+  public void testUpdateBlobColumnWithMultiFragmentStableRowIds() throws Exception {
+    String srcTableName = "update_blob_srid_src";
+    String fullSrcTable = catalogName + ".default." + srcTableName;
+    spark.sql(
+        String.format(
+            "create table %s (id int, payload binary) using lance tblproperties "
+                + "('payload.lance.encoding'='blob', 'file_format_version'='2.2', "
+                + "'enable_stable_row_ids'='true')",
+            fullTable));
+    spark.sql(
+        String.format(
+            "create table %s (id int, payload binary) using lance tblproperties "
+                + "('payload.lance.encoding'='blob', 'file_format_version'='2.1', "
+                + "'enable_stable_row_ids'='true')",
+            fullSrcTable));
+    try {
+      // Separate inserts produce multiple fragments so id=2 has _rowid != _rowaddr in both tables.
+      spark.sql(String.format("insert into %s values (1, X'0102')", fullTable));
+      spark.sql(String.format("insert into %s values (2, X'0304')", fullTable));
+      spark.sql(String.format("insert into %s values (1, X'090A')", fullSrcTable));
+      spark.sql(String.format("insert into %s values (2, X'0506')", fullSrcTable));
+
+      assertTrue(
+          spark
+                  .sql(String.format("select count(*) from %s where _rowid != _rowaddr", fullTable))
+                  .first()
+                  .getLong(0)
+              > 0,
+          "expected multi-fragment stable-row-ID target to have _rowid != _rowaddr");
+      assertTrue(
+          spark
+                  .sql(
+                      String.format(
+                          "select count(*) from %s where _rowid != _rowaddr", fullSrcTable))
+                  .first()
+                  .getLong(0)
+              > 0,
+          "expected multi-fragment stable-row-ID source to have _rowid != _rowaddr");
+
+      spark.sql(
+          String.format(
+              "create temporary view update_srid_blob_source as "
+                  + "select t._rowaddr, t._fragid, s.payload "
+                  + "from %s t join %s s on t.id = s.id where t.id = 2",
+              fullTable, fullSrcTable));
+      spark.sql(
+          String.format(
+              "alter table %s update columns payload from update_srid_blob_source", fullTable));
+
+      List<Row> rows =
+          spark
+              .sql(String.format("select id, _rowaddr from %s order by id", fullTable))
+              .collectAsList();
+      assertEquals(2, rows.size());
+      assertEquals(1, rows.get(0).getInt(0));
+      assertEquals(2, rows.get(1).getInt(0));
+      List<Long> rowAddresses = Arrays.asList(rows.get(0).getLong(1), rows.get(1).getLong(1));
+      LanceDataset table =
+          (LanceDataset)
+              ((TableCatalog) spark.sessionState().catalogManager().catalog(catalogName))
+                  .loadTable(Identifier.of(new String[] {"default"}, tableName));
+      try (Dataset dataset = Utils.openDatasetBuilder(table.readOptions()).build()) {
+        List<BlobFile> blobs = dataset.takeBlobsByAddresses(rowAddresses, "payload");
+        assertEquals(2, blobs.size());
+        try (BlobFile firstBlob = blobs.get(0);
+            BlobFile secondBlob = blobs.get(1)) {
+          assertArrayEquals(new byte[] {1, 2}, firstBlob.read());
+          assertArrayEquals(new byte[] {5, 6}, secondBlob.read());
+        }
+      }
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + fullSrcTable);
     }
   }
 

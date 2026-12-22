@@ -421,7 +421,7 @@ abstract class BlobV1In22FilesFixtureTest {
     }
     val addresses = rows.map(row => Long.box(row.getLong(1))).toList.asJava
     withDataset(uri) { dataset =>
-      val blobs = dataset.takeBlobs(addresses, column).asScala
+      val blobs = dataset.takeBlobsByAddresses(addresses, column).asScala
       try {
         assertEquals(expected.size, blobs.size)
         blobs.zip(expected).foreach { case (blob, (id, data)) =>
