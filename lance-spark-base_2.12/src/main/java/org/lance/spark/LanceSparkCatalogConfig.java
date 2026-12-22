@@ -45,6 +45,14 @@ public class LanceSparkCatalogConfig {
   /** Known table option keys. */
   public static final String TABLE_OPT_ENABLE_STABLE_ROW_IDS = "enable_stable_row_ids";
 
+  /**
+   * System property used by tests and CI to default {@code enable_stable_row_ids} to {@code true}
+   * for newly created tables. Explicit catalog config, table properties, and write options always
+   * take precedence.
+   */
+  public static final String TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY =
+      "lance.spark.test.defaultStableRowIds";
+
   public static final String TABLE_OPT_FILE_FORMAT_VERSION = "file_format_version";
 
   /** Catalog option selecting the registered index cache backend by URI. */
@@ -152,13 +160,25 @@ public class LanceSparkCatalogConfig {
   }
 
   /**
+   * Returns the default value for {@code enable_stable_row_ids} when not explicitly configured.
+   * Always {@code false} unless {@link #TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY} is set to {@code
+   * true}.
+   */
+  public static boolean defaultEnableStableRowIds() {
+    return Boolean.getBoolean(TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY);
+  }
+
+  /**
    * Returns whether stable row IDs should be enabled, based on catalog-level table options.
    *
    * @return true if stable row IDs are enabled by default
    */
   public boolean isEnableStableRowIds() {
-    return "true"
-        .equalsIgnoreCase(tableOptions.getOrDefault(TABLE_OPT_ENABLE_STABLE_ROW_IDS, "false"));
+    String configured = tableOptions.get(TABLE_OPT_ENABLE_STABLE_ROW_IDS);
+    if (configured != null) {
+      return "true".equalsIgnoreCase(configured);
+    }
+    return defaultEnableStableRowIds();
   }
 
   /**
@@ -169,9 +189,11 @@ public class LanceSparkCatalogConfig {
    * @return true if stable row IDs are enabled
    */
   public boolean isEnableStableRowIds(Map<String, String> tableProperties) {
-    String override = tableProperties.get(TABLE_OPT_ENABLE_STABLE_ROW_IDS);
-    if (override != null) {
-      return "true".equalsIgnoreCase(override);
+    if (tableProperties != null) {
+      String override = tableProperties.get(TABLE_OPT_ENABLE_STABLE_ROW_IDS);
+      if (override != null) {
+        return "true".equalsIgnoreCase(override);
+      }
     }
     return isEnableStableRowIds();
   }

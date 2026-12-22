@@ -1125,7 +1125,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
     final StagedCommitOptions commitOptions =
         StagedCommitOptions.of(
                 merged,
-                catalogConfig.isEnableStableRowIds(properties),
+                catalogConfig.isEnableStableRowIds(userProperties),
                 fileFormatVersion,
                 namespace,
                 tableIdList,
@@ -1166,7 +1166,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
     final StagedCommitOptions commitOptions =
         StagedCommitOptions.pathBased(
                 catalogConfig.getStorageOptions(),
-                catalogConfig.isEnableStableRowIds(properties),
+                catalogConfig.isEnableStableRowIds(userProperties),
                 fileFormatVersion)
             .withTableProperties(userProperties);
     StagedCommit stagedCommit = StagedCommit.forNewTable(arrowSchema, datasetUri, commitOptions);
@@ -1213,7 +1213,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
     final StagedCommitOptions commitOptions =
         StagedCommitOptions.of(
                 merged,
-                catalogConfig.isEnableStableRowIds(properties),
+                catalogConfig.isEnableStableRowIds(userProperties),
                 spec.fileFormatVersion(),
                 namespace,
                 resolved.tableIdList,
@@ -1263,7 +1263,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
     final StagedCommitOptions commitOptions =
         StagedCommitOptions.pathBased(
                 catalogConfig.getStorageOptions(),
-                catalogConfig.isEnableStableRowIds(properties),
+                catalogConfig.isEnableStableRowIds(userProperties),
                 spec.fileFormatVersion())
             .withTableProperties(userProperties);
     StagedCommit stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
@@ -1353,7 +1353,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
       final StagedCommitOptions commitOptions =
           StagedCommitOptions.of(
                   merged,
-                  catalogConfig.isEnableStableRowIds(properties),
+                  catalogConfig.isEnableStableRowIds(userProperties),
                   spec.fileFormatVersion(),
                   namespace,
                   tableIdList,
@@ -1366,7 +1366,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
       final StagedCommitOptions commitOptions =
           StagedCommitOptions.of(
                   merged,
-                  catalogConfig.isEnableStableRowIds(properties),
+                  catalogConfig.isEnableStableRowIds(userProperties),
                   spec.fileFormatVersion(),
                   namespace,
                   tableIdList,
@@ -1414,7 +1414,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
       final StagedCommitOptions commitOptions =
           StagedCommitOptions.pathBased(
                   catalogConfig.getStorageOptions(),
-                  catalogConfig.isEnableStableRowIds(properties),
+                  catalogConfig.isEnableStableRowIds(userProperties),
                   spec.fileFormatVersion())
               .withTableProperties(userProperties);
       stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
@@ -1424,7 +1424,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
       final StagedCommitOptions commitOptions =
           StagedCommitOptions.pathBased(
                   catalogConfig.getStorageOptions(),
-                  catalogConfig.isEnableStableRowIds(properties),
+                  catalogConfig.isEnableStableRowIds(userProperties),
                   spec.fileFormatVersion())
               .withTableProperties(userProperties);
       stagedCommit = StagedCommit.forNewTable(arrowSchema, datasetUri, commitOptions);

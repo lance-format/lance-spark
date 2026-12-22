@@ -146,6 +146,7 @@
         <java11.release>11</java11.release>
         <java17.release>17</java17.release>
         <java.release>${java11.release}</java.release>
+        <lance.spark.test.defaultStableRowIds>false</lance.spark.test.defaultStableRowIds>
     </properties>
 
     <modules>
@@ -461,6 +462,9 @@
                                 -Djdk.reflect.useDirectMethodHandle=false
                                 -Dio.netty.tryReflectionSetAccessible=true
                             </argLine>
+                            <systemPropertyVariables>
+                                <lance.spark.test.defaultStableRowIds>${lance.spark.test.defaultStableRowIds}</lance.spark.test.defaultStableRowIds>
+                            </systemPropertyVariables>
                             <forkNode implementation="org.apache.maven.plugin.surefire.extensions.SurefireForkNodeFactory" />
                             <useSystemClassLoader>false</useSystemClassLoader>
                         </configuration>
@@ -514,6 +518,9 @@
                                 -Djdk.reflect.useDirectMethodHandle=false
                                 -Dio.netty.tryReflectionSetAccessible=true
                             </argLine>
+                            <systemPropertyVariables>
+                                <lance.spark.test.defaultStableRowIds>${lance.spark.test.defaultStableRowIds}</lance.spark.test.defaultStableRowIds>
+                            </systemPropertyVariables>
                             <forkNode implementation="org.apache.maven.plugin.surefire.extensions.SurefireForkNodeFactory" />
                             <useSystemClassLoader>false</useSystemClassLoader>
                         </configuration>

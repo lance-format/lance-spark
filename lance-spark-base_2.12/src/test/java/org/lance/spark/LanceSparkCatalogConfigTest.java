@@ -15,6 +15,7 @@ package org.lance.spark;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -104,12 +105,16 @@ public class LanceSparkCatalogConfigTest {
 
   @Test
   public void testEnableStableRowIdsDefaultsToFalse() {
-    Map<String, String> catalogOptions = new HashMap<>();
-    catalogOptions.put("storage.region", "us-west-2");
+    TestUtils.withDefaultStableRowIdsProperty(
+        null,
+        () -> {
+          Map<String, String> catalogOptions = new HashMap<>();
+          catalogOptions.put("storage.region", "us-west-2");
 
-    LanceSparkCatalogConfig config = LanceSparkCatalogConfig.from(catalogOptions);
+          LanceSparkCatalogConfig config = LanceSparkCatalogConfig.from(catalogOptions);
 
-    assertFalse(config.isEnableStableRowIds());
+          assertFalse(config.isEnableStableRowIds());
+        });
   }
 
   @Test
@@ -134,16 +139,20 @@ public class LanceSparkCatalogConfigTest {
 
   @Test
   public void testTablePropertiesOverrideCatalogDefault() {
-    // Catalog default is false
-    Map<String, String> catalogOptions = new HashMap<>();
-    LanceSparkCatalogConfig config = LanceSparkCatalogConfig.from(catalogOptions);
+    TestUtils.withDefaultStableRowIdsProperty(
+        null,
+        () -> {
+          // Catalog default is false
+          Map<String, String> catalogOptions = new HashMap<>();
+          LanceSparkCatalogConfig config = LanceSparkCatalogConfig.from(catalogOptions);
 
-    // TBLPROPERTIES overrides to true
-    Map<String, String> tableProperties = new HashMap<>();
-    tableProperties.put("enable_stable_row_ids", "true");
+          // TBLPROPERTIES overrides to true
+          Map<String, String> tableProperties = new HashMap<>();
+          tableProperties.put("enable_stable_row_ids", "true");
 
-    assertFalse(config.isEnableStableRowIds());
-    assertTrue(config.isEnableStableRowIds(tableProperties));
+          assertFalse(config.isEnableStableRowIds());
+          assertTrue(config.isEnableStableRowIds(tableProperties));
+        });
   }
 
   @Test
@@ -189,5 +198,42 @@ public class LanceSparkCatalogConfigTest {
     LanceSparkCatalogConfig config = LanceSparkCatalogConfig.from(catalogOptions);
 
     assertEquals("LEGACY", config.getFileFormatVersion());
+  }
+
+  @Test
+  public void testDefaultStableRowIdsTestPropertyEnablesDefault() {
+    TestUtils.withDefaultStableRowIdsProperty(
+        "true",
+        () -> {
+          LanceSparkCatalogConfig config = LanceSparkCatalogConfig.from(Collections.emptyMap());
+
+          assertTrue(config.isEnableStableRowIds());
+          assertTrue(config.isEnableStableRowIds(Collections.emptyMap()));
+        });
+  }
+
+  @Test
+  public void testExplicitCatalogAndTableOptionsOverrideTestDefaultStableRowIds() {
+    TestUtils.withDefaultStableRowIdsProperty(
+        "true",
+        () -> {
+          Map<String, String> disabledCatalog =
+              Collections.singletonMap("enable_stable_row_ids", "false");
+          LanceSparkCatalogConfig disabledConfig = LanceSparkCatalogConfig.from(disabledCatalog);
+          assertFalse(disabledConfig.isEnableStableRowIds());
+          assertFalse(disabledConfig.isEnableStableRowIds(Collections.emptyMap()));
+
+          // Explicit table property overrides explicit catalog false
+          Map<String, String> enabledTable =
+              Collections.singletonMap("enable_stable_row_ids", "true");
+          assertTrue(disabledConfig.isEnableStableRowIds(enabledTable));
+
+          // Explicit table property false overrides test default true
+          LanceSparkCatalogConfig defaultConfig =
+              LanceSparkCatalogConfig.from(Collections.emptyMap());
+          Map<String, String> disabledTable =
+              Collections.singletonMap("enable_stable_row_ids", "false");
+          assertFalse(defaultConfig.isEnableStableRowIds(disabledTable));
+        });
   }
 }
