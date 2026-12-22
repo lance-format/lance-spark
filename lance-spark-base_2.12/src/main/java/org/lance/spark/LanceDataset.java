@@ -54,6 +54,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 /** Lance Spark Dataset. */
@@ -221,6 +222,9 @@ public class LanceDataset
   /** In-memory sharding spec for newly staged tables before MemWAL metadata can be read. */
   private final ShardingSpec shardingSpec;
 
+  /** Cached manifest stable-row-ID flag keyed by effective read options. */
+  private final Map<LanceSparkReadOptions, Boolean> stableRowIdsCache = new ConcurrentHashMap<>();
+
   /**
    * Creates a Lance dataset.
    *
@@ -312,6 +316,28 @@ public class LanceDataset
 
   public String getFileFormatVersion() {
     return fileFormatVersion;
+  }
+
+  /**
+   * Returns whether this dataset (with any per-scan options such as version/branch/tag applied) has
+   * stable row IDs enabled in its manifest.
+   */
+  public boolean hasStableRowIds(CaseInsensitiveStringMap scanOptions) {
+    LanceSparkReadOptions effectiveOptions =
+        (scanOptions == null || scanOptions.isEmpty())
+            ? readOptions
+            : mergeScanOptions(scanOptions);
+    return stableRowIdsCache.computeIfAbsent(
+        effectiveOptions,
+        opts -> {
+          try (Dataset dataset =
+              Utils.openDatasetBuilder(opts)
+                  .initialStorageOptions(initialStorageOptions)
+                  .runtimeNamespace(namespaceImpl, namespaceProperties, readOptions.getTableId())
+                  .build()) {
+            return dataset.hasStableRowIds();
+          }
+        });
   }
 
   @Override
