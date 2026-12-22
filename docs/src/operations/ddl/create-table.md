@@ -86,7 +86,10 @@ Use `SHOW TBLPROPERTIES` to inspect saved properties and [ALTER TABLE](alter-tab
 to update or remove them. See [OPTIMIZE](optimize.md) for the compaction settings above.
 
 `REPLACE TABLE` and `CREATE OR REPLACE TABLE` update supplied properties and retain
-unspecified ones. Registering an existing dataset with `LOCATION` leaves its config unchanged.
+unspecified ones. `enable_stable_row_ids` is stored in the Lance manifest rather than table
+config: replacing an existing table preserves its manifest state and rejects a contradicting
+`enable_stable_row_ids` property. Registering an existing dataset with `LOCATION` leaves its
+config unchanged.
 
 CREATE, REPLACE, and ALTER SET do not persist `storage.*`, `transaction_properties`, or
 `transaction_properties.*`, including their `option.*` aliases.

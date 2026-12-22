@@ -20,6 +20,10 @@ import org.lance.spark.function.LancePhraseFunction;
 import org.lance.spark.utils.Utils;
 import org.lance.spark.utils.VectorUtils;
 
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
@@ -1159,11 +1163,146 @@ public abstract class SparkLanceNamespaceTestBase {
 
     List<Row> rows = spark.sql("SHOW TBLPROPERTIES " + fullName).collectAsList();
     // A fresh table has no user-set properties, but Lance may add internal
-    // config keys (e.g. lance.auto_cleanup.*).  Verify no user keys are present.
+    // config keys (e.g. lance.auto_cleanup.*) and reports manifest-backed enable_stable_row_ids.
+    Map<String, String> props = new HashMap<>();
     for (Row row : rows) {
+      String key = row.getString(0);
+      props.put(key, row.getString(1));
       assertTrue(
-          row.getString(0).startsWith("lance."),
-          "Unexpected non-internal property on fresh table: " + row.getString(0));
+          key.startsWith("lance.")
+              || LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equals(key),
+          "Unexpected non-internal property on fresh table: " + key);
+    }
+    assertEquals("false", props.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+  }
+
+  @Test
+  public void testShowTablePropertiesReportsManifestStableRowIds() throws Exception {
+    String tableName = generateTableName("show_srid");
+    String fullName = catalogName + ".default." + tableName;
+    Identifier ident = Identifier.of(new String[] {"default"}, tableName);
+
+    spark.sql(
+        "CREATE TABLE "
+            + fullName
+            + " (id BIGINT NOT NULL) TBLPROPERTIES ('enable_stable_row_ids' = 'true')");
+    assertEquals(
+        "true",
+        spark
+            .sql("SHOW TBLPROPERTIES " + fullName + " ('enable_stable_row_ids')")
+            .first()
+            .getString(1));
+
+    // Stale config contradicting the manifest must not override SHOW TBLPROPERTIES.
+    LanceDataset loaded = (LanceDataset) catalog.loadTable(ident);
+    try (org.lance.Dataset ds = Utils.openDatasetBuilder(loaded.readOptions()).build()) {
+      assertTrue(ds.hasStableRowIds());
+      assertFalse(
+          ds.getConfig().containsKey(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+      Map<String, String> stale = new HashMap<>(ds.getConfig());
+      stale.put(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "false");
+      ds.updateConfig(stale);
+    }
+    spark.sql("REFRESH TABLE " + fullName);
+    assertEquals(
+        "true",
+        spark
+            .sql("SHOW TBLPROPERTIES " + fullName + " ('enable_stable_row_ids')")
+            .first()
+            .getString(1));
+    assertEquals(
+        "true",
+        catalog
+            .loadTable(ident)
+            .properties()
+            .get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+
+    // Dataset created outside Spark with stable row IDs also reports true via SHOW TBLPROPERTIES.
+    String externalPath = tempDir.resolve(generateTableName("ext_srid") + ".lance").toString();
+    Schema arrowSchema =
+        new Schema(
+            Collections.singletonList(
+                new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null)));
+    org.lance.Dataset.write()
+        .allocator(LanceRuntime.allocator())
+        .uri(externalPath)
+        .schema(arrowSchema)
+        .enableStableRowIds(true)
+        .execute()
+        .close();
+    String extFullName = catalogName + ".`" + externalPath + "`";
+    assertEquals(
+        "true",
+        spark
+            .sql("SHOW TBLPROPERTIES " + extFullName + " ('enable_stable_row_ids')")
+            .first()
+            .getString(1));
+  }
+
+  @ParameterizedTest(name = "pathBased={0}, createOrReplace={1}, initialStable={2}")
+  @CsvSource({
+    "false, false, false",
+    "false, false, true",
+    "true, false, true",
+    "false, true, false",
+    "false, true, true",
+    "true, true, false"
+  })
+  public void testReplaceTableStableRowIdsValidation(
+      boolean pathBased, boolean createOrReplace, boolean initialStable) throws Exception {
+    String tableName = generateTableName("replace_srid");
+    String path = tempDir.resolve(tableName + ".lance").toString();
+    Identifier ident =
+        Identifier.of(
+            pathBased ? new String[0] : new String[] {"default"}, pathBased ? path : tableName);
+    String fullName = catalogName + (pathBased ? ".`" + path + "`" : ".default." + tableName);
+    String replaceKeyword = createOrReplace ? "CREATE OR REPLACE TABLE " : "REPLACE TABLE ";
+
+    spark.sql(
+        "CREATE TABLE "
+            + fullName
+            + " USING lance TBLPROPERTIES ('enable_stable_row_ids' = '"
+            + initialStable
+            + "') AS SELECT 1 AS id");
+
+    // Contradicting enable_stable_row_ids (true->false or false->true) must be rejected.
+    String contradicting = Boolean.toString(!initialStable);
+    UnsupportedOperationException ex =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                spark.sql(
+                    replaceKeyword
+                        + fullName
+                        + " USING lance TBLPROPERTIES ('enable_stable_row_ids' = '"
+                        + contradicting
+                        + "') AS SELECT 2 AS id"));
+    assertTrue(ex.getMessage().contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+    // Verify original data and manifest state were not mutated.
+    assertEquals(List.of(RowFactory.create(1)), spark.table(fullName).collectAsList());
+
+    // Matching enable_stable_row_ids succeeds and preserves manifest state.
+    spark.sql(
+        replaceKeyword
+            + fullName
+            + " USING lance TBLPROPERTIES ('enable_stable_row_ids' = '"
+            + initialStable
+            + "') AS SELECT 2 AS id");
+    assertEquals(List.of(RowFactory.create(2)), spark.table(fullName).collectAsList());
+
+    // Omitting enable_stable_row_ids preserves existing manifest state.
+    spark.sql(replaceKeyword + fullName + " USING lance AS SELECT 3 AS id");
+    assertEquals(List.of(RowFactory.create(3)), spark.table(fullName).collectAsList());
+    spark.sql("REFRESH TABLE " + fullName);
+    assertEquals(
+        Boolean.toString(initialStable),
+        spark
+            .sql("SHOW TBLPROPERTIES " + fullName + " ('enable_stable_row_ids')")
+            .first()
+            .getString(1));
+    LanceDataset loaded = (LanceDataset) catalog.loadTable(ident);
+    try (org.lance.Dataset ds = Utils.openDatasetBuilder(loaded.readOptions()).build()) {
+      assertEquals(initialStable, ds.hasStableRowIds());
     }
   }
 

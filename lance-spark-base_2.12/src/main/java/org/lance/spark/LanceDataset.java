@@ -404,6 +404,11 @@ public class LanceDataset
     // physical URI is invisible to DESCRIBE EXTENDED and to any tooling that relies on it.
     Map<String, String> props = new HashMap<>(tableProperties);
     props.put("location", readOptions.getDatasetUri());
+    if (stagedCommit != null) {
+      props.put(
+          LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS,
+          Boolean.toString(stagedCommit.isEnableStableRowIds()));
+    }
     // Schema dimensions take precedence over stored config.
     for (StructField field : sparkSchema.fields()) {
       if (VectorUtils.shouldBeFixedSizeList(field.dataType(), field.metadata())) {
@@ -471,12 +476,6 @@ public class LanceDataset
     if (!mergedOptions.containsKey(LanceSparkWriteOptions.CONFIG_FILE_FORMAT_VERSION)
         && fileFormatVersion != null) {
       writeOptionsBuilder.fallbackFileFormatVersion(sparkSchema, fileFormatVersion);
-    }
-    if (!mergedOptions.containsKey(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS)
-        && tableProperties.containsKey(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)) {
-      writeOptionsBuilder.enableStableRowIds(
-          Boolean.parseBoolean(
-              tableProperties.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)));
     }
     LanceSparkWriteOptions writeOptions = writeOptionsBuilder.build();
 

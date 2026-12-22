@@ -215,8 +215,7 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
         if (explicitFileFormatVersion != null) {
           commitBuilder.storageFormat(explicitFileFormatVersion);
         }
-        if (dataset.hasStableRowIds()
-            || Boolean.TRUE.equals(writeOptions.getEnableStableRowIds())) {
+        if (dataset.hasStableRowIds()) {
           commitBuilder.useStableRowIds(true);
         }
         if (managedVersioning) {

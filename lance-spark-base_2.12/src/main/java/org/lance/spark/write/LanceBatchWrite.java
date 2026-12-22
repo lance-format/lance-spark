@@ -131,6 +131,9 @@ public class LanceBatchWrite implements BatchWrite {
     // version for OCC and keep its unsigned integer columns unsigned.
     if (stagedCommit != null) {
       rejectVersionThatCannotStoreBlobV2(schema, writeOptions.getExplicitFileFormatVersion());
+      if (writeOptions.getEnableStableRowIds() != null) {
+        stagedCommit.validateEnableStableRowIds(writeOptions.getEnableStableRowIds());
+      }
       this.schema = schema;
       this.writeOptions = writeOptions;
     } else {
@@ -245,13 +248,8 @@ public class LanceBatchWrite implements BatchWrite {
         if (explicitFileFormatVersion != null) {
           commitBuilder.storageFormat(explicitFileFormatVersion);
         }
-        // When enableStableRowIds is null (user didn't pass the option),
-        // lance-core auto-inherits the flag from the existing manifest.
-        // Appending to a table with stable row IDs works without
-        // re-specifying the option.
-        if (enableStableRowIds != null) {
-          commitBuilder.useStableRowIds(enableStableRowIds);
-        }
+        // Existing tables always inherit enable_stable_row_ids from the Lance manifest in
+        // lance-core; do not override it from write options or table properties.
         if (managedVersioning) {
           LanceNamespace namespace =
               LanceRuntime.getOrCreateNamespace(namespaceImpl, namespaceProperties);

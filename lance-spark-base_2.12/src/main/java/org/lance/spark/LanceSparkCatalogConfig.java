@@ -169,9 +169,19 @@ public class LanceSparkCatalogConfig {
    * @return true if stable row IDs are enabled
    */
   public boolean isEnableStableRowIds(Map<String, String> tableProperties) {
-    String override = tableProperties.get(TABLE_OPT_ENABLE_STABLE_ROW_IDS);
-    if (override != null) {
-      return "true".equalsIgnoreCase(override);
+    if (tableProperties != null) {
+      String override = tableProperties.get(TABLE_OPT_ENABLE_STABLE_ROW_IDS);
+      if (override == null) {
+        for (Map.Entry<String, String> entry : tableProperties.entrySet()) {
+          if (TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(entry.getKey())) {
+            override = entry.getValue();
+            break;
+          }
+        }
+      }
+      if (override != null) {
+        return "true".equalsIgnoreCase(override);
+      }
     }
     return isEnableStableRowIds();
   }
