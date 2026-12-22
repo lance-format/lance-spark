@@ -53,7 +53,7 @@
 
     <properties>
         <lance-spark.version>0.9.1-beta.2</lance-spark.version>
-        <lance.version>16.0.0-rc.2</lance.version>
+        <lance.version>16.0.0-rc.3</lance.version>
         <lance-namespace.version>0.12.0</lance-namespace.version>
         <lance-namespace-impl.version>0.4.2</lance-namespace-impl.version>
 
