@@ -8,14 +8,19 @@ Azurite, MinIO, and optionally LanceDB Cloud) so that every test is
 automatically exercised against all available backends.
 """
 
+import http.client
+import json
 import os
 import socket
 import subprocess
+import threading
 import time
 import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from pyspark.sql import SparkSession
@@ -42,7 +47,7 @@ AZURITE_CONTAINER = "lance-test"
 
 
 @pytest.fixture(scope="session")
-def azurite():
+def azurite(tmp_path_factory):
     """Start Azurite blob service, create the test container, and yield config.
 
     This fixture is **not** autouse — it only runs when a test explicitly
@@ -53,6 +58,7 @@ def azurite():
             "azurite-blob",
             "--blobHost", "0.0.0.0",
             "--blobPort", str(AZURITE_BLOB_PORT),
+            "--location", str(tmp_path_factory.mktemp("azurite")),
             "--skipApiVersionCheck",
             "--silent",
         ],
@@ -100,6 +106,145 @@ def azurite():
     }
 
     _stop_process(proc)
+
+
+@pytest.fixture
+def rotating_azure_namespace(request, spark):
+    if spark._lance_backend != "azurite":
+        pytest.skip("credential rotation requires Azurite")
+
+    from azure.storage.blob import (
+        AccessPolicy, ContainerClient, ContainerSasPermissions, generate_container_sas,
+    )
+
+    az = request.getfixturevalue("azurite")
+    client = ContainerClient(
+        account_url=az["endpoint"],
+        container_name=az["container"],
+        credential=az["account_key"],
+    )
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    permissions = ContainerSasPermissions(read=True, write=True, delete=True, list=True)
+    policy_ids = [uuid.uuid4().hex, uuid.uuid4().hex]
+    policies = {
+        policy_id: AccessPolicy(permission=permissions, expiry=expiry)
+        for policy_id in policy_ids
+    }
+    client.set_container_access_policy(policies)
+    tokens = [
+        generate_container_sas(
+            az["account_name"], az["container"], account_key=az["account_key"],
+            policy_id=policy_id,
+        )
+        for policy_id in policy_ids
+    ]
+    expired_token = generate_container_sas(
+        az["account_name"], az["container"], account_key=az["account_key"],
+        permission=permissions, expiry=datetime.now(timezone.utc) - timedelta(days=1),
+    )
+    state = {
+        "generation": 0, "renewals": 0, "old_reads": 0, "new_writes": 0,
+        "location": None, "expired_token": expired_token, "retired_token": tokens[0],
+        "errors": [],
+    }
+    lock = threading.Lock()
+    upstream = urllib.parse.urlsplit(az["endpoint"])
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            if not urllib.parse.urlsplit(self.path).path.endswith("/describe"):
+                self.send_error(404)
+                return
+            with lock:
+                options = dict(state["storage_options"])
+                if request.get("vend_credentials"):
+                    state["renewals"] += 1
+                    options["sas_token"] = tokens[state["generation"]]
+                else:
+                    options["sas_token"] = expired_token
+            body = json.dumps({
+                "location": state["location"], "storage_options": options,
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def forward(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            headers = dict(self.headers)
+            headers["Host"] = upstream.netloc
+            connection = http.client.HTTPConnection(upstream.netloc, timeout=30)
+            try:
+                connection.request(self.command, self.path, body, headers)
+                response = connection.getresponse()
+                content = response.read()
+                if 200 <= response.status < 300:
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    signature = query.get("sig")
+                    old_signature = urllib.parse.parse_qs(tokens[0])["sig"]
+                    new_signature = urllib.parse.parse_qs(tokens[1])["sig"]
+                    if ".lance" in urllib.parse.urlsplit(self.path).path:
+                        with lock:
+                            if self.command == "GET" and signature == old_signature:
+                                state["old_reads"] += 1
+                                if state["generation"] == 0:
+                                    # Revoke after a real data read, not during dataset opening.
+                                    client.set_container_access_policy(
+                                        {policy_ids[1]: policies[policy_ids[1]]}
+                                    )
+                                    state["generation"] = 1
+                            if self.command == "PUT" and signature == new_signature:
+                                state["new_writes"] += 1
+                self.send_response(response.status)
+                for name, value in response.getheaders():
+                    if name.lower() not in ("connection", "transfer-encoding", "content-length"):
+                        self.send_header(name, value)
+                self.send_header(
+                    "Content-Length",
+                    response.getheader("Content-Length", "0")
+                    if self.command == "HEAD" else str(len(content)),
+                )
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(content)
+            except Exception as error:
+                state["errors"].append(type(error).__name__)
+                raise
+            finally:
+                connection.close()
+
+        do_GET = do_HEAD = do_PUT = do_DELETE = forward
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    state["uri"] = f"http://127.0.0.1:{server.server_port}"
+    state["storage_options"] = {
+        "account_name": az["account_name"],
+        "azure_storage_endpoint": state["uri"] + upstream.path,
+        "allow_http": "true",
+        "expires_at_millis": "0",
+        "refresh_offset_millis": "0",
+    }
+    state["blob_url"] = f"{state['uri']}{upstream.path}/{az['container']}"
+    thread.start()
+    try:
+        with urllib.request.urlopen(
+            state["blob_url"] + "?restype=container&comp=list&" + tokens[0], timeout=10,
+        ):
+            pass
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        client.set_container_access_policy({})
+        client.close()
 
 
 # ---------------------------------------------------------------------------
