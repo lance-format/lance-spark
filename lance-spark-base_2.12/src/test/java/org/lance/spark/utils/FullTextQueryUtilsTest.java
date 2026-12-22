@@ -60,8 +60,9 @@ public class FullTextQueryUtilsTest {
 
   @Test
   public void testMatchQueryRoundTripFuzzinessEmpty() {
-    // Optional.empty() = auto-fuzziness default
-    FullTextQuery q = FullTextQuery.match("hello", "col");
+    // Optional.empty() = automatic fuzziness
+    FullTextQuery q =
+        FullTextQuery.match("hello", "col", 1.0f, Optional.empty(), 50, Operator.OR, 0);
     MatchQuery mq = (MatchQuery) q;
     assertFalse(mq.getFuzziness().isPresent());
     FullTextQuery rt =
