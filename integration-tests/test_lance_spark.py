@@ -3366,6 +3366,9 @@ class TestDQLTimeTravel:
         assert len(result) == 1
         assert result[0].id == 1
 
+        if SPARK_VERSION >= Version("4.3"):
+            assert spark.read.table("default.test_table@v2").collect() == result
+
     def test_tag_as_of_excludes_data_inserted_after_tag_creation(self, spark):
         """Test that a tag remains on its snapshot after the main table advances."""
         spark.sql("""
