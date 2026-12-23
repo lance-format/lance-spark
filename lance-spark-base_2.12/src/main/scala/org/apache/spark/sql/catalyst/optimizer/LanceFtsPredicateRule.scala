@@ -195,7 +195,8 @@ class LanceFtsPredicateRule extends Rule[LogicalPlan] {
     val optionPairs = parseKeyValueOptions(optsStr, "lance_match", knownMatchOptionKeys)
 
     var boost: Float = 1.0f
-    var fuzziness: Option[Int] = None
+    // Omitted fuzziness means an exact match, as in Lance's own match() default.
+    var fuzziness: Int = 0
     var maxExpansions: Int = 50
     var operator: Operator = Operator.OR
     var prefixLength: Int = 0
@@ -203,7 +204,7 @@ class LanceFtsPredicateRule extends Rule[LogicalPlan] {
     for ((key, value) <- optionPairs) {
       key match {
         case "fuzziness" =>
-          fuzziness = Some(parseNonNegativeInt(value, "fuzziness"))
+          fuzziness = parseNonNegativeInt(value, "fuzziness")
         case "operator" =>
           operator = parseOperator(value, "lance_match")
         case "boost" =>
@@ -232,10 +233,7 @@ class LanceFtsPredicateRule extends Rule[LogicalPlan] {
       }
     }
 
-    val javaFuzziness: Optional[Integer] = fuzziness match {
-      case Some(fuzz) => Optional.of(fuzz.asInstanceOf[Integer])
-      case None => Optional.empty()
-    }
+    val javaFuzziness: Optional[Integer] = Optional.of(fuzziness)
 
     FullTextQuery.`match`(
       queryText,

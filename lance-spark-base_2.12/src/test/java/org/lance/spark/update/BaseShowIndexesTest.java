@@ -277,8 +277,13 @@ public abstract class BaseShowIndexesTest {
   public void testShowIndexesPreservesMissingLegacyIndexBehavior() throws Exception {
     copyLegacyDataset();
     Files.move(Path.of(tableDir, "_indices"), Path.of(tableDir, "_hidden_indices"));
-    List<Row> rows = spark.sql(String.format("show indexes from %s", fullTable)).collectAsList();
-    Assertions.assertTrue(rows.isEmpty());
+    // Lance 16 lists the index, so reading its statistics fails on the missing files.
+    Exception error =
+        Assertions.assertThrows(
+            Exception.class,
+            () -> spark.sql(String.format("show indexes from %s", fullTable)).collectAsList());
+    Assertions.assertTrue(error.toString().contains("Not found"), error.toString());
+    Assertions.assertTrue(error.toString().contains("index.idx"), error.toString());
   }
 
   private void copyLegacyDataset() throws Exception {

@@ -29,7 +29,7 @@ lance_match(column, query, 'key=value,...')
 
 | Key              | Type    | Default | Constraints      | Description                                                    |
 |------------------|---------|---------|------------------|----------------------------------------------------------------|
-| `fuzziness`      | Integer | not set (auto) | ≥ 0       | Edit distance for fuzzy matching. When omitted, the engine determines fuzziness by token length. |
+| `fuzziness`      | Integer | `0`     | ≥ 0              | Maximum edit distance for fuzzy matching. `0` matches terms exactly. |
 | `operator`       | String  | `OR`    | `AND` or `OR`    | Whether all terms must match (`AND`) or any term (`OR`).       |
 | `boost`          | Float   | `1.0`   | any number       | Scoring multiplier (affects ranking, not row selection).        |
 | `prefix_length`  | Integer | `0`     | ≥ 0              | Number of leading characters that must match exactly for fuzzy. |

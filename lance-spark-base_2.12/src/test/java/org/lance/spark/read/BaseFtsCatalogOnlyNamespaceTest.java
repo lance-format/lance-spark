@@ -153,6 +153,24 @@ public abstract class BaseFtsCatalogOnlyNamespaceTest {
   }
 
   @Test
+  public void lanceMatchWithoutFuzzinessMatchesExactly() {
+    // "hell" is one edit from "hello", so only fuzzy matching would return rows.
+    for (String call :
+        new String[] {"lance_match(body, 'hell')", "lance_match(body, 'hell', 'operator=OR')"}) {
+      List<Row> exact =
+          spark.sql(String.format("SELECT id FROM %s WHERE %s", fullTable, call)).collectAsList();
+      assertTrue(exact.isEmpty(), "Expected no exact matches for " + call + ", got " + exact);
+    }
+    List<Row> fuzzy =
+        spark
+            .sql(
+                String.format(
+                    "SELECT id FROM %s WHERE lance_match(body, 'hell', 'fuzziness=1')", fullTable))
+            .collectAsList();
+    assertEquals(15, fuzzy.size(), "Expected fuzziness=1 to match the 15 'hello' rows");
+  }
+
+  @Test
   public void lanceMatchPhraseFallsBackToLocalScan() {
     List<Row> rows =
         spark
