@@ -244,7 +244,7 @@ public class LancePositionDeltaOperation
 
   @Override
   public boolean representUpdateAsDeleteAndInsert() {
-    return command != Command.UPDATE;
+    return false;
   }
 
   Map<String, BlobSourceContext> blobSourceContexts() {

@@ -58,6 +58,7 @@ import org.roaringbitmap.RoaringBitmap;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.lang.reflect.Method;
@@ -71,6 +72,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -424,6 +427,128 @@ public class SparkPositionDeltaWriteTest {
       assertEquals(9, dataset.countRows());
       assertEquals(1, dataset.getFragments().get(0).metadata().getNumDeletions());
     }
+  }
+
+  @Test
+  public void mergeAndUpdateDoNotDecomposeIntoDeleteAndInsert() {
+    StructType schema = LanceArrowUtils.fromArrowSchema(ARROW_SCHEMA);
+    LanceSparkReadOptions readOptions =
+        LanceSparkReadOptions.builder().datasetUri("file:///unused").build();
+    for (RowLevelOperation.Command command :
+        Arrays.asList(RowLevelOperation.Command.UPDATE, RowLevelOperation.Command.MERGE)) {
+      LancePositionDeltaOperation operation =
+          new LancePositionDeltaOperation(
+              command,
+              schema,
+              readOptions,
+              Collections.emptyMap(),
+              null,
+              Collections.emptyMap(),
+              false,
+              null,
+              Collections.emptyMap());
+      assertFalse(
+          operation.representUpdateAsDeleteAndInsert(),
+          command + " must flow updates through DeltaWriter.update() to preserve stable row IDs");
+    }
+  }
+
+  @Test
+  public void deltaWriterThrowsOnStableRowIdCountMismatch() throws Exception {
+    LanceDataWriter emptyCommitWriter =
+        new LanceDataWriter(null, null, null) {
+          @Override
+          public void write(InternalRow record) {}
+
+          @Override
+          public WriterCommitMessage commit() {
+            return new LanceBatchWrite.TaskCommit(Collections.emptyList());
+          }
+
+          @Override
+          public void abort() {}
+
+          @Override
+          public void close() {}
+        };
+
+    SparkPositionDeltaWrite.LanceDeltaWriter writer =
+        new SparkPositionDeltaWrite.LanceDeltaWriter(
+            LanceSparkWriteOptions.from("file:///unused"),
+            () -> emptyCommitWriter,
+            Collections.emptyMap(),
+            true);
+    writer.update(
+        new GenericInternalRow(new Object[] {0}),
+        new GenericInternalRow(new Object[] {0L, 42L}),
+        new GenericInternalRow(new Object[] {1, 10}));
+
+    IllegalStateException error = assertThrows(IllegalStateException.class, writer::commit);
+    assertTrue(error.getMessage().contains("Row count mismatch"));
+  }
+
+  @Test
+  public void deltaWriterAbortAndCloseCleanUpBothWritersWhenFirstThrows() throws Exception {
+    AtomicBoolean insertAborted = new AtomicBoolean(false);
+    AtomicBoolean insertClosed = new AtomicBoolean(false);
+    AtomicInteger created = new AtomicInteger(0);
+
+    LanceDataWriter failingUpdateWriter =
+        new LanceDataWriter(null, null, null) {
+          @Override
+          public void write(InternalRow record) {}
+
+          @Override
+          public void abort() throws IOException {
+            throw new IOException("update abort failure");
+          }
+
+          @Override
+          public void close() throws IOException {
+            throw new IOException("update close failure");
+          }
+        };
+    LanceDataWriter trackingInsertWriter =
+        new LanceDataWriter(null, null, null) {
+          @Override
+          public void write(InternalRow record) {}
+
+          @Override
+          public void abort() throws IOException {
+            insertAborted.set(true);
+            throw new IOException("insert abort failure");
+          }
+
+          @Override
+          public void close() throws IOException {
+            insertClosed.set(true);
+            throw new IOException("insert close failure");
+          }
+        };
+
+    SparkPositionDeltaWrite.LanceDeltaWriter writer =
+        new SparkPositionDeltaWrite.LanceDeltaWriter(
+            LanceSparkWriteOptions.from("file:///unused"),
+            () -> created.getAndIncrement() == 0 ? failingUpdateWriter : trackingInsertWriter,
+            Collections.emptyMap(),
+            true);
+    writer.update(
+        new GenericInternalRow(new Object[] {0}),
+        new GenericInternalRow(new Object[] {0L, 1L}),
+        new GenericInternalRow(new Object[] {1, 10}));
+    writer.insert(new GenericInternalRow(new Object[] {2, 20}));
+
+    IOException abortError = assertThrows(IOException.class, writer::abort);
+    assertTrue(insertAborted.get(), "insertWriter.abort() must still run when updateWriter throws");
+    assertEquals("update abort failure", abortError.getMessage());
+    assertEquals(1, abortError.getSuppressed().length);
+    assertEquals("insert abort failure", abortError.getSuppressed()[0].getMessage());
+
+    IOException closeError = assertThrows(IOException.class, writer::close);
+    assertTrue(insertClosed.get(), "insertWriter.close() must still run when updateWriter throws");
+    assertEquals("update close failure", closeError.getMessage());
+    assertEquals(1, closeError.getSuppressed().length);
+    assertEquals("insert close failure", closeError.getSuppressed()[0].getMessage());
   }
 
   private String createDataset(TestInfo testInfo, boolean stableRowIds) throws Exception {
