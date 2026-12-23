@@ -145,6 +145,25 @@ and namespace-specific options:
 | `spark.sql.catalog.{name}.parent`           | String | ✗        | Parent prefix for multi-level namespaces. See [Note on Namespace Levels](#note-on-namespace-levels).                             |
 | `spark.sql.catalog.{name}.parent_delimiter` | String | ✗        | Delimiter for parent prefix (default: `.`). See [Note on Namespace Levels](#note-on-namespace-levels).                           |
 | `spark.sql.catalog.{name}.executor_credential_refresh` | Boolean | ✗ | Reconstruct namespace clients on executors for scans and [OPTIMIZE](operations/ddl/optimize.md#execution-and-storage-credentials), subject to the namespace implementation's worker policy. Default: `true`. |
+| `spark.sql.catalog.{name}.enable_stable_row_ids` | Boolean | ✗ | Enable [stable row IDs](stable-row-ids.md) and row version metadata columns by default for new tables created in this catalog. Default: `false`. |
+
+## Stable Row IDs
+
+Enable stable row IDs so logical `_rowid` values persist across `UPDATE`, `MERGE INTO`, and `OPTIMIZE` compaction, and to expose the `_row_created_at_version` and `_row_last_updated_at_version` metadata columns. This setting defaults to `false` and can be configured at three levels:
+
+| Scope | Configuration | Default | Description |
+|-------|---------------|---------|-------------|
+| Catalog default | `spark.sql.catalog.<catalog>.enable_stable_row_ids` | `false` | Default setting applied to new tables created in `<catalog>`. Overridden by table properties. |
+| Table property | `TBLPROPERTIES ('enable_stable_row_ids' = 'true')` | Catalog default | Enables stable row IDs when creating a table (`CREATE TABLE`, CTAS, or `writeTo(...).tableProperty(...)`) or migrates an existing table via `ALTER TABLE`. |
+| DataFrame write option | `.option("enable_stable_row_ids", "true")` | `false` | Enables stable row IDs when creating a new dataset via path-based DataFrame writes. |
+
+```sql
+CREATE TABLE lance.db.users (id BIGINT, name STRING)
+USING lance
+TBLPROPERTIES ('enable_stable_row_ids' = 'true');
+```
+
+See the [Stable Row IDs](stable-row-ids.md) guide for migration, row version columns, incremental reads, query pruning, and limitations.
 
 ## Distributed Search
 

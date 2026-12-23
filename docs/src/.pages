@@ -3,5 +3,6 @@ nav:
   - Install: install.md
   - Config: config.md
   - Performance: performance.md
+  - Stable Row IDs: stable-row-ids.md
   - Operations: operations
   - Vendors: vendors
