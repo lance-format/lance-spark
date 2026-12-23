@@ -17,9 +17,11 @@ import org.lance.memwal.ShardingSpec;
 import org.lance.spark.write.StagedCommit;
 
 import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException;
+import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.Table;
+import org.apache.spark.sql.connector.catalog.TableChange;
 import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.CaseInsensitiveStringMap;
@@ -57,6 +59,22 @@ public class LanceNamespaceSparkCatalog extends BaseLanceNamespaceSparkCatalog {
       logger.warn(CDF_UNSUPPORTED_WARNING);
     }
     return super.createTable(ident, schema, partitions, properties);
+  }
+
+  @Override
+  public Table alterTable(Identifier ident, TableChange... changes) throws NoSuchTableException {
+    for (TableChange change : changes) {
+      if (change instanceof TableChange.SetProperty) {
+        TableChange.SetProperty setProp = (TableChange.SetProperty) change;
+        if (LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(
+                stripOptionPrefix(setProp.property()))
+            && "true".equalsIgnoreCase(setProp.value())) {
+          logger.warn(CDF_UNSUPPORTED_WARNING);
+          break;
+        }
+      }
+    }
+    return super.alterTable(ident, changes);
   }
 
   @Override

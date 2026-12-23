@@ -830,19 +830,69 @@ public abstract class SparkLanceNamespaceTestBase {
   }
 
   @ParameterizedTest
-  @CsvSource({"enable_stable_row_ids", "option.enable_stable_row_ids"})
-  public void testAlterStableRowIdsPropertyRejected(String key) throws Exception {
-    String tableName = generateTableName("alter_stable_row_ids");
+  @CsvSource({"enable_stable_row_ids", "option.enable_stable_row_ids", "ENABLE_STABLE_ROW_IDS"})
+  public void testAlterEnableStableRowIds(String key) throws Exception {
+    String tableName = generateTableName("alter_enable_srid");
     String fullName = catalogName + ".default." + tableName;
 
     spark.sql("CREATE TABLE " + fullName + " (id BIGINT NOT NULL)");
+    spark.sql("INSERT INTO " + fullName + " VALUES (1), (2)");
 
     Identifier ident = Identifier.of(new String[] {"default"}, tableName);
-    UnsupportedOperationException ex =
+    LanceDataset before = (LanceDataset) catalog.loadTable(ident);
+    try (var dataset = Utils.openDatasetBuilder(before.readOptions()).build()) {
+      assertFalse(dataset.hasStableRowIds());
+    }
+
+    catalog.alterTable(
+        ident, TableChange.setProperty(key, "true"), TableChange.setProperty("team", "analytics"));
+
+    LanceDataset after = (LanceDataset) catalog.loadTable(ident);
+    long versionAfterMigration;
+    try (var dataset = Utils.openDatasetBuilder(after.readOptions()).build()) {
+      assertTrue(dataset.hasStableRowIds());
+      assertEquals("analytics", dataset.getConfig().get("team"));
+      assertFalse(
+          dataset.getConfig().keySet().stream()
+              .anyMatch(k -> k.equalsIgnoreCase("enable_stable_row_ids")),
+          "enable_stable_row_ids should not be persisted in dataset config");
+      versionAfterMigration = dataset.version();
+    }
+
+    // Re-running with 'true' is an idempotent no-op.
+    catalog.alterTable(ident, TableChange.setProperty(key, "TRUE"));
+    try (var dataset = Utils.openDatasetBuilder(after.readOptions()).build()) {
+      assertTrue(dataset.hasStableRowIds());
+      assertEquals(versionAfterMigration, dataset.version());
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"enable_stable_row_ids", "option.enable_stable_row_ids"})
+  public void testAlterDisableOrUnsetStableRowIdsRejected(String key) throws Exception {
+    String tableName = generateTableName("alter_reject_srid");
+    String fullName = catalogName + ".default." + tableName;
+
+    spark.sql("CREATE TABLE " + fullName + " (id BIGINT NOT NULL)");
+    Identifier ident = Identifier.of(new String[] {"default"}, tableName);
+
+    UnsupportedOperationException disableEx =
         assertThrows(
             UnsupportedOperationException.class,
-            () -> catalog.alterTable(ident, TableChange.setProperty(key, "true")));
-    assertTrue(ex.getMessage().contains("can only be set at table creation"));
+            () -> catalog.alterTable(ident, TableChange.setProperty(key, "false")));
+    assertTrue(disableEx.getMessage().contains("enable_stable_row_ids"));
+
+    UnsupportedOperationException unsetEx =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () -> catalog.alterTable(ident, TableChange.removeProperty(key)));
+    assertTrue(unsetEx.getMessage().contains("enable_stable_row_ids"));
+
+    IllegalArgumentException invalidEx =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> catalog.alterTable(ident, TableChange.setProperty(key, "yes")));
+    assertTrue(invalidEx.getMessage().contains("enable_stable_row_ids"));
   }
 
   @ParameterizedTest(name = "pathBased={0}")
