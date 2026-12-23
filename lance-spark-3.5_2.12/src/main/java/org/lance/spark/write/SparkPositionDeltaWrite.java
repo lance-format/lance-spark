@@ -15,11 +15,9 @@ package org.lance.spark.write;
 
 import org.lance.CommitBuilder;
 import org.lance.Dataset;
-import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.LockManager;
 import org.lance.Transaction;
-import org.lance.WriteParams;
 import org.lance.fragment.RowIdMeta;
 import org.lance.namespace.LanceNamespace;
 import org.lance.operation.Update;
@@ -29,15 +27,15 @@ import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkCatalogConfig;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.LanceSparkWriteOptions;
-import org.lance.spark.function.LanceFragmentIdWithDefaultFunction;
+import org.lance.spark.clustering.ClusteringSchemes;
+import org.lance.spark.clustering.TableContext;
+import org.lance.spark.clustering.WriteKind;
+import org.lance.spark.clustering.WriteLayout;
 import org.lance.spark.internal.ExecutorNamespace;
-import org.lance.spark.utils.BlobReferenceResolver;
 import org.lance.spark.utils.BlobSourceContext;
 import org.lance.spark.utils.Utils;
 
 import com.google.common.collect.ImmutableList;
-import org.apache.arrow.c.ArrowArrayStream;
-import org.apache.arrow.c.Data;
 import org.apache.spark.SparkConf;
 import org.apache.spark.SparkEnv;
 import org.apache.spark.sql.catalyst.InternalRow;
@@ -46,10 +44,7 @@ import org.apache.spark.sql.connector.distributions.Distributions;
 import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.Expressions;
 import org.apache.spark.sql.connector.expressions.NamedReference;
-import org.apache.spark.sql.connector.expressions.NullOrdering;
-import org.apache.spark.sql.connector.expressions.SortDirection;
 import org.apache.spark.sql.connector.expressions.SortOrder;
-import org.apache.spark.sql.connector.expressions.SortValue;
 import org.apache.spark.sql.connector.write.DeltaBatchWrite;
 import org.apache.spark.sql.connector.write.DeltaWrite;
 import org.apache.spark.sql.connector.write.DeltaWriter;
@@ -75,12 +70,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.FutureTask;
 import java.util.stream.Collectors;
 
 import static org.lance.spark.join.FragmentAwareJoinUtils.*;
@@ -115,6 +108,9 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
 
   private final boolean deleteOnly;
 
+  /** How the rows of an UPDATE or MERGE are laid out: by the table's scheme, else by address. */
+  private final WriteLayout layout;
+
   public SparkPositionDeltaWrite(
       StructType sparkSchema,
       LanceSparkWriteOptions writeOptions,
@@ -146,15 +142,6 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
       List<String> tableId,
       Map<String, BlobSourceContext> blobSourceContexts,
       boolean deleteOnly) {
-    try (Dataset ds = Utils.openDatasetBuilder(writeOptions).build()) {
-      this.sparkSchema = LanceArrowUtils.markUnsignedForWrite(sparkSchema, ds.getSchema());
-      this.writeOptions = writeOptions.withRef(LanceRef.ofMain(ds.version()));
-      this.hasStableRowIds = hasStableRowIds(ds, writeOptions);
-      LOG.debug(
-          "Resolved dataset ref for position delta write: {}, stableRowIds={}",
-          this.writeOptions.getRef(),
-          this.hasStableRowIds);
-    }
     this.initialStorageOptions = initialStorageOptions;
     this.namespaceImpl = namespaceImpl;
     this.namespaceProperties = namespaceProperties;
@@ -162,6 +149,34 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
     this.managedVersioning = managedVersioning;
     this.blobSourceContexts = blobSourceContexts;
     this.deleteOnly = deleteOnly;
+    try (Dataset ds = Utils.openDatasetBuilder(writeOptions).build()) {
+      this.sparkSchema = LanceArrowUtils.markUnsignedForWrite(sparkSchema, ds.getSchema());
+      this.writeOptions = writeOptions.withRef(LanceRef.ofMain(ds.version()));
+      this.hasStableRowIds = hasStableRowIds(ds, writeOptions);
+      // A DELETE writes no rows, so the table has no say in their layout.
+      this.layout =
+          deleteOnly ? WriteLayout.defaultFor(WriteKind.UPDATE_OR_MERGE) : tableLayout(ds);
+      LOG.debug(
+          "Resolved dataset ref for position delta write: {}, stableRowIds={}",
+          this.writeOptions.getRef(),
+          this.hasStableRowIds);
+    }
+  }
+
+  /** Called by the constructor once the fields it reads are set. */
+  private WriteLayout tableLayout(Dataset dataset) {
+    TableContext table =
+        TableContext.forWrite(
+            writeOptions,
+            initialStorageOptions,
+            namespaceImpl,
+            namespaceProperties,
+            managedVersioning);
+    WriteLayout tableLayout =
+        ClusteringSchemes.load(table, dataset)
+            .layoutForWrite(
+                sparkSchema, WriteKind.UPDATE_OR_MERGE, writeOptions.getStorageOptions());
+    return tableLayout != null ? tableLayout : WriteLayout.defaultFor(WriteKind.UPDATE_OR_MERGE);
   }
 
   @Override
@@ -175,18 +190,22 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
       // always come from the scan, so `_fragid` is never null here and needs no spreading function.
       return Distributions.clustered(new Expression[] {segmentId});
     }
-    // Avoid skew by spreading null segment_id rows across tasks.
-    Expression clusteredExpr =
-        Expressions.apply(LanceFragmentIdWithDefaultFunction.NAME, segmentId);
-    return Distributions.clustered(new Expression[] {clusteredExpr});
+    return layout.distribution();
   }
 
   @Override
   public SortOrder[] requiredOrdering() {
-    NamedReference segmentId = Expressions.column(LanceConstant.ROW_ADDRESS);
-    SortValue sortValue =
-        new SortValue(segmentId, SortDirection.ASCENDING, NullOrdering.NULLS_FIRST);
-    return new SortValue[] {sortValue};
+    return layout.ordering();
+  }
+
+  @Override
+  public boolean distributionStrictlyRequired() {
+    return layout.distributionStrictlyRequired();
+  }
+
+  @Override
+  public long advisoryPartitionSizeInBytes() {
+    return layout.advisoryPartitionSizeInBytes();
   }
 
   @Override
@@ -199,14 +218,20 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
     @Override
     public DeltaWriterFactory createBatchWriterFactory(PhysicalWriteInfo info) {
       return new PositionDeltaWriteFactory(
-          sparkSchema,
+          new LanceDataWriter.WriterFactory(
+              sparkSchema,
+              writeOptions,
+              initialStorageOptions,
+              namespaceImpl,
+              namespaceProperties,
+              tableId,
+              layout.keyFunction(),
+              blobSourceContexts),
           writeOptions,
           initialStorageOptions,
           namespaceImpl,
           namespaceProperties,
-          tableId,
           hasStableRowIds,
-          blobSourceContexts,
           deleteOnly);
     }
 
@@ -430,7 +455,9 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
   }
 
   private static class PositionDeltaWriteFactory implements DeltaWriterFactory {
-    private final StructType sparkSchema;
+    /** Writes the rows of an UPDATE or MERGE as new fragments. */
+    private final LanceDataWriter.WriterFactory dataWriters;
+
     private final LanceSparkWriteOptions writeOptions;
 
     /**
@@ -443,29 +470,23 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
     private final String namespaceImpl;
 
     private final Map<String, String> namespaceProperties;
-    private final List<String> tableId;
     private final boolean hasStableRowIds;
-    private final Map<String, BlobSourceContext> blobSourceContexts;
     private final boolean deleteOnly;
 
     PositionDeltaWriteFactory(
-        StructType sparkSchema,
+        LanceDataWriter.WriterFactory dataWriters,
         LanceSparkWriteOptions writeOptions,
         Map<String, String> initialStorageOptions,
         String namespaceImpl,
         Map<String, String> namespaceProperties,
-        List<String> tableId,
         boolean hasStableRowIds,
-        Map<String, BlobSourceContext> blobSourceContexts,
         boolean deleteOnly) {
-      this.sparkSchema = sparkSchema;
+      this.dataWriters = dataWriters;
       this.writeOptions = writeOptions;
       this.initialStorageOptions = initialStorageOptions;
       this.namespaceImpl = namespaceImpl;
       this.namespaceProperties = namespaceProperties;
-      this.tableId = tableId;
       this.hasStableRowIds = hasStableRowIds;
-      this.blobSourceContexts = blobSourceContexts;
       this.deleteOnly = deleteOnly;
     }
 
@@ -475,54 +496,9 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
         return new LanceDeleteWriter(
             writeOptions, initialStorageOptions, namespaceImpl, namespaceProperties);
       }
-      int batchSize = writeOptions.getBatchSize();
-      boolean useQueuedBuffer = writeOptions.isUseQueuedWriteBuffer();
-      boolean useLargeVarTypes = writeOptions.isUseLargeVarTypes();
-      long maxBatchBytes = writeOptions.getMaxBatchBytes();
-
-      LanceSparkWriteOptions fragmentWriteOptions =
-          writeOptions.toBuilder().enableStableRowIds(false).build();
-      WriteParams params = fragmentWriteOptions.toWriteParams(initialStorageOptions);
-
-      // One resolver per write task, closed via LanceDataWriter when the task finishes. Always
-      // created so copy tokens resolve even without captured contexts (falls back to open-by-URI).
-      BlobReferenceResolver blobResolver = new BlobReferenceResolver(blobSourceContexts);
-
-      // Select buffer type based on configuration
-      ArrowBatchWriteBuffer writeBuffer;
-      if (useQueuedBuffer) {
-        int queueDepth = writeOptions.getQueueDepth();
-        writeBuffer =
-            new QueuedArrowBatchWriteBuffer(
-                sparkSchema, batchSize, queueDepth, useLargeVarTypes, maxBatchBytes, blobResolver);
-      } else {
-        writeBuffer =
-            new SemaphoreArrowBatchWriteBuffer(
-                sparkSchema, batchSize, useLargeVarTypes, maxBatchBytes, blobResolver);
-      }
-
-      // Create fragment in background thread
-      Callable<List<FragmentMetadata>> fragmentCreator =
-          () -> {
-            try (ArrowArrayStream arrowStream =
-                ArrowArrayStream.allocateNew(LanceRuntime.allocator())) {
-              Data.exportArrayStream(LanceRuntime.allocator(), writeBuffer, arrowStream);
-              return Fragment.write()
-                  .datasetUri(writeOptions.getDatasetUri())
-                  .data(arrowStream)
-                  .writeParams(params)
-                  .execute();
-            }
-          };
-      FutureTask<List<FragmentMetadata>> fragmentCreationTask =
-          writeBuffer.createTrackedTask(fragmentCreator);
-      Thread fragmentCreationThread = new Thread(fragmentCreationTask);
-      fragmentCreationThread.start();
-
       return new LanceDeltaWriter(
           writeOptions,
-          new LanceDataWriter(
-              writeBuffer, fragmentCreationTask, fragmentCreationThread, null, null, blobResolver),
+          dataWriters.createWriter(partitionId, taskId),
           initialStorageOptions,
           hasStableRowIds);
     }

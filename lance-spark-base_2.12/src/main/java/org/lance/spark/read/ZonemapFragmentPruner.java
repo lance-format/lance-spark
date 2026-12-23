@@ -24,7 +24,6 @@ import org.apache.spark.sql.connector.expressions.filter.And;
 import org.apache.spark.sql.connector.expressions.filter.Not;
 import org.apache.spark.sql.connector.expressions.filter.Or;
 import org.apache.spark.sql.connector.expressions.filter.Predicate;
-import org.apache.spark.unsafe.types.UTF8String;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -244,7 +243,7 @@ public final class ZonemapFragmentPruner {
       return Optional.empty();
     }
     String column = columnName((NamedReference) children[0]);
-    Object value = normalizeLiteral(((Literal<?>) children[1]).value());
+    Object value = ZoneValues.fromSpark(((Literal<?>) children[1]).value());
 
     List<ZoneStats> stats = statsByColumn.get(column);
     if (stats == null || value == null) {
@@ -354,7 +353,7 @@ public final class ZonemapFragmentPruner {
       if (!(children[i] instanceof Literal)) {
         return Optional.empty();
       }
-      normalizedValues.add(normalizeLiteral(((Literal<?>) children[i]).value()));
+      normalizedValues.add(ZoneValues.fromSpark(((Literal<?>) children[i]).value()));
     }
 
     // Sort the values once so that each zone takes a binary search rather than a pass over all of
@@ -491,27 +490,6 @@ public final class ZonemapFragmentPruner {
   private static String columnName(NamedReference ref) {
     String[] names = ref.fieldNames();
     return names.length == 1 ? names[0] : String.join(".", names);
-  }
-
-  /**
-   * V2 {@link Literal} exposes values in Spark's internal representation, while Lance's JNI
-   * materializes {@code ZoneStats.min/max} with every integer width boxed as {@code Long} and every
-   * floating-point width as {@code Double}. Widen narrow Java boxed primitives (Byte / Short /
-   * Integer / Float) to match — otherwise an Integer literal against a Long zone bound would throw
-   * {@code ClassCastException} from {@code Comparable.compareTo}. Also normalizes {@code
-   * UTF8String} → {@code String} for the same reason.
-   */
-  private static Object normalizeLiteral(Object value) {
-    if (value instanceof UTF8String) {
-      return value.toString();
-    }
-    if (value instanceof Byte || value instanceof Short || value instanceof Integer) {
-      return ((Number) value).longValue();
-    }
-    if (value instanceof Float) {
-      return ((Float) value).doubleValue();
-    }
-    return value;
   }
 
   private enum ComparisonType {

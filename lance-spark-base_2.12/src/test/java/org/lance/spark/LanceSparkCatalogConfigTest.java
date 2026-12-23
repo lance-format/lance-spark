@@ -48,12 +48,15 @@ public class LanceSparkCatalogConfigTest {
     Map<String, String> catalogOptions = new HashMap<>();
     catalogOptions.put("file_format_version", "2.0");
     catalogOptions.put("enable_stable_row_ids", "true");
+    catalogOptions.put("clustering_scheme", "catalog.scheme");
     catalogOptions.put("storage.region", "us-west-2");
 
     LanceSparkCatalogConfig config = LanceSparkCatalogConfig.from(catalogOptions);
 
     assertFalse(config.getStorageOptions().containsKey("file_format_version"));
     assertFalse(config.getStorageOptions().containsKey("enable_stable_row_ids"));
+    assertFalse(config.getStorageOptions().containsKey("clustering_scheme"));
+    assertEquals("catalog.scheme", config.getClusteringScheme());
     assertEquals("2.0", config.getFileFormatVersion());
     assertTrue(config.isEnableStableRowIds());
   }
