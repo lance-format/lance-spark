@@ -113,6 +113,8 @@ public class LanceScanBuilder
   private Optional<List<ColumnOrdering>> topNSortOrders = Optional.empty();
   private Optional<Aggregation> pushedAggregation = Optional.empty();
   private Optional<String> countFilter = Optional.empty();
+  private boolean distributedFts = false;
+  private Optional<String> fullTextFilter = Optional.empty();
   private LanceLocalScan localScan = null;
   private LanceIndexedCountScan indexedCountScan = null;
 
@@ -397,7 +399,7 @@ public class LanceScanBuilder
       return new LanceScan(
           schema,
           resolvedReadOptions,
-          whereCondition,
+          FilterPushDown.andConditions(whereCondition, fullTextFilter),
           limit,
           offset,
           topNSortOrders,
@@ -619,9 +621,22 @@ public class LanceScanBuilder
     }
   }
 
+  /**
+   * Marks this scan as the full-text side of a distributed {@code HYBRID_SEARCH} plan. That plan
+   * has already decided to run in Spark, so the scan stays a per-fragment one and applies {@code
+   * filter} while scanning, even if the distributed-search flag is off at planning time.
+   */
+  public void useDistributedFts(String filter) {
+    if (readOptions.getFullTextQuery() == null) {
+      throw new IllegalArgumentException("Expected a full-text query");
+    }
+    distributedFts = true;
+    fullTextFilter = filter == null ? Optional.empty() : Optional.of(filter);
+  }
+
   boolean shouldNamespaceFtsScan() {
     LanceRef ref = readOptions.getRef();
-    if (ref != null && ref.isBranchOrTag()) {
+    if (distributedFts || (ref != null && ref.isBranchOrTag())) {
       return false;
     }
 

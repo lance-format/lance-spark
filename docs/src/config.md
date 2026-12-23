@@ -150,8 +150,8 @@ and namespace-specific options:
 
 Set `spark.sql.lance.search.distributed.enabled=true` to execute search with Spark tasks instead
 of through the namespace server's `queryTable` endpoint. The default is `false`. This flag applies
-to both `VECTOR_SEARCH` and full-text search (`lance_match`, `lance_match_phrase`,
-`lance_multi_match` and `SEARCH`). It is read from the active Spark session, so it can be set per
+to `VECTOR_SEARCH`, full-text search (`lance_match`, `lance_match_phrase`, `lance_multi_match` and
+`SEARCH`) and `HYBRID_SEARCH`. It is read from the active Spark session, so it can be set per
 query — toggle it with `SET spark.sql.lance.search.distributed.enabled=true` (or
 `spark.conf.set(...)`) between statements to choose the route for the next search.
 
@@ -159,6 +159,11 @@ Distributed search opens the Lance dataset from executors, so each executor must
 access to the backing object store. Storage credentials may come from the configured namespace;
 the `executor_credential_refresh` catalog option controls whether executors reconstruct the
 namespace client and refresh credentials when opening the dataset.
+
+For distributed `VECTOR_SEARCH` and `HYBRID_SEARCH`, a filtered search must say `prefilter=true`
+explicitly; omitting `prefilter` or setting it to `false` fails during planning rather than
+silently changing what the filter means. An empty filter (`filter => ''`) is equivalent to omitting
+`filter`, and an explicit `prefilter=false` is rejected even without a filter.
 
 ### VECTOR_SEARCH
 
@@ -168,9 +173,7 @@ each unindexed fragment. `bypass_vector_index=true` uses only flat-search tasks,
 
 A fragment-restricted scan can only prefilter, so a distributed plan cannot reproduce namespace
 execution's default `prefilter=false`, which applies the filter *after* the top k is chosen and
-therefore usually returns fewer rows. A filtered distributed search must say `prefilter=true`
-explicitly; omitting `prefilter` or setting it to `false` fails during planning rather than
-silently changing what the filter means.
+therefore usually returns fewer rows than prefiltering.
 
 `lower_bound` and `upper_bound` are not supported either, because lance-core's Java scanner cannot
 apply them yet. Disable `spark.sql.lance.search.distributed.enabled` to run any of these through
@@ -186,7 +189,13 @@ See the [FTS Cost Model](operations/dql/fts.md#cost-model).
 
 Because each task scores over the committed index segments it sees, enabling the flag can also
 change `_score` values and ranking on a query-capable namespace; see
-[Index coverage affects relevance scores](operations/dql/fts.md#index-coverage-affects-relevance-scores).
+[FTS relevance scores](operations/dql/fts.md#relevance-score-_score).
+
+### HYBRID_SEARCH
+
+With the flag enabled, both the vector and full-text searches run as Spark tasks. Neither requires
+`queryTable` support from the namespace. See
+[HYBRID_SEARCH execution](operations/dql/hybrid-search.md#execution).
 
 ## Cache Backends
 
