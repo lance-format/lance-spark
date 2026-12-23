@@ -281,6 +281,92 @@ public abstract class BaseSparkSearchTableFunctionTest {
   }
 
   @Test
+  public void testVectorSearchRejectsUnknownNamedArgument() {
+    assertVectorSearchFailure("bogus => 1", "Unknown VECTOR_SEARCH argument: bogus");
+  }
+
+  @Test
+  public void testVectorSearchRejectsDuplicateNamedArgument() {
+    assertVectorSearchFailure(
+        "num_results => 1, num_results => 2", "Duplicate VECTOR_SEARCH argument: num_results");
+  }
+
+  @Test
+  public void testVectorSearchRejectsConflictingResultAliases() {
+    assertVectorSearchFailure("num_results => 1, limit => 2", "mutually exclusive");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "num_results => 1.5",
+        "offset => 1.5",
+        "version => 1.5",
+        "num_results => 2147483648",
+        "version => 9223372036854775808"
+      })
+  public void testVectorSearchRejectsInvalidIntegerArguments(String argument) {
+    String name = argument.substring(0, argument.indexOf(' '));
+    assertVectorSearchFailure(argument, name + " must be an integer literal");
+  }
+
+  @Test
+  public void testVectorSearchRejectsResultOffsetOverflow() {
+    assertVectorSearchFailure(
+        "num_results => 2147483647, offset => 1", "num_results + offset overflows");
+  }
+
+  @Test
+  public void testHybridSearchRejectsResultOffsetOverflow() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String fullName = createHybridTable();
+
+    Exception exception =
+        assertThrows(
+            Exception.class,
+            () ->
+                spark
+                    .sql(
+                        "SELECT id FROM HYBRID_SEARCH(table => '"
+                            + fullName
+                            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), query => 'lance', "
+                            + "search_columns => array('body'), num_results => 2147483647, offset => 1)")
+                    .collectAsList());
+    assertTrue(getDeepMessage(exception).contains("num_results + offset overflows"));
+  }
+
+  @Test
+  public void testSearchRejectsConflictingQueryAliases() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    Exception exception =
+        assertThrows(
+            Exception.class,
+            () ->
+                spark
+                    .sql(
+                        "SELECT * FROM SEARCH(table => 'unused', query => 'lance', "
+                            + "search_query => 'spark', search_columns => array('body'))")
+                    .collectAsList());
+    assertTrue(getDeepMessage(exception).contains("mutually exclusive"));
+  }
+
+  @Test
+  public void testHybridSearchRejectsConflictingCandidateAliases() {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    Exception exception =
+        assertThrows(
+            Exception.class,
+            () ->
+                spark
+                    .sql(
+                        "SELECT * FROM HYBRID_SEARCH(table => 'unused', "
+                            + "query_vector => array(0.0, 0.0, 0.0, 0.0), query => 'lance', "
+                            + "candidates => 1, num_candidates => 2)")
+                    .collectAsList());
+    assertTrue(getDeepMessage(exception).contains("mutually exclusive"));
+  }
+
+  @Test
   public void testVectorSearchNamedArguments() {
     Assumptions.assumeTrue(supportsNamedArguments());
     String vectorTable = createVectorTable();
@@ -459,6 +545,25 @@ public abstract class BaseSparkSearchTableFunctionTest {
     assertTrue(searchRowId.getInt(0) == 1 || searchRowId.getInt(0) == 3);
     assertTrue(searchRowId.getFloat(1) > 0.0f);
     assertTrue(searchRowId.getLong(2) >= 0);
+  }
+
+  private void assertVectorSearchFailure(String arguments, String expectedMessage) {
+    Assumptions.assumeTrue(supportsNamedArguments());
+    String fullName = createVectorTable();
+    Exception exception =
+        assertThrows(
+            Exception.class,
+            () ->
+                spark
+                    .sql(
+                        "SELECT id FROM VECTOR_SEARCH(table => '"
+                            + fullName
+                            + "', query_vector => array(0.0, 0.0, 0.0, 0.0), "
+                            + arguments
+                            + ")")
+                    .collectAsList());
+    String message = getDeepMessage(exception);
+    assertTrue(message.contains(expectedMessage), message);
   }
 
   private String createVectorTable() {
