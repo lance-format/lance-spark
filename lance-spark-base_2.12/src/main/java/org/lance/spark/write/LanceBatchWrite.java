@@ -131,9 +131,6 @@ public class LanceBatchWrite implements BatchWrite {
     // version for OCC and keep its unsigned integer columns unsigned.
     if (stagedCommit != null) {
       rejectVersionThatCannotStoreBlobV2(schema, writeOptions.getExplicitFileFormatVersion());
-      if (writeOptions.getEnableStableRowIds() != null) {
-        stagedCommit.validateEnableStableRowIds(writeOptions.getEnableStableRowIds());
-      }
       this.schema = schema;
       this.writeOptions = writeOptions;
     } else {
@@ -203,17 +200,11 @@ public class LanceBatchWrite implements BatchWrite {
       return;
     }
 
-    // Boxed: null means unset (inherit in lance-core); see LanceSparkWriteOptions.
-    final Boolean enableStableRowIds = writeOptions.getEnableStableRowIds();
-
     if (stagedCommit != null) {
       // For staged tables, update the eagerly-created StagedCommit with fragments and schema.
       // commitStagedChanges() will perform the actual commit.
       stagedCommit.setFragments(fragments);
       stagedCommit.setSchema(arrowSchema);
-      if (enableStableRowIds != null) {
-        stagedCommit.setEnableStableRowIds(enableStableRowIds);
-      }
       String explicitFileFormatVersion = writeOptions.getExplicitFileFormatVersion();
       if (explicitFileFormatVersion != null) {
         stagedCommit.setFileFormatVersion(explicitFileFormatVersion);
@@ -315,7 +306,6 @@ public class LanceBatchWrite implements BatchWrite {
         writeOptions.toBuilder()
             .writeMode(
                 isOverwrite() ? WriteParams.WriteMode.OVERWRITE : WriteParams.WriteMode.APPEND)
-            .enableStableRowIds(false)
             .fileFormatVersion(effectiveFileFormatVersion())
             .build();
     return new FragmentWriteSpec(fragmentWriteOptions, initialStorageOptions);

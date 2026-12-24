@@ -315,8 +315,10 @@ These options control how data is written to Lance datasets. They can be set usi
 | `use_queued_write_buffer`| Boolean | `false`  | Use pipelined write buffer for improved throughput.                                  |
 | `queue_depth`            | Integer | `8`      | Queue depth for pipelined writes (only used when `use_queued_write_buffer=true`).    |
 | `use_large_var_types`    | Boolean | `false`  | Use 64-bit offset vectors for all string/binary columns to avoid 2GB batch limit. See [Large Var Types](#large-var-types).   |
-| `enable_stable_row_ids`  | Boolean | -        | Enable stable row IDs when creating a new table. Existing tables always inherit the value from the Lance dataset manifest. |
 | `blob_pack_file_size_threshold` | Long | `1073741824` (1 GiB) | Maximum size in bytes for blob v2 pack (`.blob`) sidecar files. When a pack file reaches this size, a new one is started. |
+
+!!! note "Stable Row IDs"
+    Prefer setting `enable_stable_row_ids` as a table property (`TBLPROPERTIES ('enable_stable_row_ids' = 'true')`, `df.writeTo(...).tableProperty("enable_stable_row_ids", "true").create()`, or catalog default `spark.sql.catalog.<name>.enable_stable_row_ids`). For V1 path writes (`df.write.format("lance").option("enable_stable_row_ids", "true").save(path)`), passing `.option("enable_stable_row_ids", "true")` when creating a new table is also supported. Existing tables always inherit the setting from the Lance manifest and reject contradicting values.
 
 ### Example: Controlling File Size
 

@@ -1307,6 +1307,83 @@ public abstract class SparkLanceNamespaceTestBase {
   }
 
   @Test
+  public void testDataFrameStableRowIdsTablePropertyAndWriteOptionValidation() throws Exception {
+    Dataset<Row> df = spark.sql("SELECT 1 AS id");
+
+    // 1. V2 writeTo().tableProperty(...) works for both catalog tables and path identifiers.
+    for (boolean pathBased : new boolean[] {false, true}) {
+      String tableName = generateTableName("df_srid_prop");
+      String path = tempDir.resolve(tableName + ".lance").toString();
+      Identifier ident =
+          Identifier.of(
+              pathBased ? new String[0] : new String[] {"default"}, pathBased ? path : tableName);
+      String fullName = catalogName + (pathBased ? ".`" + path + "`" : ".default." + tableName);
+
+      df.writeTo(fullName)
+          .using("lance")
+          .tableProperty(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "true")
+          .create();
+
+      LanceDataset loaded = (LanceDataset) catalog.loadTable(ident);
+      try (org.lance.Dataset ds = Utils.openDatasetBuilder(loaded.readOptions()).build()) {
+        assertTrue(ds.hasStableRowIds());
+      }
+      assertEquals(
+          "true",
+          spark
+              .sql("SHOW TBLPROPERTIES " + fullName + " ('enable_stable_row_ids')")
+              .first()
+              .getString(1));
+    }
+
+    // 2. V1 path write (df.write.format("lance").option("enable_stable_row_ids", "true").save)
+    // enables stable row IDs on new tables without storing the flag on LanceSparkWriteOptions.
+    String v1Path = tempDir.resolve(generateTableName("df_v1_srid") + ".lance").toString();
+    df.write()
+        .format("lance")
+        .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "true")
+        .save(v1Path);
+    try (org.lance.Dataset ds =
+        Utils.openDatasetBuilder(LanceSparkReadOptions.from(v1Path)).build()) {
+      assertTrue(ds.hasStableRowIds());
+    }
+
+    // 3. V2 writeTo().option("enable_stable_row_ids", "true").replace() on an existing non-stable
+    // table fails fast with UnsupportedOperationException.
+    String existingTable = catalogName + ".default." + generateTableName("df_append_srid");
+    spark.sql(
+        "CREATE TABLE "
+            + existingTable
+            + " USING lance TBLPROPERTIES ('enable_stable_row_ids' = 'false') AS SELECT 1 AS id");
+    UnsupportedOperationException badReplace =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                df.writeTo(existingTable)
+                    .using("lance")
+                    .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "true")
+                    .replace());
+    assertTrue(
+        badReplace.getMessage().contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+
+    // 4. Appending to an existing non-stable table with contradicting enable_stable_row_ids fails
+    // fast, while a matching option succeeds.
+    UnsupportedOperationException badAppend =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                df.writeTo(existingTable)
+                    .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "true")
+                    .append());
+    assertTrue(
+        badAppend.getMessage().contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+    df.writeTo(existingTable)
+        .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "false")
+        .append();
+    assertEquals(2L, spark.table(existingTable).count());
+  }
+
+  @Test
   public void testShowTableProperties() throws Exception {
     String tableName = generateTableName("show_props");
     String fullName = catalogName + ".default." + tableName;

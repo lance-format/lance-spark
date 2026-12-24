@@ -479,9 +479,7 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
       boolean useLargeVarTypes = writeOptions.isUseLargeVarTypes();
       long maxBatchBytes = writeOptions.getMaxBatchBytes();
 
-      LanceSparkWriteOptions fragmentWriteOptions =
-          writeOptions.toBuilder().enableStableRowIds(false).build();
-      WriteParams params = fragmentWriteOptions.toWriteParams(initialStorageOptions);
+      WriteParams params = writeOptions.toWriteParams(initialStorageOptions);
 
       // One resolver per write task, closed via LanceDataWriter when the task finishes. Always
       // created so copy tokens resolve even without captured contexts (falls back to open-by-URI).

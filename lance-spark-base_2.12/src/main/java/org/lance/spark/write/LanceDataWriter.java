@@ -300,9 +300,7 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
       boolean useLargeVarTypes = writeOptions.isUseLargeVarTypes();
       long maxBatchBytes = writeOptions.getMaxBatchBytes();
 
-      LanceSparkWriteOptions fragmentWriteOptions =
-          writeOptions.toBuilder().enableStableRowIds(false).build();
-      WriteParams params = fragmentWriteOptions.toWriteParams(initialStorageOptions);
+      WriteParams params = writeOptions.toWriteParams(initialStorageOptions);
 
       ArrowBatchWriteBuffer writeBuffer;
       if (useQueuedBuffer) {

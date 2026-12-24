@@ -130,6 +130,15 @@ public class StagedCommit {
     return enableStableRowIds;
   }
 
+  public boolean isNewTable() {
+    return isNewTable;
+  }
+
+  public void setEnableStableRowIds(boolean enableStableRowIds) {
+    validateEnableStableRowIds(enableStableRowIds);
+    this.enableStableRowIds = enableStableRowIds;
+  }
+
   public void validateEnableStableRowIds(boolean requested) {
     if (!isNewTable && this.enableStableRowIds != requested) {
       throw new UnsupportedOperationException(
@@ -143,11 +152,6 @@ public class StagedCommit {
               + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
               + " is immutable on existing tables.");
     }
-  }
-
-  public void setEnableStableRowIds(boolean enableStableRowIds) {
-    validateEnableStableRowIds(enableStableRowIds);
-    this.enableStableRowIds = enableStableRowIds;
   }
 
   public void setFileFormatVersion(String fileFormatVersion) {

@@ -120,29 +120,4 @@ public class PositionDeltaWriteOptionsTest {
 
     Assertions.assertEquals("2.0", options.getFileFormatVersion());
   }
-
-  @Test
-  public void testTablePropertiesDoNotSetEnableStableRowIds() {
-    Map<String, String> tableProperties =
-        Collections.singletonMap(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS, "true");
-
-    LanceSparkWriteOptions options =
-        newBuilder(Collections.emptyMap(), Collections.emptyMap(), null, tableProperties)
-            .getWriteOptions();
-
-    Assertions.assertNull(options.getEnableStableRowIds());
-  }
-
-  @Test
-  public void testWriteOptionSetsEnableStableRowIdsIndependentlyOfTableProperties() {
-    Map<String, String> writeOptions =
-        Collections.singletonMap(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS, "false");
-    Map<String, String> tableProperties =
-        Collections.singletonMap(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS, "true");
-
-    LanceSparkWriteOptions options =
-        newBuilder(Collections.emptyMap(), writeOptions, null, tableProperties).getWriteOptions();
-
-    Assertions.assertEquals(Boolean.FALSE, options.getEnableStableRowIds());
-  }
 }

@@ -269,5 +269,14 @@ public class StagedCommitTest {
     } finally {
       commit.abort();
     }
+
+    StagedCommit newTableCommit =
+        StagedCommit.forNewTable(
+            ARROW_SCHEMA,
+            "unused://uri",
+            StagedCommitOptions.pathBased(Collections.emptyMap(), false, null));
+    assertTrue(newTableCommit.isNewTable());
+    assertDoesNotThrow(() -> newTableCommit.setEnableStableRowIds(true));
+    assertTrue(newTableCommit.isEnableStableRowIds());
   }
 }

@@ -63,7 +63,6 @@ public class LanceSparkWriteOptions implements Serializable {
   public static final String CONFIG_USE_QUEUED_WRITE_BUFFER = "use_queued_write_buffer";
   public static final String CONFIG_QUEUE_DEPTH = "queue_depth";
   public static final String CONFIG_BATCH_SIZE = "batch_size";
-  public static final String CONFIG_ENABLE_STABLE_ROW_IDS = "enable_stable_row_ids";
   public static final String CONFIG_USE_LARGE_VAR_TYPES = "use_large_var_types";
   public static final String CONFIG_MAX_BATCH_BYTES = "max_batch_bytes";
   public static final String CONFIG_BLOB_PACK_FILE_SIZE_THRESHOLD = "blob_pack_file_size_threshold";
@@ -88,9 +87,6 @@ public class LanceSparkWriteOptions implements Serializable {
   private final boolean useQueuedWriteBuffer;
   private final int queueDepth;
   private final int batchSize;
-  // Boxed so we can represent "unset" (null): when null, callers omit the flag and lance-core
-  // inherits from the manifest (e.g. append without re-specifying). Staged commit uses primitives.
-  private final Boolean enableStableRowIds;
   private final boolean useLargeVarTypes;
   private final long maxBatchBytes;
   // Boxed: null means "unset" so lance-core uses its own default (1 GiB as of 6.0.0-beta.1).
@@ -125,7 +121,6 @@ public class LanceSparkWriteOptions implements Serializable {
     this.useQueuedWriteBuffer = builder.useQueuedWriteBuffer;
     this.queueDepth = builder.queueDepth;
     this.batchSize = builder.batchSize;
-    this.enableStableRowIds = builder.enableStableRowIds;
     this.useLargeVarTypes = builder.useLargeVarTypes;
     this.maxBatchBytes = builder.maxBatchBytes;
     this.blobPackFileSizeThreshold = builder.blobPackFileSizeThreshold;
@@ -214,11 +209,6 @@ public class LanceSparkWriteOptions implements Serializable {
     return batchSize;
   }
 
-  /** Nullable when the write option was not specified (see field comment above). */
-  public Boolean getEnableStableRowIds() {
-    return enableStableRowIds;
-  }
-
   public boolean isUseLargeVarTypes() {
     return useLargeVarTypes;
   }
@@ -278,7 +268,6 @@ public class LanceSparkWriteOptions implements Serializable {
         .queueDepth(queueDepth)
         .batchSize(batchSize)
         .maxBatchBytes(maxBatchBytes)
-        .enableStableRowIds(enableStableRowIds)
         .useLargeVarTypes(useLargeVarTypes)
         .blobPackFileSizeThreshold(blobPackFileSizeThreshold)
         .storageOptions(storageOptions)
@@ -369,9 +358,9 @@ public class LanceSparkWriteOptions implements Serializable {
     if (dataStorageVersion != null) {
       builder.withDataStorageVersion(dataStorageVersion);
     }
-    if (enableStableRowIds != null) {
-      builder.withEnableStableRowIds(enableStableRowIds);
-    }
+    // Standalone fragment writers never assign stable row IDs; CommitBuilder assigns them at commit
+    // time based on the Lance manifest (or StagedCommit for newly created tables).
+    builder.withEnableStableRowIds(false);
     if (blobPackFileSizeThreshold != null) {
       builder.withBlobPackFileSizeThreshold(blobPackFileSizeThreshold);
     }
@@ -399,7 +388,6 @@ public class LanceSparkWriteOptions implements Serializable {
         && Objects.equals(maxBytesPerFile, that.maxBytesPerFile)
         && Objects.equals(fileFormatVersion, that.fileFormatVersion)
         && Objects.equals(fallbackFileFormatVersion, that.fallbackFileFormatVersion)
-        && Objects.equals(enableStableRowIds, that.enableStableRowIds)
         && Objects.equals(blobPackFileSizeThreshold, that.blobPackFileSizeThreshold)
         && Objects.equals(storageOptions, that.storageOptions)
         && Objects.equals(getTransactionProperties(), that.getTransactionProperties())
@@ -423,7 +411,6 @@ public class LanceSparkWriteOptions implements Serializable {
         useQueuedWriteBuffer,
         queueDepth,
         batchSize,
-        enableStableRowIds,
         useLargeVarTypes,
         maxBatchBytes,
         blobPackFileSizeThreshold,
@@ -448,7 +435,6 @@ public class LanceSparkWriteOptions implements Serializable {
     private boolean useQueuedWriteBuffer = DEFAULT_USE_QUEUED_WRITE_BUFFER;
     private int queueDepth = DEFAULT_QUEUE_DEPTH;
     private int batchSize = DEFAULT_BATCH_SIZE;
-    private Boolean enableStableRowIds;
     private boolean useLargeVarTypes = DEFAULT_USE_LARGE_VAR_TYPES;
     private long maxBatchBytes = DEFAULT_MAX_BATCH_BYTES;
     private Long blobPackFileSizeThreshold;
@@ -526,11 +512,6 @@ public class LanceSparkWriteOptions implements Serializable {
 
     public Builder batchSize(int batchSize) {
       this.batchSize = batchSize;
-      return this;
-    }
-
-    public Builder enableStableRowIds(Boolean enableStableRowIds) {
-      this.enableStableRowIds = enableStableRowIds;
       return this;
     }
 
@@ -632,9 +613,6 @@ public class LanceSparkWriteOptions implements Serializable {
         int parsedBatchSize = Integer.parseInt(options.get(CONFIG_BATCH_SIZE));
         Preconditions.checkArgument(parsedBatchSize > 0, "batch_size must be positive");
         this.batchSize = parsedBatchSize;
-      }
-      if (options.containsKey(CONFIG_ENABLE_STABLE_ROW_IDS)) {
-        this.enableStableRowIds = Boolean.parseBoolean(options.get(CONFIG_ENABLE_STABLE_ROW_IDS));
       }
       if (options.containsKey(CONFIG_USE_LARGE_VAR_TYPES)) {
         this.useLargeVarTypes = Boolean.parseBoolean(options.get(CONFIG_USE_LARGE_VAR_TYPES));
