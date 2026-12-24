@@ -162,6 +162,13 @@ public class LanceScan
   private final boolean rowIdIsRowAddress;
 
   /**
+   * Returns true when {@code _rowid} equals {@code _rowaddr} (i.e. stable row IDs are disabled).
+   */
+  public boolean isRowIdRowAddress() {
+    return rowIdIsRowAddress;
+  }
+
+  /**
    * Largest stored value of each runtime filter column that Lance stores unsigned. Spark reads
    * these columns as a wider signed type, so a join key can be negative or above this value. Such a
    * key matches no row, and Lance rejects it as a literal for the column.

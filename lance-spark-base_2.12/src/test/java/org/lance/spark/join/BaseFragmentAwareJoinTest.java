@@ -17,32 +17,35 @@ import org.lance.spark.LanceDataSource;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.TestUtils;
 
-import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Integration tests for fragment-aware join optimization.
  *
- * <p>Target join condition: A.origin_row_id = B._rowid
+ * <p>The optimization applies when the fragment ID can be extracted from both join keys: always for
+ * {@code _rowaddr}, but for {@code _rowid} only when the table does not have stable row IDs.
  *
- * <p>Two scenarios:
- *
- * <ol>
- *   <li>Non-stable rowid (default): _rowid = _rowaddr, fragment ID extracted via rowid >>> 32
- *   <li>Stable rowid: Requires RowIdIndex lookup (TODO: not yet implemented)
- * </ol>
+ * <p>The {@code base} and {@code stable} views hold the same rows ({@code x} = 0..3) without and
+ * with stable row IDs. In {@code base}, rows 0 and 1 are in fragment 0 and rows 2 and 3 are in
+ * fragment 1, so {@code _rowid} equals {@code x} only for the first two rows. In {@code stable},
+ * {@code _rowid} equals {@code x} for every row.
  */
 public abstract class BaseFragmentAwareJoinTest {
   private static SparkSession spark;
-  private static String dbPath;
+
+  @TempDir static Path tempDir;
 
   @BeforeAll
   static void setup() {
@@ -54,7 +57,10 @@ public abstract class BaseFragmentAwareJoinTest {
             .config(
                 "spark.sql.extensions", "org.lance.spark.extensions.LanceSparkSessionExtensions")
             .getOrCreate();
-    dbPath = TestUtils.TestTable1Config.dbPath;
+    String stableUri = tempDir.resolve("stable.lance").toString();
+    TestUtils.TestTable1Config.writeWithStableRowIds(spark, stableUri);
+    createView("base", TestUtils.TestTable1Config.datasetUri);
+    createView("stable", stableUri);
   }
 
   @AfterAll
@@ -64,295 +70,89 @@ public abstract class BaseFragmentAwareJoinTest {
     }
   }
 
-  /**
-   * Test join on _rowid column.
-   *
-   * <p>Join condition: A.origin_row_id = B._rowid
-   *
-   * <p>For non-stable rowid datasets, _rowid = _rowaddr, so fragment ID can be extracted directly.
-   */
-  @Test
-  public void testJoinOnRowId() {
-    // Load the Lance table
-    Dataset<Row> lanceTable =
-        spark
-            .read()
-            .format(LanceDataSource.name)
-            .option(
-                LanceSparkReadOptions.CONFIG_DATASET_URI,
-                TestUtils.getDatasetUri(dbPath, TestUtils.TestTable1Config.datasetName))
-            .load();
-
-    // Create a reference table with origin_row_id column that stores _rowid values
-    // This simulates the use case: A.origin_row_id = B._rowid
-    lanceTable.selectExpr("x", "y", "_rowid").createOrReplaceTempView("lance_b");
-
-    // Create table A with a reference column (origin_row_id = B._rowid)
-    Dataset<Row> tableA =
-        lanceTable.selectExpr("x as orig_x", "y as orig_y", "_rowid as origin_row_id");
-    tableA.createOrReplaceTempView("table_a");
-
-    // Perform join: A.origin_row_id = B._rowid
-    Dataset<Row> joined =
-        spark.sql(
-            "SELECT a.orig_x, a.orig_y, b.x, b.y "
-                + "FROM table_a a "
-                + "JOIN lance_b b ON a.origin_row_id = b._rowid");
-
-    // Verify that optimizer is applied (for non-stable rowid)
-    String queryPlan = joined.queryExecution().optimizedPlan().toString();
-    System.out.println("=== Optimized Plan for origin_row_id = _rowid join ===");
-    System.out.println(queryPlan);
-
-    assertTrue(
-        queryPlan.contains("RepartitionByExpression") || queryPlan.contains("_lance_frag_id"),
-        "Query plan should contain RepartitionByExpression or fragment ID column. Plan: "
-            + queryPlan);
-
-    // Verify results
-    List<Row> results = joined.collectAsList();
-    assertFalse(results.isEmpty(), "Join should return results");
-
-    // Verify data integrity
-    for (Row row : results) {
-      assertEquals(row.getLong(0), row.getLong(2), "orig_x should equal x");
-      assertEquals(row.getLong(1), row.getLong(3), "orig_y should equal y");
-    }
+  private static void createView(String name, String uri) {
+    spark
+        .read()
+        .format(LanceDataSource.name)
+        .option(LanceSparkReadOptions.CONFIG_DATASET_URI, uri)
+        .load()
+        .selectExpr("x", "_rowid", "_rowaddr", "_fragid")
+        .createOrReplaceTempView(name);
   }
 
   /**
-   * Test join on _rowid with filter.
-   *
-   * <p>Join condition: A.origin_row_id = B._rowid WHERE some_filter
+   * Checks whether the join is optimized, and that both of the columns it selects hold {@code
+   * expected}.
    */
-  @Test
-  public void testJoinOnRowIdWithFilter() {
-    Dataset<Row> lanceTable =
-        spark
-            .read()
-            .format(LanceDataSource.name)
-            .option(
-                LanceSparkReadOptions.CONFIG_DATASET_URI,
-                TestUtils.getDatasetUri(dbPath, TestUtils.TestTable1Config.datasetName))
-            .load();
+  private static void checkJoin(String query, boolean optimized, Long... expected) {
+    String plan = spark.sql(query).queryExecution().optimizedPlan().toString();
+    assertEquals(optimized, plan.contains("_lance_frag_id"), query + "\n" + plan);
+    assertEquals(optimized, plan.contains("RepartitionByExpression"), query + "\n" + plan);
 
-    // Create views
-    lanceTable.selectExpr("x", "y", "_rowid").createOrReplaceTempView("lance_filter_b");
-
-    // Create table A with filtered subset
-    Dataset<Row> tableA =
-        lanceTable.filter("x > 1").selectExpr("x as orig_x", "_rowid as origin_row_id");
-    tableA.createOrReplaceTempView("table_filter_a");
-
-    // Join
-    Dataset<Row> joined =
-        spark.sql(
-            "SELECT a.orig_x, b.x, b.y "
-                + "FROM table_filter_a a "
-                + "JOIN lance_filter_b b ON a.origin_row_id = b._rowid");
-
-    List<Row> results = joined.collectAsList();
-    assertFalse(results.isEmpty(), "Join should return results");
-
-    // All results should satisfy filter
-    for (Row row : results) {
-      assertTrue(row.getLong(0) > 1, "orig_x should be > 1");
+    List<Row> rows = spark.sql(query + " ORDER BY 2").collectAsList();
+    for (int i = 0; i < 2; i++) {
+      int column = i;
+      assertEquals(
+          Arrays.asList(expected),
+          rows.stream().map(row -> row.getLong(column)).collect(Collectors.toList()),
+          query);
     }
   }
 
-  /** Test fragment ID extraction from _rowid. */
+  @Test
+  public void testJoinOptimized() {
+    checkJoin(
+        "SELECT a.x, b.x FROM base a JOIN base b ON a._rowid = b._rowid", true, 0L, 1L, 2L, 3L);
+    checkJoin(
+        "SELECT /*+ FRAGMENT_AWARE_JOIN(b) */ a.x, b.x "
+            + "FROM (SELECT x, _rowid AS id FROM base WHERE x > 1) a JOIN base b ON a.id = b._rowid",
+        true,
+        2L,
+        3L);
+    // _rowaddr encodes the fragment ID even with stable row IDs.
+    checkJoin(
+        "SELECT a.x, b.x FROM stable a JOIN stable b ON a._rowaddr = b._rowaddr",
+        true,
+        0L,
+        1L,
+        2L,
+        3L);
+    // Only a _rowid column of the stable table disables the optimization, not its other columns.
+    checkJoin("SELECT a.x, b.x FROM stable a JOIN base b ON a.x = b._rowid", true, 0L, 1L);
+  }
+
+  @Test
+  public void testJoinNotOptimized() {
+    checkJoin("SELECT a.x, b.x FROM base a JOIN base b ON a.x = b.x", false, 0L, 1L, 2L, 3L);
+    // A stable _rowid on either side of the join.
+    checkJoin("SELECT a.x, b.x FROM stable a JOIN base b ON a._rowid = b._rowid", false, 0L, 1L);
+    checkJoin(
+        "SELECT /*+ FRAGMENT_AWARE_JOIN(b) */ a.x, b.x "
+            + "FROM base a JOIN stable b ON a._rowid = b._rowid",
+        false,
+        0L,
+        1L);
+    // A stable _rowid traced through an alias, a union, and an aggregate.
+    checkJoin(
+        "SELECT a.id, b.x FROM (SELECT x AS id FROM base UNION SELECT _rowid FROM stable) a "
+            + "JOIN base b ON a.id = b._rowid",
+        false,
+        0L,
+        1L);
+  }
+
+  /** Without stable row IDs, _rowid equals _rowaddr and encodes the fragment ID. */
   @Test
   public void testFragmentIdExtraction() {
-    Dataset<Row> lanceTable =
+    List<Row> rows =
         spark
-            .read()
-            .format(LanceDataSource.name)
-            .option(
-                LanceSparkReadOptions.CONFIG_DATASET_URI,
-                TestUtils.getDatasetUri(dbPath, TestUtils.TestTable1Config.datasetName))
-            .load();
-
-    // Manually extract fragment ID using SQL expression
-    Dataset<Row> withFragId =
-        lanceTable.selectExpr("x", "y", "_rowid", "shiftright(_rowid, 32) as frag_id");
-
-    List<Row> results = withFragId.collectAsList();
-    assertFalse(results.isEmpty(), "Should have results");
-
-    // Verify fragment ID extraction
-    for (Row row : results) {
-      long rowId = row.getLong(2);
-      long fragId = row.getLong(3);
-
-      int expectedFragId = FragmentAwareJoinUtils.extractFragmentId(rowId);
-      assertEquals(expectedFragId, fragId, "Fragment ID extraction should match");
-    }
-  }
-
-  /** Test that metadata columns are available. */
-  @Test
-  public void testMetadataColumnsAvailable() {
-    Dataset<Row> lanceTable =
-        spark
-            .read()
-            .format(LanceDataSource.name)
-            .option(
-                LanceSparkReadOptions.CONFIG_DATASET_URI,
-                TestUtils.getDatasetUri(dbPath, TestUtils.TestTable1Config.datasetName))
-            .load();
-
-    // Verify that metadata columns are available
-    Dataset<Row> withMetadata = lanceTable.selectExpr("x", "_rowid", "_rowaddr", "_fragid");
-
-    List<Row> results = withMetadata.collectAsList();
-    assertFalse(results.isEmpty(), "Should have results with metadata columns");
-
-    // Verify that metadata columns contain valid values
-    for (Row row : results) {
-      long rowId = row.getLong(1);
-      long rowAddr = row.getLong(2);
-      int fragId = row.getInt(3);
-
-      assertTrue(rowAddr >= 0, "Row address should be non-negative");
-      assertTrue(fragId >= 0, "Fragment ID should be non-negative");
-    }
-  }
-
-  /** Test join with explicit FRAGMENT_AWARE_JOIN hint. */
-  @Test
-  public void testJoinWithHint() {
-    Dataset<Row> lanceTable =
-        spark
-            .read()
-            .format(LanceDataSource.name)
-            .option(
-                LanceSparkReadOptions.CONFIG_DATASET_URI,
-                TestUtils.getDatasetUri(dbPath, TestUtils.TestTable1Config.datasetName))
-            .load();
-
-    // Create views
-    lanceTable.selectExpr("x", "y", "_rowid").createOrReplaceTempView("lance_hint_b");
-
-    Dataset<Row> tableA = lanceTable.filter("x > 1").selectExpr("x", "_rowid as origin_row_id");
-    tableA.createOrReplaceTempView("table_hint_a");
-
-    // Use SQL with explicit hint
-    Dataset<Row> joined =
-        spark.sql(
-            "SELECT /*+ FRAGMENT_AWARE_JOIN(b) */ a.x, b.x as bx, b.y "
-                + "FROM table_hint_a a "
-                + "JOIN lance_hint_b b ON a.origin_row_id = b._rowid");
-
-    List<Row> results = joined.collectAsList();
-    assertFalse(results.isEmpty(), "Join with hint should return results");
-  }
-
-  /** Test that non-rowid joins are NOT optimized. */
-  @Test
-  public void testNonRowIdJoinNotOptimized() {
-    Dataset<Row> lanceTable =
-        spark
-            .read()
-            .format(LanceDataSource.name)
-            .option(
-                LanceSparkReadOptions.CONFIG_DATASET_URI,
-                TestUtils.getDatasetUri(dbPath, TestUtils.TestTable1Config.datasetName))
-            .load();
-
-    lanceTable.createOrReplaceTempView("lance_noopt_a");
-    lanceTable.filter("x > 1").selectExpr("x", "y").createOrReplaceTempView("lance_noopt_b");
-
-    // Join on regular column 'x', not on _rowid
-    Dataset<Row> joined =
-        spark.sql(
-            "SELECT a.x, a.y " + "FROM lance_noopt_a a " + "JOIN lance_noopt_b b ON a.x = b.x");
-
-    String optimizedPlan = joined.queryExecution().optimizedPlan().toString();
-    System.out.println("=== Optimized Plan for regular column join ===");
-    System.out.println(optimizedPlan);
-
-    // This should NOT contain fragment-aware optimization
-    assertFalse(
-        optimizedPlan.contains("_lance_frag_id"),
-        "Regular column join should NOT trigger fragment-aware optimization");
-
-    List<Row> results = joined.collectAsList();
-    assertFalse(results.isEmpty(), "Regular join should return results");
-  }
-
-  /** Test fragment ID extraction expression matches native _fragid. */
-  @Test
-  public void testFragmentIdExtractionExpression() {
-    Dataset<Row> lanceTable =
-        spark
-            .read()
-            .format(LanceDataSource.name)
-            .option(
-                LanceSparkReadOptions.CONFIG_DATASET_URI,
-                TestUtils.getDatasetUri(dbPath, TestUtils.TestTable1Config.datasetName))
-            .load();
-
-    // Manually extract fragment ID and compare with _fragid
-    Dataset<Row> withExtractedFragId =
-        lanceTable.selectExpr("_rowid", "_fragid", "shiftright(_rowid, 32) as extracted_frag_id");
-
-    List<Row> results = withExtractedFragId.collectAsList();
-    assertFalse(results.isEmpty(), "Should have results");
-
-    // Verify that extracted fragment ID matches the native _fragid
-    for (Row row : results) {
-      long rowId = row.getLong(0);
-      int nativeFragId = row.getInt(1);
-      long extractedFragId = row.getLong(2);
-
-      assertEquals(
-          nativeFragId,
-          extractedFragId,
-          String.format(
-              "Extracted fragment ID (%d) should match native _fragid (%d) for rowid %d",
-              extractedFragId, nativeFragId, rowId));
-
-      // Also verify using the utility method
-      int utilFragId = FragmentAwareJoinUtils.extractFragmentId(rowId);
-      assertEquals(
-          nativeFragId,
-          utilFragId,
-          String.format(
-              "Utility extracted fragment ID (%d) should match native _fragid (%d)",
-              utilFragId, nativeFragId));
-    }
-  }
-
-  /** Test that _rowid based fragment ID extraction works for non-stable rowid datasets. */
-  @Test
-  public void testRowIdEqualsRowAddrForNonStableRowId() {
-    // For non-stable rowid datasets (default), _rowid should equal _rowaddr
-    Dataset<Row> lanceTable =
-        spark
-            .read()
-            .format(LanceDataSource.name)
-            .option(
-                LanceSparkReadOptions.CONFIG_DATASET_URI,
-                TestUtils.getDatasetUri(dbPath, TestUtils.TestTable1Config.datasetName))
-            .load();
-
-    Dataset<Row> withBoth = lanceTable.selectExpr("x", "_rowid", "_rowaddr");
-
-    List<Row> results = withBoth.collectAsList();
-    assertFalse(results.isEmpty(), "Should have results");
-
-    // For non-stable rowid, _rowid should equal _rowaddr
-    // Note: If dataset has stable rowid enabled, this assertion may fail
-    for (Row row : results) {
-      long rowId = row.getLong(1);
-      long rowAddr = row.getLong(2);
-
-      // For default (non-stable) rowid mode, _rowid = _rowaddr
-      assertEquals(
-          rowId,
-          rowAddr,
-          "For non-stable rowid datasets, _rowid should equal _rowaddr. "
-              + "If this fails, the test dataset may have stable rowid enabled.");
+            .sql("SELECT _rowid, _rowaddr, _fragid, shiftright(_rowid, 32) FROM base")
+            .collectAsList();
+    assertEquals(4, rows.size());
+    for (Row row : rows) {
+      assertEquals(row.getLong(1), row.getLong(0));
+      assertEquals(row.getInt(2), row.getLong(3));
+      assertEquals(row.getInt(2), FragmentAwareJoinUtils.extractFragmentId(row.getLong(0)));
     }
   }
 }
