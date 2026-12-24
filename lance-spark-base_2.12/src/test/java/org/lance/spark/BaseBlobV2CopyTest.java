@@ -13,6 +13,8 @@
  */
 package org.lance.spark;
 
+import org.lance.BlobFile;
+import org.lance.Dataset;
 import org.lance.spark.utils.BlobUtils;
 import org.lance.spark.utils.Utils;
 
@@ -28,6 +30,7 @@ import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -92,14 +95,11 @@ public abstract class BaseBlobV2CopyTest extends AbstractBlobV2CopyTest {
 
       List<Long> tgtAddrs = rowAddressesOf(fqTgt);
       assertEquals(2, tgtAddrs.size());
-      try (org.lance.Dataset ds =
-          org.lance.Dataset.open()
-              .allocator(LanceRuntime.allocator())
-              .uri(datasetUriOf(tgt))
-              .build()) {
-        List<org.lance.BlobFile> blobs = ds.takeBlobs(tgtAddrs, "data");
-        assertEquals(2, blobs.size(), "v2 takeBlobs preserves null rows");
-        try (org.lance.BlobFile nonNullBlob = blobs.get(0)) {
+      try (Dataset ds =
+          Utils.openDatasetBuilder(LanceSparkReadOptions.from(datasetUriOf(tgt))).build()) {
+        List<BlobFile> blobs = ds.takeBlobsByAddresses(tgtAddrs, "data");
+        assertEquals(2, blobs.size(), "v2 takeBlobsByAddresses preserves null rows");
+        try (BlobFile nonNullBlob = blobs.get(0)) {
           assertNotNull(nonNullBlob, "non-null blob should return a BlobFile");
           assertNull(blobs.get(1), "null blob should return a null element");
         }
@@ -127,6 +127,50 @@ public abstract class BaseBlobV2CopyTest extends AbstractBlobV2CopyTest {
     try {
       spark.sql("INSERT INTO " + fqTgt + " SELECT id, data FROM " + fqSrc);
       assertTargetBlobBytes(datasetUriOf(tgt), rowAddressesOf(fqTgt), blobs);
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + fqSrc);
+      spark.sql("DROP TABLE IF EXISTS " + fqTgt);
+    }
+  }
+
+  @Test
+  public void insertSelect_fromMultiFragmentStableRowIdSource_copiesBlobBytes() throws Exception {
+    String src = "v2_e2e_srid_src_" + System.currentTimeMillis();
+    String tgt = "v2_e2e_srid_tgt_" + System.currentTimeMillis();
+    String fqSrc = fq(src);
+    String fqTgt = fq(tgt);
+    byte[] existingBlob = deterministicBlob(200, 64);
+    byte[] blob1 = deterministicBlob(201, 64);
+    byte[] blob2 = deterministicBlob(202, 256);
+    byte[] blob3 = deterministicBlob(203, 512);
+    createV2BlobTable(fqSrc, "'enable_stable_row_ids' = 'true'");
+    createV2BlobTable(fqTgt, "'enable_stable_row_ids' = 'true'");
+    try {
+      // Separate appends produce multiple fragments so fragment 1+ rows have _rowid != _rowaddr.
+      spark
+          .createDataFrame(Collections.singletonList(row(1, blob1)), idDataBinarySchema())
+          .coalesce(1)
+          .writeTo(fqSrc)
+          .append();
+      spark
+          .createDataFrame(Arrays.asList(row(2, blob2), row(3, blob3)), idDataBinarySchema())
+          .coalesce(1)
+          .writeTo(fqSrc)
+          .append();
+      assertRowIdDiffersFromAddress(fqSrc, 2, 3);
+
+      spark
+          .createDataFrame(Collections.singletonList(row(0, existingBlob)), idDataBinarySchema())
+          .coalesce(1)
+          .writeTo(fqTgt)
+          .append();
+
+      spark.sql("INSERT INTO " + fqTgt + " SELECT id, data FROM " + fqSrc);
+
+      assertTargetBlobBytes(
+          datasetUriOf(tgt),
+          rowAddressesOf(fqTgt),
+          new byte[][] {existingBlob, blob1, blob2, blob3});
     } finally {
       spark.sql("DROP TABLE IF EXISTS " + fqSrc);
       spark.sql("DROP TABLE IF EXISTS " + fqTgt);

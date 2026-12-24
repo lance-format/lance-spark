@@ -13,6 +13,10 @@
  */
 package org.lance.spark;
 
+import org.lance.BlobFile;
+import org.lance.Dataset;
+import org.lance.spark.utils.Utils;
+
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
@@ -34,6 +38,7 @@ import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 public abstract class AbstractBlobV2CopyTest {
 
@@ -118,12 +123,18 @@ public abstract class AbstractBlobV2CopyTest {
             + "'file_format_version' = '2.2')");
   }
 
-  protected void createV2BlobTagTarget(String fqTable) {
+  protected void createV2BlobTagTarget(String fqTable, String... extraProps) {
+    StringBuilder props =
+        new StringBuilder("'data.lance.encoding' = 'blob', 'file_format_version' = '2.2'");
+    for (String p : extraProps) {
+      props.append(", ").append(p);
+    }
     spark.sql(
         "CREATE TABLE IF NOT EXISTS "
             + fqTable
             + " (id INT NOT NULL, data BINARY, tag STRING) USING lance TBLPROPERTIES ("
-            + "'data.lance.encoding' = 'blob', 'file_format_version' = '2.2')");
+            + props
+            + ")");
   }
 
   protected void createBlobAndPlainBinaryTarget(String fqTable) {
@@ -202,15 +213,37 @@ public abstract class AbstractBlobV2CopyTest {
 
   protected void assertTargetBlobBytes(
       String datasetUri, List<Long> rowAddrs, String column, byte[][] expected) throws Exception {
-    try (org.lance.Dataset ds =
-        org.lance.Dataset.open().allocator(LanceRuntime.allocator()).uri(datasetUri).build()) {
-      List<org.lance.BlobFile> blobs = ds.takeBlobs(rowAddrs, column);
+    try (Dataset ds = Utils.openDatasetBuilder(LanceSparkReadOptions.from(datasetUri)).build()) {
+      List<BlobFile> blobs = ds.takeBlobsByAddresses(rowAddrs, column);
       assertEquals(expected.length, blobs.size(), "blob count mismatch");
       for (int i = 0; i < expected.length; i++) {
-        try (org.lance.BlobFile bf = blobs.get(i)) {
+        try (BlobFile bf = blobs.get(i)) {
           assertArrayEquals(expected[i], bf.read(), "blob bytes mismatch at row " + i);
         }
       }
+    }
+  }
+
+  protected void assertRowIdDiffersFromAddress(String fqTable, int... ids) {
+    for (int id : ids) {
+      List<Row> rows =
+          spark
+              .sql(
+                  "SELECT "
+                      + LanceConstant.ROW_ID
+                      + ", "
+                      + LanceConstant.ROW_ADDRESS
+                      + " FROM "
+                      + fqTable
+                      + " WHERE id = "
+                      + id)
+              .collectAsList();
+      assertEquals(1, rows.size(), "expected exactly one row with id=" + id + " in " + fqTable);
+      Row row = rows.get(0);
+      assertNotEquals(
+          row.getLong(0),
+          row.getLong(1),
+          "expected row id=" + id + " in " + fqTable + " to have _rowid != _rowaddr");
     }
   }
 
