@@ -21,6 +21,7 @@ import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.operation.CreateIndex;
 import org.lance.spark.LanceDataset;
+import org.lance.spark.LanceSparkCatalogConfig;
 import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.memory.BufferAllocator;
@@ -88,7 +89,17 @@ public abstract class BaseOptimizeTest {
   }
 
   protected void prepareDataset() {
-    spark.sql(String.format("create table %s (id int, text string) using lance;", fullTable));
+    prepareDataset("");
+  }
+
+  protected void prepareDataset(String tableProperties) {
+    String propsClause =
+        tableProperties == null || tableProperties.isEmpty()
+            ? ""
+            : " tblproperties (" + tableProperties + ")";
+    spark.sql(
+        String.format(
+            "create table %s (id int, text string) using lance%s;", fullTable, propsClause));
     spark.sql(
         String.format(
             "insert into %s (id, text) values %s ;",
@@ -293,6 +304,11 @@ public abstract class BaseOptimizeTest {
     return "refresh_test.default." + tableName;
   }
 
+  private static String stableRowIdsProperty(boolean enabled) {
+    return String.format(
+        "'%s' = '%s'", LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, enabled);
+  }
+
   @Test
   public void testNoOptimize() {
     prepareDataset();
@@ -305,7 +321,8 @@ public abstract class BaseOptimizeTest {
 
   @Test
   public void testWithFullArgs() {
-    prepareDataset();
+    // defer_index_remap = true is not supported on tables with stable row IDs in Lance 16.
+    prepareDataset(stableRowIdsProperty(false));
 
     Dataset<Row> result =
         spark.sql(
@@ -340,6 +357,93 @@ public abstract class BaseOptimizeTest {
     Dataset<Row> result = spark.sql(String.format("optimize %s", fullTable));
 
     Assertions.assertEquals("[10,1,10,1]", result.collectAsList().get(0).toString());
+  }
+
+  @Test
+  public void testOptimizeDeferIndexRemapRejectedOnStableRowIds() throws Exception {
+    prepareDataset(stableRowIdsProperty(true));
+    String namespaceTable = configureExecutorNamespace(true, "");
+    long originalVersion;
+    try (org.lance.Dataset dataset = openDataset(tableName)) {
+      Assertions.assertTrue(dataset.hasStableRowIds());
+      originalVersion = dataset.version();
+    }
+
+    UnsupportedOperationException explicitError =
+        Assertions.assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                spark
+                    .sql(
+                        String.format(
+                            "optimize %s with (target_rows_per_fragment=20000, "
+                                + "defer_index_remap=true)",
+                            namespaceTable))
+                    .collectAsList());
+    Assertions.assertTrue(
+        explicitError.getMessage().contains("defer_index_remap"),
+        "Expected error mentioning defer_index_remap, got: " + explicitError.getMessage());
+    Assertions.assertTrue(
+        explicitError.getMessage().contains("stable row IDs"),
+        "Expected error mentioning stable row IDs, got: " + explicitError.getMessage());
+    Assertions.assertEquals(
+        0,
+        RecordingNamespace.EXECUTOR_INITIALIZATIONS.get(),
+        "OPTIMIZE must fail during planning before launching executor compaction tasks");
+    try (org.lance.Dataset dataset = openDataset(tableName)) {
+      Assertions.assertEquals(originalVersion, dataset.version());
+      Assertions.assertEquals(10, dataset.getFragments().size());
+    }
+
+    // Dataset table property lance.compaction.defer_index_remap = 'true' is also rejected during
+    // planning, while explicit defer_index_remap = false overrides it.
+    spark.sql(
+        String.format(
+            "alter table %s set tblproperties ('lance.compaction.defer_index_remap' = 'true')",
+            fullTable));
+    UnsupportedOperationException propError =
+        Assertions.assertThrows(
+            UnsupportedOperationException.class,
+            () -> spark.sql(String.format("optimize %s", namespaceTable)).collectAsList());
+    Assertions.assertTrue(
+        propError.getMessage().contains("defer_index_remap"),
+        "Expected error mentioning defer_index_remap, got: " + propError.getMessage());
+    Assertions.assertTrue(
+        propError.getMessage().contains("stable row IDs"),
+        "Expected error mentioning stable row IDs, got: " + propError.getMessage());
+    Assertions.assertEquals(
+        0,
+        RecordingNamespace.EXECUTOR_INITIALIZATIONS.get(),
+        "OPTIMIZE must fail during planning before launching executor compaction tasks");
+
+    Dataset<Row> overrideResult =
+        spark.sql(
+            String.format(
+                "optimize %s with (target_rows_per_fragment=20000, defer_index_remap=false)",
+                fullTable));
+    Assertions.assertEquals("[10,1,10,1]", overrideResult.collectAsList().get(0).toString());
+    Assertions.assertEquals(10L, spark.table(fullTable).count());
+  }
+
+  @Test
+  public void testOptimizeSucceedsOnStableRowIds() throws Exception {
+    prepareDataset(stableRowIdsProperty(true));
+
+    Dataset<Row> first =
+        spark.sql(String.format("optimize %s with (target_rows_per_fragment=5)", fullTable));
+    Assertions.assertEquals("[10,2,10,2]", first.collectAsList().get(0).toString());
+
+    Dataset<Row> second =
+        spark.sql(
+            String.format(
+                "optimize %s with (target_rows_per_fragment=20000, defer_index_remap=false)",
+                fullTable));
+    Assertions.assertEquals("[2,1,2,1]", second.collectAsList().get(0).toString());
+    Assertions.assertEquals(10L, spark.table(fullTable).count());
+    try (org.lance.Dataset dataset = openDataset(tableName)) {
+      Assertions.assertTrue(dataset.hasStableRowIds());
+      Assertions.assertEquals(1, dataset.getFragments().size());
+    }
   }
 
   @Test
