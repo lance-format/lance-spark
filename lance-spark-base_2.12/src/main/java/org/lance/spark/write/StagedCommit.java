@@ -23,6 +23,7 @@ import org.lance.namespace.model.DeregisterTableRequest;
 import org.lance.operation.Operation;
 import org.lance.operation.Overwrite;
 import org.lance.spark.LanceRuntime;
+import org.lance.spark.LanceSparkCatalogConfig;
 import org.lance.spark.TransactionProperties;
 import org.lance.spark.sharding.SparkLanceShardingUtils;
 import org.lance.spark.utils.FileFormatVersionResolver;
@@ -107,7 +108,8 @@ public class StagedCommit {
     this.storageOptions.keySet().removeIf(TransactionProperties::isOption);
     this.tableProperties = options.getTableProperties();
     this.isNewTable = datasetUri != null;
-    this.enableStableRowIds = options.isEnableStableRowIds();
+    this.enableStableRowIds =
+        dataset.map(Dataset::hasStableRowIds).orElseGet(options::isEnableStableRowIds);
     this.fileFormatVersion = options.getFileFormatVersion();
     this.existingDatasetFileFormatVersion =
         dataset.map(Dataset::getLanceFileFormatVersion).orElse(null);
@@ -124,8 +126,32 @@ public class StagedCommit {
     this.schema = schema;
   }
 
+  public boolean isEnableStableRowIds() {
+    return enableStableRowIds;
+  }
+
+  public boolean isNewTable() {
+    return isNewTable;
+  }
+
   public void setEnableStableRowIds(boolean enableStableRowIds) {
+    validateEnableStableRowIds(enableStableRowIds);
     this.enableStableRowIds = enableStableRowIds;
+  }
+
+  public void validateEnableStableRowIds(boolean requested) {
+    if (!isNewTable && this.enableStableRowIds != requested) {
+      throw new UnsupportedOperationException(
+          "Cannot change "
+              + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+              + " from "
+              + this.enableStableRowIds
+              + " to "
+              + requested
+              + " when replacing an existing table. "
+              + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+              + " is immutable on existing tables.");
+    }
   }
 
   public void setFileFormatVersion(String fileFormatVersion) {

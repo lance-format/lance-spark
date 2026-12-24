@@ -404,6 +404,11 @@ public class LanceDataset
     // physical URI is invisible to DESCRIBE EXTENDED and to any tooling that relies on it.
     Map<String, String> props = new HashMap<>(tableProperties);
     props.put("location", readOptions.getDatasetUri());
+    if (stagedCommit != null) {
+      props.put(
+          LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS,
+          Boolean.toString(stagedCommit.isEnableStableRowIds()));
+    }
     // Schema dimensions take precedence over stored config.
     for (StructField field : sparkSchema.fields()) {
       if (VectorUtils.shouldBeFixedSizeList(field.dataType(), field.metadata())) {
@@ -451,6 +456,7 @@ public class LanceDataset
     }
     // Merge write-time options with the base options from read options
     CaseInsensitiveStringMap sparkWriteOptions = logicalWriteInfo.options();
+    validateWriteStableRowIdsOption(sparkWriteOptions);
     Map<String, BlobSourceContext> blobSourceContexts =
         BlobSourceContext.decodeFromWriteOptions(sparkWriteOptions);
     Map<String, String> mergedOptions = new HashMap<>(readOptions.getStorageOptions());
@@ -471,12 +477,6 @@ public class LanceDataset
     if (!mergedOptions.containsKey(LanceSparkWriteOptions.CONFIG_FILE_FORMAT_VERSION)
         && fileFormatVersion != null) {
       writeOptionsBuilder.fallbackFileFormatVersion(sparkSchema, fileFormatVersion);
-    }
-    if (!mergedOptions.containsKey(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS)
-        && tableProperties.containsKey(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)) {
-      writeOptionsBuilder.enableStableRowIds(
-          Boolean.parseBoolean(
-              tableProperties.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)));
     }
     LanceSparkWriteOptions writeOptions = writeOptionsBuilder.build();
 
@@ -536,6 +536,51 @@ public class LanceDataset
       builder.truncate();
     }
     return builder;
+  }
+
+  /**
+   * Handles any {@code enable_stable_row_ids} passed as a Spark write option without storing it on
+   * {@link LanceSparkWriteOptions}.
+   *
+   * <p>For new staged tables (including V1 {@code df.write.format("lance").option(
+   * "enable_stable_row_ids", "true").save(path)}, where Spark passes options only in {@link
+   * LogicalWriteInfo#options()} and not in {@code stageCreate}), applies the requested setting to
+   * {@link StagedCommit}. For existing tables (staged replace or non-staged writes), rejects any
+   * value contradicting the Lance manifest.
+   */
+  private void validateWriteStableRowIdsOption(CaseInsensitiveStringMap sparkWriteOptions) {
+    String requestedValue =
+        sparkWriteOptions.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS);
+    if (requestedValue == null) {
+      return;
+    }
+    boolean requested = Boolean.parseBoolean(requestedValue.trim());
+    if (stagedCommit != null) {
+      stagedCommit.setEnableStableRowIds(requested);
+      return;
+    }
+    boolean existing;
+    String manifestValue =
+        tableProperties.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS);
+    if (manifestValue != null) {
+      existing = Boolean.parseBoolean(manifestValue);
+    } else {
+      try (Dataset ds = Utils.openDatasetBuilder(readOptions).build()) {
+        existing = ds.hasStableRowIds();
+      }
+    }
+    if (existing != requested) {
+      throw new UnsupportedOperationException(
+          "Cannot change "
+              + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+              + " from "
+              + existing
+              + " to "
+              + requested
+              + " on an existing table. "
+              + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+              + " is a table property and cannot be changed via write options.");
+    }
   }
 
   @Override

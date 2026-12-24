@@ -371,62 +371,13 @@ public class LanceSparkWriteOptionsTest {
   }
 
   @Test
-  public void testEnableStableRowIdsParsedFromOptions() {
-    final Map<String, String> options = new HashMap<>();
-    options.put("path", TEMP_URL);
-    options.put("enable_stable_row_ids", "true");
-
-    final LanceSparkWriteOptions writeOptions =
-        LanceSparkWriteOptions.builder().datasetUri(TEMP_URL).fromOptions(options).build();
-
-    assertTrue(writeOptions.getEnableStableRowIds());
-  }
-
-  @Test
-  public void testEnableStableRowIdsFalseFromOptions() {
-    final Map<String, String> options = new HashMap<>();
-    options.put("path", TEMP_URL);
-    options.put("enable_stable_row_ids", "false");
-
-    final LanceSparkWriteOptions writeOptions =
-        LanceSparkWriteOptions.builder().datasetUri(TEMP_URL).fromOptions(options).build();
-
-    assertFalse(writeOptions.getEnableStableRowIds());
-  }
-
-  @Test
-  public void testEnableStableRowIdsNullWhenNotSet() {
+  public void testToWriteParamsDisablesStableRowIdsForFragmentWrites() {
     final LanceSparkWriteOptions writeOptions =
         LanceSparkWriteOptions.builder().datasetUri(TEMP_URL).build();
-
-    assertNull(writeOptions.getEnableStableRowIds());
-  }
-
-  @Test
-  public void testEnableStableRowIdsViaBuilder() {
-    final LanceSparkWriteOptions writeOptions =
-        LanceSparkWriteOptions.builder().datasetUri(TEMP_URL).enableStableRowIds(true).build();
-
-    assertTrue(writeOptions.getEnableStableRowIds());
-  }
-
-  @Test
-  public void testToWriteParamsPropagatesStableRowIds() {
-    final LanceSparkWriteOptions writeOptions =
-        LanceSparkWriteOptions.builder().datasetUri(TEMP_URL).enableStableRowIds(true).build();
 
     final WriteParams params = writeOptions.toWriteParams();
     assertTrue(params.getEnableStableRowIds().isPresent());
-    assertTrue(params.getEnableStableRowIds().get());
-  }
-
-  @Test
-  public void testToWriteParamsOmitsStableRowIdsWhenNull() {
-    final LanceSparkWriteOptions writeOptions =
-        LanceSparkWriteOptions.builder().datasetUri(TEMP_URL).build();
-
-    final WriteParams params = writeOptions.toWriteParams();
-    assertFalse(params.getEnableStableRowIds().isPresent());
+    assertFalse(params.getEnableStableRowIds().get());
   }
 
   @Test
@@ -438,7 +389,6 @@ public class LanceSparkWriteOptionsTest {
     options.put("max_rows_per_group", "500");
     options.put("max_bytes_per_file", "1048576");
     options.put("batch_size", "256");
-    options.put("enable_stable_row_ids", "true");
     options.put("blob_pack_file_size_threshold", "2147483648");
 
     final LanceSparkWriteOptions writeOptions =
@@ -449,7 +399,6 @@ public class LanceSparkWriteOptionsTest {
     assertEquals(500, writeOptions.getMaxRowsPerGroup());
     assertEquals(1048576L, writeOptions.getMaxBytesPerFile());
     assertEquals(256, writeOptions.getBatchSize());
-    assertTrue(writeOptions.getEnableStableRowIds());
     assertEquals(Long.valueOf(2147483648L), writeOptions.getBlobPackFileSizeThreshold());
   }
 
@@ -525,7 +474,6 @@ public class LanceSparkWriteOptionsTest {
     catalogOptions.put("batch_size", "512");
     catalogOptions.put("use_queued_write_buffer", "true");
     catalogOptions.put("queue_depth", "4");
-    catalogOptions.put("enable_stable_row_ids", "true");
     catalogOptions.put("use_large_var_types", "true");
     catalogOptions.put("max_batch_bytes", "4096");
     catalogOptions.put("blob_pack_file_size_threshold", "8192");
@@ -539,7 +487,6 @@ public class LanceSparkWriteOptionsTest {
     userOptions.put("batch_size", "1024");
     userOptions.put("use_queued_write_buffer", "false");
     userOptions.put("queue_depth", "2");
-    userOptions.put("enable_stable_row_ids", "false");
     userOptions.put("use_large_var_types", "false");
     userOptions.put("max_batch_bytes", "16384");
     userOptions.put("blob_pack_file_size_threshold", "32768");
@@ -560,7 +507,6 @@ public class LanceSparkWriteOptionsTest {
     assertEquals(1024, writeOptions.getBatchSize());
     assertFalse(writeOptions.isUseQueuedWriteBuffer());
     assertEquals(2, writeOptions.getQueueDepth());
-    assertFalse(writeOptions.getEnableStableRowIds());
     assertFalse(writeOptions.isUseLargeVarTypes());
     assertEquals(16384L, writeOptions.getMaxBatchBytes());
     assertEquals(Long.valueOf(32768L), writeOptions.getBlobPackFileSizeThreshold());
@@ -568,7 +514,6 @@ public class LanceSparkWriteOptionsTest {
     assertEquals("1024", writeOptions.getStorageOptions().get("batch_size"));
     assertEquals("16384", writeOptions.getStorageOptions().get("max_batch_bytes"));
     assertEquals("APPEND", writeOptions.getStorageOptions().get("write_mode"));
-    assertEquals("false", writeOptions.getStorageOptions().get("enable_stable_row_ids"));
   }
 
   @Test
@@ -602,18 +547,15 @@ public class LanceSparkWriteOptionsTest {
         LanceSparkWriteOptions.builder()
             .datasetUri(TEMP_URL)
             .batchSize(1024)
-            .enableStableRowIds(true)
             .withCatalogDefaults(catalogConfig)
             .build();
 
     assertEquals(4, writeOptions.getQueueDepth());
     assertEquals("4", writeOptions.getStorageOptions().get("queue_depth"));
     assertEquals(1024, writeOptions.getBatchSize());
-    assertTrue(writeOptions.getEnableStableRowIds());
     // Setter-only values are not materialized into storage options (pre-existing builder
     // behavior): for keys absent from the merged map, the typed field is the only carrier.
     assertNull(writeOptions.getStorageOptions().get("batch_size"));
-    assertNull(writeOptions.getStorageOptions().get("enable_stable_row_ids"));
   }
 
   @Test

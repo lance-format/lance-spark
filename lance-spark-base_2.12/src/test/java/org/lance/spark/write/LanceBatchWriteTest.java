@@ -565,7 +565,6 @@ public class LanceBatchWriteTest {
       Map<String, String> options = new HashMap<>();
       options.put(LanceSparkWriteOptions.CONFIG_FILE_FORMAT_VERSION, "2.1");
       options.put(LanceSparkWriteOptions.CONFIG_MAX_ROWS_PER_FILE, "10");
-      options.put(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS, "true");
       // write_mode=create still gives APPEND: the spec takes the write mode from isOverwrite().
       options.put(LanceSparkWriteOptions.CONFIG_WRITE_MODE, "create");
       LanceSparkWriteOptions writeOptions = LanceSparkWriteOptions.from(options, datasetUri);

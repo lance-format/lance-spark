@@ -245,4 +245,38 @@ public class StagedCommitTest {
     assertEquals("AKIA...", commit.getStorageOptions().get("access_key_id"));
     assertEquals("us-west-2", commit.getStorageOptions().get("region"));
   }
+
+  @Test
+  public void testExistingTableRejectsContradictingStableRowIds(TestInfo testInfo) {
+    String datasetUri = createDataset(testInfo.getTestMethod().get().getName());
+    LanceSparkReadOptions readOptions =
+        LanceSparkReadOptions.builder().datasetUri(datasetUri).build();
+    Dataset dataset = Utils.openDatasetBuilder(readOptions).build();
+    // Existing dataset has hasStableRowIds=false; even if options say true, StagedCommit trusts
+    // the manifest and rejects contradicting overrides.
+    StagedCommit commit =
+        StagedCommit.forExistingTable(
+            dataset,
+            ARROW_SCHEMA,
+            StagedCommitOptions.pathBased(Collections.emptyMap(), true, null));
+    try {
+      assertFalse(commit.isEnableStableRowIds());
+      assertDoesNotThrow(() -> commit.setEnableStableRowIds(false));
+      UnsupportedOperationException ex =
+          assertThrows(
+              UnsupportedOperationException.class, () -> commit.setEnableStableRowIds(true));
+      assertTrue(ex.getMessage().contains("enable_stable_row_ids"));
+    } finally {
+      commit.abort();
+    }
+
+    StagedCommit newTableCommit =
+        StagedCommit.forNewTable(
+            ARROW_SCHEMA,
+            "unused://uri",
+            StagedCommitOptions.pathBased(Collections.emptyMap(), false, null));
+    assertTrue(newTableCommit.isNewTable());
+    assertDoesNotThrow(() -> newTableCommit.setEnableStableRowIds(true));
+    assertTrue(newTableCommit.isEnableStableRowIds());
+  }
 }

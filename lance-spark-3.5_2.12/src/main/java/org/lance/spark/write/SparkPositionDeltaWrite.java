@@ -26,7 +26,6 @@ import org.lance.operation.Update;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
-import org.lance.spark.LanceSparkCatalogConfig;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.LanceSparkWriteOptions;
 import org.lance.spark.function.LanceFragmentIdWithDefaultFunction;
@@ -149,7 +148,7 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
     try (Dataset ds = Utils.openDatasetBuilder(writeOptions).build()) {
       this.sparkSchema = LanceArrowUtils.markUnsignedForWrite(sparkSchema, ds.getSchema());
       this.writeOptions = writeOptions.withRef(LanceRef.ofMain(ds.version()));
-      this.hasStableRowIds = hasStableRowIds(ds, writeOptions);
+      this.hasStableRowIds = ds.hasStableRowIds();
       LOG.debug(
           "Resolved dataset ref for position delta write: {}, stableRowIds={}",
           this.writeOptions.getRef(),
@@ -480,9 +479,7 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
       boolean useLargeVarTypes = writeOptions.isUseLargeVarTypes();
       long maxBatchBytes = writeOptions.getMaxBatchBytes();
 
-      LanceSparkWriteOptions fragmentWriteOptions =
-          writeOptions.toBuilder().enableStableRowIds(false).build();
-      WriteParams params = fragmentWriteOptions.toWriteParams(initialStorageOptions);
+      WriteParams params = writeOptions.toWriteParams(initialStorageOptions);
 
       // One resolver per write task, closed via LanceDataWriter when the task finishes. Always
       // created so copy tokens resolve even without captured contexts (falls back to open-by-URI).
@@ -709,15 +706,6 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
   // ---------------------------------------------------------------------------
   // Row ID meta helpers
   // ---------------------------------------------------------------------------
-
-  private static boolean hasStableRowIds(Dataset dataset, LanceSparkWriteOptions writeOptions) {
-    if (dataset.hasStableRowIds() || Boolean.TRUE.equals(writeOptions.getEnableStableRowIds())) {
-      return true;
-    }
-    String configured =
-        dataset.getConfig().get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS);
-    return Boolean.parseBoolean(configured);
-  }
 
   private static List<FragmentMetadata> attachRowIdMeta(
       List<FragmentMetadata> fragments, List<Long> rowIds) {
