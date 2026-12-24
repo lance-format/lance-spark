@@ -45,13 +45,14 @@ class BlobReferenceResolverTest {
     extends BlobReferenceResolver {
     var acquired: Seq[BlobFile] = Seq.empty
 
-    override def takeBlobs(
+    override def takeBlobsByAddresses(
         uri: String,
         addresses: JList[java.lang.Long],
         column: String): JList[BlobFile] = {
-      val blobs = super.takeBlobs(uri, addresses, column)
-      // Snapshot this call only: resolveBatch calls takeBlobs once per (datasetUri, columnName)
-      // group, and the handles of earlier groups are already released by the time we get here.
+      val blobs = super.takeBlobsByAddresses(uri, addresses, column)
+      // Snapshot this call only: resolveBatch calls takeBlobsByAddresses once per
+      // (datasetUri, columnName) group, and the handles of earlier groups are already released by
+      // the time we get here.
       val fresh = blobs.asScala.filter(_ != null).toVector
       assertTrue(fresh.nonEmpty)
       fresh.foreach(blob => assertNotEquals(0L, handle(blob)))
@@ -155,7 +156,7 @@ class BlobReferenceResolverTest {
         val error = assertThrows(
           classOf[IOException],
           () => resolver.resolveBatch(indices(refs), refs))
-        assertTrue(error.getMessage.contains("takeBlobs returned a null blob"))
+        assertTrue(error.getMessage.contains("takeBlobsByAddresses returned a null blob"))
         resolver.assertReleased()
       } finally resolver.close()
   }
@@ -167,7 +168,9 @@ class BlobReferenceResolverTest {
       val error = assertThrows(
         classOf[IOException],
         () => resolver.resolveBatch(indices(refs), refs))
-      assertTrue(error.getMessage.contains("takeBlobs returned 2 blobs for 3 requested addresses"))
+      assertTrue(
+        error.getMessage.contains(
+          "takeBlobsByAddresses returned 2 blobs for 3 requested addresses"))
       resolver.assertReleased()
     } finally resolver.close()
   }
@@ -193,11 +196,11 @@ class BlobReferenceResolverTest {
   @Test
   def batchClosesEachBlobBeforeTheNextRead(): Unit = withSource() { (_, refs) =>
     val resolver = new BlobReferenceResolver {
-      override def takeBlobs(
+      override def takeBlobsByAddresses(
           uri: String,
           addresses: JList[java.lang.Long],
           column: String): JList[BlobFile] = {
-        val blobs = super.takeBlobs(uri, addresses, column)
+        val blobs = super.takeBlobsByAddresses(uri, addresses, column)
         // Assert on the way in: a blob handed out earlier must already be closed, so the read
         // loop never holds more than one reader open for a group.
         new java.util.ArrayList[BlobFile](blobs) {
@@ -219,7 +222,9 @@ class BlobReferenceResolverTest {
     val resolver = new BlobReferenceResolver
     try {
       val error = assertThrows(classOf[IOException], () => resolver.resolve(refs.get(1)))
-      assertTrue(error.getMessage.contains("takeBlobs returned a null blob"), error.getMessage)
+      assertTrue(
+        error.getMessage.contains("takeBlobsByAddresses returned a null blob"),
+        error.getMessage)
       assertTrue(error.getMessage.contains("column=data"), error.getMessage)
     } finally resolver.close()
   }

@@ -316,19 +316,7 @@ public abstract class BaseBlobV2RowLevelCopyTest extends AbstractBlobV2CopyTest 
       // Each insert creates a separate fragment so id=2 has _rowid != _rowaddr.
       insertTagRow(fqTgt, 1, blobA, "a");
       insertTagRow(fqTgt, 2, blobB, "b");
-      assertTrue(
-          spark
-                  .sql(
-                      "SELECT COUNT(*) FROM "
-                          + fqTgt
-                          + " WHERE "
-                          + LanceConstant.ROW_ID
-                          + " != "
-                          + LanceConstant.ROW_ADDRESS)
-                  .first()
-                  .getLong(0)
-              > 0,
-          "expected multi-fragment stable-row-ID target to have rows with _rowid != _rowaddr");
+      assertRowIdDiffersFromAddress(fqTgt, 2);
 
       spark.sql("UPDATE " + fqTgt + " SET tag = 'z' WHERE id = 2");
 
@@ -368,35 +356,11 @@ public abstract class BaseBlobV2RowLevelCopyTest extends AbstractBlobV2CopyTest 
           .coalesce(1)
           .writeTo(fqSrc)
           .append();
-      assertTrue(
-          spark
-                  .sql(
-                      "SELECT COUNT(*) FROM "
-                          + fqSrc
-                          + " WHERE "
-                          + LanceConstant.ROW_ID
-                          + " != "
-                          + LanceConstant.ROW_ADDRESS)
-                  .first()
-                  .getLong(0)
-              > 0,
-          "expected multi-fragment stable-row-ID source to have rows with _rowid != _rowaddr");
+      assertRowIdDiffersFromAddress(fqSrc, 2, 3);
 
       insertTagRow(fqTgt, 1, keptBlob, "a");
       insertTagRow(fqTgt, 2, oldBlob, "b");
-      assertTrue(
-          spark
-                  .sql(
-                      "SELECT COUNT(*) FROM "
-                          + fqTgt
-                          + " WHERE "
-                          + LanceConstant.ROW_ID
-                          + " != "
-                          + LanceConstant.ROW_ADDRESS)
-                  .first()
-                  .getLong(0)
-              > 0,
-          "expected multi-fragment stable-row-ID target to have rows with _rowid != _rowaddr");
+      assertRowIdDiffersFromAddress(fqTgt, 2);
 
       spark.sql(
           "MERGE INTO "

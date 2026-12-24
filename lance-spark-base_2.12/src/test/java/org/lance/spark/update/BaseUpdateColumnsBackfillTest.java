@@ -368,22 +368,24 @@ public abstract class BaseUpdateColumnsBackfillTest {
       spark.sql(String.format("insert into %s values (1, X'090A')", fullSrcTable));
       spark.sql(String.format("insert into %s values (2, X'0506')", fullSrcTable));
 
-      assertTrue(
+      assertEquals(
+          1L,
           spark
-                  .sql(String.format("select count(*) from %s where _rowid != _rowaddr", fullTable))
-                  .first()
-                  .getLong(0)
-              > 0,
-          "expected multi-fragment stable-row-ID target to have _rowid != _rowaddr");
-      assertTrue(
+              .sql(
+                  String.format(
+                      "select count(*) from %s where id = 2 and _rowid != _rowaddr", fullTable))
+              .first()
+              .getLong(0),
+          "expected id=2 in multi-fragment stable-row-ID target to have _rowid != _rowaddr");
+      assertEquals(
+          1L,
           spark
-                  .sql(
-                      String.format(
-                          "select count(*) from %s where _rowid != _rowaddr", fullSrcTable))
-                  .first()
-                  .getLong(0)
-              > 0,
-          "expected multi-fragment stable-row-ID source to have _rowid != _rowaddr");
+              .sql(
+                  String.format(
+                      "select count(*) from %s where id = 2 and _rowid != _rowaddr", fullSrcTable))
+              .first()
+              .getLong(0),
+          "expected id=2 in multi-fragment stable-row-ID source to have _rowid != _rowaddr");
 
       spark.sql(
           String.format(

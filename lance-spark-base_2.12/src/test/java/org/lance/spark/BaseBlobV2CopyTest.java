@@ -157,19 +157,7 @@ public abstract class BaseBlobV2CopyTest extends AbstractBlobV2CopyTest {
           .coalesce(1)
           .writeTo(fqSrc)
           .append();
-      assertTrue(
-          spark
-                  .sql(
-                      "SELECT COUNT(*) FROM "
-                          + fqSrc
-                          + " WHERE "
-                          + LanceConstant.ROW_ID
-                          + " != "
-                          + LanceConstant.ROW_ADDRESS)
-                  .first()
-                  .getLong(0)
-              > 0,
-          "expected multi-fragment stable-row-ID source to have rows with _rowid != _rowaddr");
+      assertRowIdDiffersFromAddress(fqSrc, 2, 3);
 
       spark
           .createDataFrame(Collections.singletonList(row(0, existingBlob)), idDataBinarySchema())

@@ -38,6 +38,7 @@ import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 public abstract class AbstractBlobV2CopyTest {
 
@@ -220,6 +221,29 @@ public abstract class AbstractBlobV2CopyTest {
           assertArrayEquals(expected[i], bf.read(), "blob bytes mismatch at row " + i);
         }
       }
+    }
+  }
+
+  protected void assertRowIdDiffersFromAddress(String fqTable, int... ids) {
+    for (int id : ids) {
+      List<Row> rows =
+          spark
+              .sql(
+                  "SELECT "
+                      + LanceConstant.ROW_ID
+                      + ", "
+                      + LanceConstant.ROW_ADDRESS
+                      + " FROM "
+                      + fqTable
+                      + " WHERE id = "
+                      + id)
+              .collectAsList();
+      assertEquals(1, rows.size(), "expected exactly one row with id=" + id + " in " + fqTable);
+      Row row = rows.get(0);
+      assertNotEquals(
+          row.getLong(0),
+          row.getLong(1),
+          "expected row id=" + id + " in " + fqTable + " to have _rowid != _rowaddr");
     }
   }
 
