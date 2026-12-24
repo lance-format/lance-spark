@@ -457,6 +457,102 @@ Here we use LanceDB Cloud as an example of the REST namespace:
 | `spark.sql.catalog.{name}.uri`       | ✓        | REST API endpoint URL (e.g., `https://api.lancedb.com`)     |
 | `spark.sql.catalog.{name}.headers.*` | ✗        | HTTP headers for authentication (e.g., `headers.x-api-key`) |
 
+### Apache Polaris Namespace
+
+[Apache Polaris](https://polaris.apache.org/) registers Lance tables through its Generic Table API.
+In `lance.demo.ml.questions`, `lance` is the Spark catalog, `demo` is the Polaris catalog,
+`ml` is the namespace, and `questions` is the table.
+
+#### Start a local Polaris catalog
+
+Use Linux with Docker, Java 17, Python 3.11 and curl 7.71 or later. Run the commands in the
+same shell. This example uses an in-memory catalog and allows local file storage for testing
+only. Spark writes the data on the host. Polaris stores the table location.
+
+```shell
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install pyspark==3.5.5
+
+POLARIS_SECRET=$(python -c 'import secrets; print(secrets.token_hex(16))')
+docker run -d --rm --name lance-polaris -p 127.0.0.1:8181:8181 \
+  -e POLARIS_BOOTSTRAP_CREDENTIALS=POLARIS,root,"$POLARIS_SECRET" \
+  -e polaris.realm-context.realms=POLARIS \
+  -e 'polaris.features."ALLOW_INSECURE_STORAGE_TYPES"=true' \
+  -e 'polaris.features."SUPPORTED_CATALOG_STORAGE_TYPES"=["FILE"]' \
+  -e polaris.readiness.ignore-severe-issues=true \
+  -e quarkus.otel.sdk.disabled=true \
+  apache/polaris:1.9.1
+```
+
+Once Polaris starts, request a token and create the `demo` catalog with a fresh warehouse.
+
+```shell
+POLARIS_TOKEN=$(curl -fsS --retry 30 --retry-delay 1 --retry-all-errors \
+  -u "root:$POLARIS_SECRET" -d grant_type=client_credentials \
+  -d scope=PRINCIPAL_ROLE:ALL http://127.0.0.1:8181/api/catalog/v1/oauth/tokens |
+  python -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+export POLARIS_TOKEN
+export WAREHOUSE="file://$(mktemp -d /tmp/lance-polaris.XXXXXXXX)"
+
+curl -fsS http://127.0.0.1:8181/api/management/v1/catalogs \
+  -H "Authorization: Bearer $POLARIS_TOKEN" -H 'Content-Type: application/json' \
+  -d @- <<EOF
+{
+  "catalog": {
+    "name": "demo",
+    "type": "INTERNAL",
+    "properties": {"default-base-location": "$WAREHOUSE/"},
+    "storageConfigInfo": {"storageType": "FILE", "allowedLocations": ["$WAREHOUSE/"]}
+  }
+}
+EOF
+```
+
+#### Write and read a Lance table
+
+Save the following as `polaris_example.py`. Set `endpoint` to the server URL because the
+adapter appends `/api/catalog`. Pass the access token without the `Bearer` prefix.
+Specify a `LOCATION` under the namespace directory because Polaris can register a generic
+table without returning a storage location.
+
+```python
+import os
+
+from pyspark.sql import SparkSession
+
+spark = (
+    SparkSession.builder.master("local[2]")
+    .appName("lance-polaris")
+    .config("spark.sql.catalog.lance", "org.lance.spark.LanceNamespaceSparkCatalog")
+    .config("spark.sql.catalog.lance.impl", "polaris")
+    .config("spark.sql.catalog.lance.endpoint", "http://127.0.0.1:8181")
+    .config("spark.sql.catalog.lance.auth_token", os.environ["POLARIS_TOKEN"])
+    .getOrCreate()
+)
+
+spark.sql("CREATE NAMESPACE lance.demo.ml")
+spark.sql(f"""
+    CREATE TABLE lance.demo.ml.questions (id INT, question STRING)
+    USING lance
+    LOCATION '{os.environ["WAREHOUSE"]}/ml/questions.lance'
+""")
+spark.sql("INSERT INTO lance.demo.ml.questions VALUES (1, 'What is Lance?')")
+spark.sql("SELECT * FROM lance.demo.ml.questions").show()
+spark.stop()
+```
+
+Run with both the Spark 3.5 / Scala 2.12 bundle and the separate Polaris namespace adapter.
+
+```shell
+spark-submit \
+  --packages org.lance:lance-spark-bundle-3.5_2.12:0.9.0,org.lance:lance-namespace-polaris:0.4.2 \
+  polaris_example.py
+```
+
+The query returns one row with ID `1` and question `What is Lance?`.
+Run `docker stop lance-polaris` to discard the catalog. The data remains in `$WAREHOUSE`.
+
 ### AWS Glue Namespace
 
 AWS Glue is Amazon's managed metastore service that provides a centralized catalog for your data assets.
