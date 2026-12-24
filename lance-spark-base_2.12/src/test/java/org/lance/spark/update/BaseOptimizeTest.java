@@ -21,6 +21,7 @@ import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.operation.CreateIndex;
 import org.lance.spark.LanceDataset;
+import org.lance.spark.LanceSparkCatalogConfig;
 import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.memory.BufferAllocator;
@@ -303,6 +304,11 @@ public abstract class BaseOptimizeTest {
     return "refresh_test.default." + tableName;
   }
 
+  private static String stableRowIdsProperty(boolean enabled) {
+    return String.format(
+        "'%s' = '%s'", LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, enabled);
+  }
+
   @Test
   public void testNoOptimize() {
     prepareDataset();
@@ -315,8 +321,8 @@ public abstract class BaseOptimizeTest {
 
   @Test
   public void testWithFullArgs() {
-    // defer_index_remap = true is not supported on tables with stable row IDs.
-    prepareDataset("'enable_stable_row_ids' = 'false'");
+    // defer_index_remap = true is not supported on tables with stable row IDs in Lance 16.
+    prepareDataset(stableRowIdsProperty(false));
 
     Dataset<Row> result =
         spark.sql(
@@ -355,7 +361,7 @@ public abstract class BaseOptimizeTest {
 
   @Test
   public void testOptimizeDeferIndexRemapRejectedOnStableRowIds() throws Exception {
-    prepareDataset("'enable_stable_row_ids' = 'true'");
+    prepareDataset(stableRowIdsProperty(true));
     String namespaceTable = configureExecutorNamespace(true, "");
     long originalVersion;
     try (org.lance.Dataset dataset = openDataset(tableName)) {
@@ -378,19 +384,19 @@ public abstract class BaseOptimizeTest {
         explicitError.getMessage().contains("defer_index_remap"),
         "Expected error mentioning defer_index_remap, got: " + explicitError.getMessage());
     Assertions.assertTrue(
-        explicitError.getMessage().contains("enable_stable_row_ids"),
-        "Expected error mentioning enable_stable_row_ids, got: " + explicitError.getMessage());
+        explicitError.getMessage().contains("stable row IDs"),
+        "Expected error mentioning stable row IDs, got: " + explicitError.getMessage());
     Assertions.assertEquals(
         0,
         RecordingNamespace.EXECUTOR_INITIALIZATIONS.get(),
-        "OPTIMIZE must fail before launching executor compaction tasks");
+        "OPTIMIZE must fail during planning before launching executor compaction tasks");
     try (org.lance.Dataset dataset = openDataset(tableName)) {
       Assertions.assertEquals(originalVersion, dataset.version());
       Assertions.assertEquals(10, dataset.getFragments().size());
     }
 
-    // Dataset table property lance.compaction.defer_index_remap = 'true' is also rejected up front,
-    // while explicit defer_index_remap = false overrides it.
+    // Dataset table property lance.compaction.defer_index_remap = 'true' is also rejected during
+    // planning, while explicit defer_index_remap = false overrides it.
     spark.sql(
         String.format(
             "alter table %s set tblproperties ('lance.compaction.defer_index_remap' = 'true')",
@@ -402,10 +408,13 @@ public abstract class BaseOptimizeTest {
     Assertions.assertTrue(
         propError.getMessage().contains("defer_index_remap"),
         "Expected error mentioning defer_index_remap, got: " + propError.getMessage());
+    Assertions.assertTrue(
+        propError.getMessage().contains("stable row IDs"),
+        "Expected error mentioning stable row IDs, got: " + propError.getMessage());
     Assertions.assertEquals(
         0,
         RecordingNamespace.EXECUTOR_INITIALIZATIONS.get(),
-        "OPTIMIZE must fail before launching executor compaction tasks");
+        "OPTIMIZE must fail during planning before launching executor compaction tasks");
 
     Dataset<Row> overrideResult =
         spark.sql(
@@ -418,7 +427,7 @@ public abstract class BaseOptimizeTest {
 
   @Test
   public void testOptimizeSucceedsOnStableRowIds() throws Exception {
-    prepareDataset("'enable_stable_row_ids' = 'true'");
+    prepareDataset(stableRowIdsProperty(true));
 
     Dataset<Row> first =
         spark.sql(String.format("optimize %s with (target_rows_per_fragment=5)", fullTable));

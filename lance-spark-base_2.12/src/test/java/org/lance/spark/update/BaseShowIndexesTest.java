@@ -21,6 +21,7 @@ import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.index.vector.VectorIndexParams;
+import org.lance.spark.LanceSparkCatalogConfig;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.utils.Utils;
 
@@ -440,8 +441,9 @@ public abstract class BaseShowIndexesTest {
 
   @Test
   public void testShowIndexesFiltersFragmentReuseIndex() {
-    // Fragment reuse indexes via defer_index_remap = true require non-stable row IDs.
-    prepareDataset("'enable_stable_row_ids' = 'false'");
+    // Fragment reuse indexes via defer_index_remap = true require non-stable row IDs in Lance 16.
+    prepareDataset(
+        String.format("'%s' = 'false'", LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
 
     // Use one index segment over all fragments so compaction rewrites indexed data. Distributed
     // CREATE INDEX produces per-task segments that the compaction planner keeps in separate bins.

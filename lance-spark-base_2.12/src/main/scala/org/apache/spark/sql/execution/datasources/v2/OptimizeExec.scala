@@ -38,7 +38,6 @@ case class OptimizeExec(
 
   // Lance fragment IDs are unsigned 32-bit integers.
   private val MaxFragmentId = 0xFFFFFFFFL
-  private val CompactionDeferIndexRemapConfigKey = "lance.compaction.defer_index_remap"
 
   private def buildOptions(dataset: Dataset): CompactionOptions = {
     val builder = CompactionOptions.builder()
@@ -72,27 +71,6 @@ case class OptimizeExec(
     }
 
     builder.build()
-  }
-
-  private def validateOptions(dataset: Dataset, options: CompactionOptions): Unit = {
-    if (dataset.hasStableRowIds && isDeferIndexRemapEnabled(dataset, options)) {
-      throw new UnsupportedOperationException(
-        "OPTIMIZE with defer_index_remap = true is not supported on tables with stable row IDs " +
-          "(enable_stable_row_ids = true). Run OPTIMIZE without defer_index_remap " +
-          "(or set defer_index_remap = false) to remap indexes eagerly during compaction.")
-    }
-  }
-
-  private def isDeferIndexRemapEnabled(
-      dataset: Dataset,
-      options: CompactionOptions): Boolean = {
-    if (options.getDeferIndexRemap.isPresent) {
-      options.getDeferIndexRemap.get().booleanValue()
-    } else {
-      Option(dataset.getConfig)
-        .flatMap(cfg => Option(cfg.get(CompactionDeferIndexRemapConfigKey)))
-        .exists(_.trim.equalsIgnoreCase("true"))
-    }
   }
 
   private def floatArg(arg: LanceNamedArgument): Float = arg.value match {
@@ -204,7 +182,6 @@ case class OptimizeExec(
         .build()
       try {
         val resolvedOptions = buildOptions(dataset)
-        validateOptions(dataset, resolvedOptions)
         (resolvedOptions, Compaction.planCompaction(dataset, resolvedOptions).getCompactionTasks)
       } finally {
         dataset.close()
