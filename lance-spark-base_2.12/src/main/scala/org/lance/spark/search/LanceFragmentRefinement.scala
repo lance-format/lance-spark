@@ -210,7 +210,8 @@ object LanceFragmentRefinement extends Serializable {
           val ids = query.rowIds.distinct
           val addresses =
             if (stableRowIds)
-              dataset.getRowAddresses(ids.iterator.map(JavaLong.valueOf).toList.asJava)
+              // JNI looks up each position by index.
+              dataset.getRowAddresses(ids.iterator.map(JavaLong.valueOf).toIndexedSeq.asJava)
                 .iterator().asScala.map(address =>
                   if (address == null) -1L else address.longValue())
             else ids.iterator
