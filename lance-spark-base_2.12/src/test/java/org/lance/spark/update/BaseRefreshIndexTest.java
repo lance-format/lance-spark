@@ -189,6 +189,19 @@ public abstract class BaseRefreshIndexTest {
   }
 
   @Test
+  public void testVectorRefreshSizesSegmentsForWholeFragments() {
+    createVectorIndex(IndexType.IVF_FLAT);
+    Set<UUID> initial = segmentUuids();
+    // Eleven equal fragments on ten slots. A simple average would schedule eleven builds.
+    appendVectors(512, 864, 11);
+    Row result = refresh("");
+    Assertions.assertEquals(11L, result.getLong(0));
+    Assertions.assertEquals(6L, result.getLong(1));
+    Assertions.assertEquals(12, coverage().size());
+    Assertions.assertTrue(segmentUuids().containsAll(initial));
+  }
+
+  @Test
   public void testRefreshVectorIndexRejectsBuildOptionsEvenWhenCovered() {
     createVectorIndex(IndexType.IVF_FLAT);
     long before = datasetVersion();
@@ -325,12 +338,16 @@ public abstract class BaseRefreshIndexTest {
   }
 
   private void appendVectors(int start, int end) {
+    appendVectors(start, end, 1);
+  }
+
+  private void appendVectors(int start, int end, int partitions) {
     spark.sql(
         String.format(
             "INSERT INTO %s SELECT cast(id AS int), "
                 + "transform(sequence(0, 7), i -> cast(sin((id + 1D) * (i + 1.2D)) AS float)) "
-                + "FROM range(%d, %d, 1, 1)",
-            fullTable, start, end));
+                + "FROM range(%d, %d, 1, %d)",
+            fullTable, start, end, partitions));
   }
 
   private static int nearestId(Dataset dataset, int id, boolean useIndex) throws Exception {

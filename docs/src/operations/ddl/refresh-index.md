@@ -64,8 +64,10 @@ vectors. After an append, refresh it by name.
     ```
 
 Lance reuses the trained model. Spark uses the uncovered row count and default parallelism to
-choose a target segment size. Each task builds a segment from whole fragments, so the number of
-segments depends on the fragment sizes. The driver publishes all results in one transaction.
+choose a target segment size. Each task builds a segment from whole fragments. If the average
+row budget would require more tasks than the default parallelism, Spark raises the budget to
+stay within that target. For example, three equal fragments at parallelism two produce two segments.
+The driver publishes all results in one transaction.
 If a build fails, the existing index remains visible and you can retry the refresh.
 
 The index must already cover at least one live fragment for Spark to append to it. If it was

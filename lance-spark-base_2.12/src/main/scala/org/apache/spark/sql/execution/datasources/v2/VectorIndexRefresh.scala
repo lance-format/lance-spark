@@ -47,14 +47,11 @@ private[v2] object VectorIndexRefresh {
       initialStorageOptions: Option[Map[String, String]]): (Long, Long) = {
     val name = refresh.resolvedName
     val uncovered = refresh.unindexedFragments
-    val rows = uncovered.foldLeft(0L)((sum, f) => Math.addExact(sum, f.numRows))
-    val parallelism = math.min(uncovered.size, sc.defaultParallelism)
-    // A row bound enables native splitting. Leave each fragment intact, even if it exceeds it.
     val options = OptimizeOptions.builder()
       .indexNames(Collections.singletonList(name))
       .numIndicesToMerge(0)
       .retrain(false)
-      .maxRowsPerSegment(1L + (math.max(1L, rows) - 1L) / parallelism)
+      .maxRowsPerSegment(IndexUtils.vectorSegmentRowLimit(uncovered, sc.defaultParallelism))
       .build()
     val plan = OptimizeIndices.plan(dataset, options)
     val tasks = plan.getTasks.asScala.toList

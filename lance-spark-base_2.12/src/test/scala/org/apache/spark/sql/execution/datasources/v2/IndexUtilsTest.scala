@@ -251,6 +251,19 @@ class IndexUtilsTest {
   }
 
   @Test
+  def vectorSegmentRowLimit_accountsForWholeFragments(): Unit = {
+    assertEquals(20L, IndexUtils.vectorSegmentRowLimit(fragmentWorkloads(10, 10, 10), 2))
+    assertEquals(16L, IndexUtils.vectorSegmentRowLimit(fragmentWorkloads(5, 11, 10).reverse, 2))
+    assertEquals(26L, IndexUtils.vectorSegmentRowLimit(fragmentWorkloads(5, 11, 10), 1))
+    assertEquals(1L, IndexUtils.vectorSegmentRowLimit(fragmentWorkloads(0, 0), 2))
+    // A single large fragment occupies its own slot without forcing the rest into one batch.
+    assertEquals(47L, IndexUtils.vectorSegmentRowLimit(fragmentWorkloads(20, 10, 20, 90), 3))
+    assertThrows(
+      classOf[ArithmeticException],
+      () => IndexUtils.vectorSegmentRowLimit(fragmentWorkloads(Long.MaxValue, 1), 2))
+  }
+
+  @Test
   def batchFragments_respectsNumSegmentsAndDefaults(): Unit = {
     val fragments = fragmentWorkloads(1, 1, 1, 1)
 
