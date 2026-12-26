@@ -13,15 +13,28 @@
  */
 package org.lance.spark.update;
 
+import org.lance.Dataset;
+import org.lance.index.DistanceType;
 import org.lance.index.Index;
 import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
+import org.lance.index.vector.HnswBuildParams;
+import org.lance.index.vector.IvfBuildParams;
+import org.lance.index.vector.PQBuildParams;
+import org.lance.index.vector.RQBuildParams;
+import org.lance.index.vector.SQBuildParams;
+import org.lance.index.vector.VectorIndexParams;
+import org.lance.ipc.Query;
+import org.lance.ipc.ScanOptions;
 import org.lance.operation.CreateIndex;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.utils.Utils;
 
+import org.apache.arrow.dataset.scanner.Scanner;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
@@ -35,6 +48,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -44,6 +58,7 @@ import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -125,6 +140,153 @@ public abstract class BaseRefreshIndexTest {
     Assertions.assertTrue(
         segmentUuids().containsAll(segmentsBefore),
         "Refresh must preserve the segments covering already-indexed fragments");
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = IndexType.class,
+      names = {
+        "IVF_FLAT",
+        "IVF_PQ",
+        "IVF_SQ",
+        "IVF_RQ",
+        "IVF_HNSW_PQ",
+        "IVF_HNSW_SQ",
+        "IVF_HNSW_RQ"
+      })
+  public void testRefreshVectorIndex(IndexType type) throws Exception {
+    createVectorIndex(type);
+    Set<UUID> initial = segmentUuids();
+    spark.sql("ALTER TABLE " + fullTable + " CREATE INDEX other_idx USING zonemap (id)");
+    appendVectors(512, 544);
+    appendVectors(544, 576);
+    long before = datasetVersion();
+
+    Row result =
+        spark.sql("ALTER TABLE " + fullTable + " REFRESH INDEX IDX_ID").collectAsList().get(0);
+    Assertions.assertEquals(2L, result.getLong(0));
+    Assertions.assertEquals(2L, result.getLong(1));
+    Assertions.assertEquals("idx_id", result.getString(2));
+    Assertions.assertEquals(before + 1, datasetVersion());
+    Assertions.assertEquals(3, coverage().size());
+    Assertions.assertTrue(segmentUuids().containsAll(initial));
+    Assertions.assertEquals(initial.size() + 2, segmentUuids().size());
+    Assertions.assertEquals(1, segments("other_idx").get(0).fragments().get().size());
+
+    try (Dataset ds = Utils.openDatasetBuilder(LanceSparkReadOptions.from(tableDir)).build()) {
+      for (int id : List.of(1, 514, 569)) {
+        Assertions.assertEquals(id, nearestId(ds, id, false));
+        Assertions.assertEquals(id, nearestId(ds, id, true));
+      }
+    }
+    Row noOp = refresh("");
+    Assertions.assertEquals(0L, noOp.getLong(0));
+    Assertions.assertEquals(0L, noOp.getLong(1));
+    Assertions.assertEquals(before + 1, datasetVersion());
+  }
+
+  @Test
+  public void testRefreshVectorIndexRejectsBuildOptionsEvenWhenCovered() {
+    createVectorIndex(IndexType.IVF_FLAT);
+    long before = datasetVersion();
+    for (String option : List.of("num_segments = 2", "num_partitions = 8")) {
+      Exception failure =
+          Assertions.assertThrows(Exception.class, () -> refresh("WITH (" + option + ")"));
+      Assertions.assertTrue(causeChain(failure).contains("Omit the WITH clause"));
+    }
+    Assertions.assertEquals(before, datasetVersion());
+  }
+
+  @Test
+  public void testRefreshVectorIndexFailureDoesNotCommitPartialCoverage() throws Exception {
+    createVectorIndex(IndexType.IVF_FLAT);
+    appendVectors(512, 544);
+    appendVectors(544, 576);
+    long before = datasetVersion();
+    Set<UUID> initial = segmentUuids();
+    Path file;
+    try (Dataset ds = Utils.openDatasetBuilder(LanceSparkReadOptions.from(tableDir)).build()) {
+      file =
+          Path.of(
+              tableDir, "data", ds.getFragments().get(2).metadata().getFiles().get(0).getPath());
+    }
+    // One build task can succeed while another cannot read its input.
+    Path hidden = Files.move(file, tempDir.resolve("hidden.lance"));
+    try {
+      Assertions.assertThrows(Exception.class, () -> refresh(""));
+      Assertions.assertEquals(before, datasetVersion());
+      Assertions.assertEquals(initial, segmentUuids());
+    } finally {
+      Files.move(hidden, file);
+    }
+    Assertions.assertEquals(2L, refresh("").getLong(0));
+    Assertions.assertEquals(before + 1, datasetVersion());
+  }
+
+  private void createVectorIndex(IndexType type) {
+    spark.sql(
+        "CREATE TABLE "
+            + fullTable
+            + " (id INT, vector ARRAY<FLOAT>) USING lance "
+            + "TBLPROPERTIES ('vector.arrow.fixed-size-list.size' = '8')");
+    appendVectors(0, 512);
+    IvfBuildParams ivf = new IvfBuildParams.Builder().setNumPartitions(2).build();
+    VectorIndexParams.Builder params =
+        new VectorIndexParams.Builder(ivf).setDistanceType(DistanceType.L2);
+    if (type.name().contains("HNSW")) {
+      params.setHnswParams(new HnswBuildParams.Builder().build());
+    }
+    if (type.name().endsWith("_PQ")) {
+      params.setPqParams(
+          new PQBuildParams.Builder().setNumBits(8).setNumSubVectors(2).setMaxIters(3).build());
+    } else if (type.name().endsWith("_SQ")) {
+      params.setSqParams(new SQBuildParams.Builder().build());
+    } else if (type.name().endsWith("_RQ")) {
+      params.setRqParams(new RQBuildParams.Builder().setNumBits((byte) 5).build());
+    }
+    try (Dataset ds = Utils.openDatasetBuilder(LanceSparkReadOptions.from(tableDir)).build()) {
+      ds.createIndex(
+          List.of("vector"),
+          type,
+          Optional.of("idx_id"),
+          IndexParams.builder().setVectorIndexParams(params.build()).build(),
+          true);
+    }
+  }
+
+  private void appendVectors(int start, int end) {
+    spark.sql(
+        String.format(
+            "INSERT INTO %s SELECT cast(id AS int), "
+                + "transform(sequence(0, 7), i -> cast(sin((id + 1D) * (i + 1.2D)) AS float)) "
+                + "FROM range(%d, %d, 1, 1)",
+            fullTable, start, end));
+  }
+
+  private static int nearestId(Dataset dataset, int id, boolean useIndex) throws Exception {
+    float[] key = new float[8];
+    for (int i = 0; i < key.length; i++) {
+      key[i] = (float) Math.sin((id + 1.0) * (i + 1.2));
+    }
+    // Probe every partition and refine approximate candidates against the original vectors.
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .fastSearch(useIndex)
+            .nearest(
+                new Query.Builder()
+                    .setColumn("vector")
+                    .setKey(key)
+                    .setNprobes(2)
+                    .setRefineFactor(32)
+                    .setK(1)
+                    .setUseIndex(useIndex)
+                    .build())
+            .build();
+    try (Scanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      Assertions.assertTrue(reader.loadNextBatch());
+      return ((IntVector) reader.getVectorSchemaRoot().getVector("id")).get(0);
+    }
   }
 
   /** A refresh with nothing to do must not commit a new version. */

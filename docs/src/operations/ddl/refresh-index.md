@@ -11,8 +11,9 @@ Appending to a table creates new fragments, and an existing index does not cover
 maintained. `REFRESH INDEX` builds index data only for those uncovered fragments and adds it to the
 index, so cost scales with the newly appended data rather than with the table.
 
-This is the incremental counterpart to re-running [CREATE INDEX](./create-index.md), which rebuilds
-every fragment. Both run distributed across Spark executors.
+For scalar indexes, this is the incremental counterpart to re-running
+[CREATE INDEX](./create-index.md), which rebuilds every fragment. Spark can also refresh an
+existing IVF vector index created with the Lance SDK. Both paths run across Spark executors.
 
 [OPTIMIZE INDEX](./optimize-index.md) fills the same missing coverage but runs on the Spark driver
 rather than distributing the build, and can also merge existing segments. Use `REFRESH INDEX` to
@@ -27,6 +28,8 @@ segments after either command.
     ```
 
 ## Options
+
+The following options apply to scalar indexes. For a vector index, omit the `WITH` clause.
 
 | Option         | Type    | Description                                                                                                                                                                                                                        |
 |----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -48,6 +51,22 @@ are accepted as well, and are applied to the segments this command builds. See
 
     ALTER TABLE lance.db.users REFRESH INDEX user_id_idx;
     ```
+
+### Refresh an existing vector index
+
+Suppose the Lance SDK created an IVF index named `embedding_idx` on a table with four-dimensional
+vectors. After an append, refresh it by name.
+
+=== "SQL"
+    ```sql
+    INSERT INTO lance.db.items VALUES (100, array(1F, 2F, 3F, 4F));
+    ALTER TABLE lance.db.items REFRESH INDEX embedding_idx;
+    ```
+
+Lance reuses the trained model. Spark uses the uncovered row count and default parallelism to
+choose a target segment size. Each task builds a segment from whole fragments, so the number of
+segments depends on the fragment sizes. The driver publishes all results in one transaction.
+If a build fails, the existing index remains visible and you can retry the refresh.
 
 ### Refresh after compacting
 
@@ -129,10 +148,9 @@ fragment set the driver planned over.
 
 ## Index Method Options
 
-`REFRESH INDEX` builds its segments from the options in its own `WITH` clause; options you leave out
-fall back to the index type's defaults rather than to whatever the index was built with. Lance
-records a built index's parameters inside the index itself, not as table metadata a command can read
-back, so pass the same options to the refresh that you passed to `CREATE INDEX`:
+For scalar indexes, `REFRESH INDEX` builds its segments from the options in its own `WITH` clause.
+Omitted options use the index type's defaults. Pass the same options to the refresh that you
+passed to `CREATE INDEX`.
 
 === "SQL"
     ```sql
@@ -158,12 +176,12 @@ rebuild is the fix there.
 
 - **Index Methods**: supported for the same methods as
   [CREATE INDEX](./create-index.md#index-methods): `zonemap`, `btree`, `bitmap`, `label_list`,
-  `ngram`, `bloomfilter`, `rtree`, and `fts` (or `inverted`). A vector index cannot be created from
-  Spark SQL either, so refreshing one is rejected and pointed at the Lance SDK rather than at
-  `CREATE INDEX`, which could not build it.
-- `REFRESH INDEX` rejects `train`, `build_mode`, and `rows_per_range`. Use `num_segments` to
-  control how many segments to build for the uncovered fragments.
-- **Method Options Are Not Inherited**: see [Index Method Options](#index-method-options).
+  `ngram`, `bloomfilter`, `rtree`, and `fts` (or `inverted`). Existing IVF vector indexes also
+  support refresh when Lance can split the build. Use the Lance SDK for initial vector index
+  creation and retraining.
+- `REFRESH INDEX` rejects `train`, `build_mode`, and `rows_per_range`. For scalar indexes, use
+  `num_segments` to control how many segments to build for the uncovered fragments.
+- See [Index Method Options](#index-method-options) for scalar index configuration.
 - **Indexes Created Before Coverage Tracking**: a segment that predates fragment coverage tracking
   has no fragment bitmap, so its coverage cannot be determined. `REFRESH INDEX` rejects such an
   index rather than silently rebuilding the whole table; rebuild it with `CREATE INDEX`.

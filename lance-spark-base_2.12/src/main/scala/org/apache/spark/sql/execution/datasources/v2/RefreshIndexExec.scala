@@ -46,23 +46,38 @@ case class RefreshIndexExec(
     val readOptions = lanceDataset.readOptions()
 
     val numSegments = validateArgs()
+    val (nsImpl, nsProps, tableId, initialStorageOpts) =
+      IndexUtils.extractNamespaceInfo(catalog, lanceDataset, readOptions)
 
     val plan = {
-      val ds = Utils.openDatasetBuilder(readOptions).build()
+      val ds = Utils.openDatasetBuilder(readOptions)
+        .initialStorageOptions(initialStorageOpts.map(_.asJava).orNull)
+        .build()
       try {
-        planRefresh(ds, readOptions)
+        val refresh = planRefresh(ds, readOptions)
+        if (refresh.unindexedFragments.isEmpty) {
+          logInfo(
+            s"Index '${refresh.resolvedName}' already covers every fragment; nothing to refresh")
+          return Seq(noOpResult(refresh.resolvedName))
+        }
+        if (VectorIndexRefresh.supports(refresh.indexType)) {
+          val (fragments, segments) = VectorIndexRefresh.run(
+            session.sparkContext,
+            ds,
+            refresh,
+            nsImpl,
+            nsProps,
+            initialStorageOpts)
+          return Seq(new GenericInternalRow(Array[Any](
+            fragments,
+            segments,
+            UTF8String.fromString(refresh.resolvedName))))
+        }
+        refresh
       } finally {
         ds.close()
       }
     }
-
-    if (plan.unindexedFragments.isEmpty) {
-      logInfo(s"Index '${plan.resolvedName}' already covers every fragment; nothing to refresh")
-      return Seq(noOpResult(plan.resolvedName))
-    }
-
-    val (nsImpl, nsProps, tableId, initialStorageOpts) =
-      IndexUtils.extractNamespaceInfo(catalog, lanceDataset, readOptions)
 
     val segments = new ScalarSegmentIndexJob(
       session.sparkContext,
@@ -153,7 +168,13 @@ case class RefreshIndexExec(
     val segments = matched.head._2
 
     val indexType = segments.head.indexType()
-    val method = Option(indexType).flatMap(IndexUtils.methodForIndexType).getOrElse {
+    val method = if (VectorIndexRefresh.supports(indexType)) {
+      require(
+        args.isEmpty,
+        "REFRESH INDEX for a vector index reuses its trained model and sizes segments " +
+          "automatically. Omit the WITH clause.")
+      indexType.name()
+    } else IndexUtils.methodForIndexType(indexType).getOrElse {
       val described = Option(indexType).map(_.name()).getOrElse("unknown")
       throw new UnsupportedOperationException(
         s"Spark SQL cannot build index type $described, so '$indexName' cannot be refreshed here. " +
