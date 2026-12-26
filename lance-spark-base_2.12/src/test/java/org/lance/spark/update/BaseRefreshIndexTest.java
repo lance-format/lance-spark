@@ -19,6 +19,10 @@ import org.lance.index.Index;
 import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
+import org.lance.index.OptimizeOptions;
+import org.lance.index.optimize.IndexSegmentResult;
+import org.lance.index.optimize.OptimizeIndices;
+import org.lance.index.optimize.OptimizeIndicesPlan;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.index.vector.HnswBuildParams;
 import org.lance.index.vector.IvfBuildParams;
@@ -58,7 +62,6 @@ import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -189,7 +192,13 @@ public abstract class BaseRefreshIndexTest {
   public void testRefreshVectorIndexRejectsBuildOptionsEvenWhenCovered() {
     createVectorIndex(IndexType.IVF_FLAT);
     long before = datasetVersion();
-    for (String option : List.of("num_segments = 2", "num_partitions = 8")) {
+    for (String option :
+        List.of(
+            "NUM_SEGMENTS = 2",
+            "num_partitions = 8",
+            "train = true",
+            "build_mode = 'range'",
+            "rows_per_range = 100")) {
       Exception failure =
           Assertions.assertThrows(Exception.class, () -> refresh("WITH (" + option + ")"));
       Assertions.assertTrue(causeChain(failure).contains("Omit the WITH clause"));
@@ -213,7 +222,9 @@ public abstract class BaseRefreshIndexTest {
     // One build task can succeed while another cannot read its input.
     Path hidden = Files.move(file, tempDir.resolve("hidden.lance"));
     try {
-      Assertions.assertThrows(Exception.class, () -> refresh(""));
+      Exception failure = Assertions.assertThrows(Exception.class, () -> refresh(""));
+      Assertions.assertTrue(
+          causeChain(failure).contains(file.getFileName().toString()), causeChain(failure));
       Assertions.assertEquals(before, datasetVersion());
       Assertions.assertEquals(initial, segmentUuids());
     } finally {
@@ -223,7 +234,64 @@ public abstract class BaseRefreshIndexTest {
     Assertions.assertEquals(before + 1, datasetVersion());
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testRefreshDoesNotTrainVectorIndexWithoutLiveCoverage(boolean trained) {
+    createVectorIndex(IndexType.IVF_FLAT, trained);
+    if (trained) {
+      // Retire every indexed fragment while retaining the uncovered append.
+      appendVectors(512, 544);
+      try (Dataset ds = Utils.openDatasetBuilder(LanceSparkReadOptions.from(tableDir)).build()) {
+        ds.delete("id < 512");
+      }
+    }
+    long before = datasetVersion();
+    Set<UUID> initial = segmentUuids();
+    Assertions.assertFalse(initial.isEmpty());
+
+    Exception error = Assertions.assertThrows(Exception.class, () -> refresh(""));
+    Assertions.assertTrue(
+        causeChain(error).contains("no live indexed fragments"), causeChain(error));
+    Assertions.assertEquals(before, datasetVersion());
+    Assertions.assertEquals(initial, segmentUuids());
+  }
+
+  @Test
+  public void testStaleVectorRefreshCannotResurrectDroppedIndex() {
+    createVectorIndex(IndexType.IVF_FLAT);
+    appendVectors(512, 544);
+    LanceSparkReadOptions readOptions = LanceSparkReadOptions.from(tableDir);
+    try (Dataset ds = Utils.openDatasetBuilder(readOptions).build()) {
+      OptimizeOptions options =
+          OptimizeOptions.builder()
+              .indexNames(List.of("idx_id"))
+              .numIndicesToMerge(0)
+              .retrain(false)
+              .maxRowsPerSegment(32L)
+              .build();
+      OptimizeIndicesPlan plan = OptimizeIndices.plan(ds, options);
+      IndexSegmentResult build = plan.getTasks().get(0).execute(ds).orElseThrow();
+      IndexSegmentResult merged = plan.getMerges().get(0).execute(ds, List.of(build)).orElseThrow();
+
+      // Use a second handle to put a DROP between planning and the native commit.
+      try (Dataset other = Utils.openDatasetBuilder(readOptions).build()) {
+        other.dropIndex("idx_id");
+      }
+      long afterDrop = datasetVersion();
+      Exception error =
+          Assertions.assertThrows(
+              Exception.class, () -> OptimizeIndices.commit(ds, List.of(merged), options));
+      Assertions.assertTrue(causeChain(error).contains("commit conflict"), causeChain(error));
+      Assertions.assertEquals(afterDrop, datasetVersion());
+      Assertions.assertTrue(segments().isEmpty());
+    }
+  }
+
   private void createVectorIndex(IndexType type) {
+    createVectorIndex(type, true);
+  }
+
+  private void createVectorIndex(IndexType type, boolean train) {
     spark.sql(
         "CREATE TABLE "
             + fullTable
@@ -246,11 +314,13 @@ public abstract class BaseRefreshIndexTest {
     }
     try (Dataset ds = Utils.openDatasetBuilder(LanceSparkReadOptions.from(tableDir)).build()) {
       ds.createIndex(
-          List.of("vector"),
-          type,
-          Optional.of("idx_id"),
-          IndexParams.builder().setVectorIndexParams(params.build()).build(),
-          true);
+          IndexOptions.builder(
+                  List.of("vector"),
+                  type,
+                  IndexParams.builder().setVectorIndexParams(params.build()).build())
+              .withIndexName("idx_id")
+              .train(train)
+              .build());
     }
   }
 
