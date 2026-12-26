@@ -49,8 +49,8 @@ object LanceFragmentRefinement extends Serializable {
    * Input requires `queryId: long`, `vector: array<float>` and `candidateRowIds: array<long>`.
    * Each input row represents one search and should have a unique `queryId`. The row IDs are
    * logical Lance row IDs from the version in `readOptions`. Output contains `queryId`,
-   * `rowId`, `distance` and one-based
-   * `rank`. Share the same read version and distance metric as the candidate search.
+   * `rowId`, `distance` and one-based `rank`.
+   * Share the same read version and distance metric as the candidate search.
    *
    * {{{
    * val hits = LanceFragmentRefinement.refine(
@@ -91,6 +91,7 @@ object LanceFragmentRefinement extends Serializable {
       if (!rows.hasNext) Iterator.empty
       else {
         val dataset = openForTask(readOptions)
+        val stableRowIds = dataset.hasStableRowIds()
         rows.flatMap { case (row, inputId) =>
           require(!row.anyNull, "queryId, vector and candidateRowIds must be non-null")
           val queryId = row.getLong(0)
@@ -101,11 +102,15 @@ object LanceFragmentRefinement extends Serializable {
           require(vector.nonEmpty, s"query $queryId has an empty vector")
           val rowIds = row.getSeq[JavaLong](2).distinct
           require(!rowIds.contains(null), s"query $queryId has a null candidate row ID")
-          val addresses = dataset.getRowAddresses(rowIds.asJava)
+          // Physical IDs are already addresses. Avoid a JNI round trip per query in that case.
+          val addresses =
+            if (stableRowIds && rowIds.nonEmpty)
+              dataset.getRowAddresses(rowIds.asJava).iterator().asScala
+            else rowIds.iterator
           val maxRows = Math.max(1L, MaxProjectedBytes / (8L + 4L * vector.length)).toInt
-          rowIds.iterator.zip(addresses.iterator().asScala)
+          rowIds.iterator.zip(addresses)
             .collect {
-              case (rowId, address) if address != null =>
+              case (rowId, address) if address != null && address.longValue() != -1L =>
                 (FragmentAwareJoinUtils.extractFragmentId(address.longValue()), rowId.longValue())
             }
             .toVector.groupBy(_._1).iterator.flatMap { case (fragment, entries) =>

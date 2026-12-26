@@ -19,9 +19,10 @@ import org.apache.arrow.vector.complex.FixedSizeListVector
 import org.apache.arrow.vector.types.FloatingPointPrecision
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
 import org.apache.spark.sql.SparkSession
-import org.junit.jupiter.api.Assertions.{assertEquals, assertThrows, assertTrue}
-import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Assertions.{assertEquals, assertThrows}
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.lance.Dataset
 import org.lance.index.DistanceType
 import org.lance.ipc.ScanOptions
@@ -33,10 +34,11 @@ import java.nio.file.Path
 import java.util.{Arrays, Collections}
 
 class LanceFragmentRefinementTest {
-  @Test
-  def matchesUnpartitionedRefinement(@TempDir root: Path): Unit = {
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def matchesUnpartitionedRefinement(stable: Boolean, @TempDir root: Path): Unit = {
     val uri = root.resolve("refinement.lance").toString
-    writeFixture(uri)
+    writeFixture(uri, stable)
     val spark = SparkSession.builder()
       .master("local[2]")
       .appName("lance-fragment-refinement-test")
@@ -50,9 +52,9 @@ class LanceFragmentRefinementTest {
       val dataset = Utils.openDatasetBuilder(latest).build()
       val shared =
         try {
-          assertTrue(dataset.hasStableRowIds())
+          assertEquals(stable, dataset.hasStableRowIds())
           assertEquals(3, dataset.getFragments.size())
-          val rowIds = stableRowIds(dataset)
+          val rowIds = readRowIds(dataset, stable)
           Seq(0, 2, 3, 5, 6, 8, 2).map(rowIds(_))
         } finally {
           dataset.close()
@@ -63,46 +65,60 @@ class LanceFragmentRefinementTest {
         (3L, Seq(0f, 0f), Seq.empty[Long]))
         .toDF("queryId", "vector", "candidateRowIds").repartition(2)
       val k = 3
-      val metric = DistanceType.L2
-      assertThrows(
-        classOf[IllegalArgumentException],
-        () =>
-          LanceFragmentRefinement.refine(candidates, latest, "vector", metric, k, 3))
       val reference = Utils.openDatasetBuilder(latest).build()
-      val (options, expected) =
-        try {
-          val readOptions = latest.withRef(LanceRef.ofMain(reference.getVersion.getId))
-          val queryVectors = Array(Array(2.5f, 2.5f), Array(6.1f, 6.1f))
-          val result = reference.refineVectorCandidates(
+      try {
+        val options = latest.withRef(LanceRef.ofMain(reference.getVersion.getId))
+        assertThrows(
+          classOf[IllegalArgumentException],
+          () =>
+            LanceFragmentRefinement.refine(candidates, latest, "vector", DistanceType.L2, k, 3))
+        assertThrows(
+          classOf[IllegalArgumentException],
+          () =>
+            LanceFragmentRefinement.refine(
+              candidates,
+              options,
+              "vector",
+              DistanceType.Hamming,
+              k,
+              3))
+        assertThrows(
+          classOf[IllegalArgumentException],
+          () =>
+            LanceFragmentRefinement.refine(candidates, options, "vector", DistanceType.L2, 0, 3))
+
+        // Move the table head past the version that supplied the candidates.
+        val writer = Utils.openDatasetBuilder(latest).build()
+        try writer.delete("id = 2")
+        finally writer.close()
+        val queryVectors = Array(Array(2.5f, 2.5f), Array(6.1f, 6.1f))
+        for (metric <- Seq(DistanceType.L2, DistanceType.Cosine, DistanceType.Dot)) {
+          val expected = reference.refineVectorCandidates(
             "vector",
             metric,
             queryVectors,
             Array(shared.toArray, shared.toArray),
             k)
-          (readOptions, result)
-        } finally {
-          reference.close()
+          val actual = LanceFragmentRefinement.refine(candidates, options, "vector", metric, k, 3)
+            .orderBy("queryId", "rank").collect()
+          assertEquals(2 * k, actual.length)
+          for (query <- expected.indices; offset <- 0 until k) {
+            val hit = actual(query * k + offset)
+            assertEquals(query.toLong + 1, hit.getLong(0))
+            assertEquals(expected(query)(offset).getRowId, hit.getLong(1))
+            assertEquals(expected(query)(offset).getDistance, hit.getFloat(2))
+            assertEquals(offset + 1, hit.getInt(3))
+          }
         }
-      assertThrows(
-        classOf[IllegalArgumentException],
-        () =>
-          LanceFragmentRefinement.refine(candidates, options, "vector", DistanceType.Hamming, k, 3))
-      val actual = LanceFragmentRefinement.refine(candidates, options, "vector", metric, k, 3)
-        .orderBy("queryId", "rank").collect()
-      assertEquals(2 * k, actual.length)
-      for (query <- expected.indices; offset <- 0 until k) {
-        val hit = actual(query * k + offset)
-        assertEquals(query.toLong + 1, hit.getLong(0))
-        assertEquals(expected(query)(offset).getRowId, hit.getLong(1))
-        assertEquals(expected(query)(offset).getDistance, hit.getFloat(2))
-        assertEquals(offset + 1, hit.getInt(3))
+      } finally {
+        reference.close()
       }
     } finally {
       spark.stop()
     }
   }
 
-  private def writeFixture(uri: String): Unit = {
+  private def writeFixture(uri: String, stable: Boolean): Unit = {
     val schema = new Schema(Arrays.asList(
       Field.notNullable("id", new ArrowType.Int(32, true)),
       new Field(
@@ -122,11 +138,11 @@ class LanceFragmentRefinementTest {
         ids.setSafe(index, index)
         vectors.setNotNull(index)
         values.setSafe(2 * index, index.toFloat)
-        values.setSafe(2 * index + 1, index.toFloat)
+        values.setSafe(2 * index + 1, 1.0f)
       }
       root.setRowCount(9)
       Dataset.write().allocator(allocator).reader(reader).uri(uri)
-        .maxRowsPerFile(3).maxRowsPerGroup(3).enableStableRowIds(true).execute().close()
+        .maxRowsPerFile(3).maxRowsPerGroup(3).enableStableRowIds(stable).execute().close()
     } finally {
       reader.close()
       root.close()
@@ -134,7 +150,7 @@ class LanceFragmentRefinementTest {
     }
   }
 
-  private def stableRowIds(dataset: Dataset): Seq[Long] = {
+  private def readRowIds(dataset: Dataset, stable: Boolean): Seq[Long] = {
     val scanner =
       dataset.newScan(new ScanOptions.Builder().withRowId(true).withRowAddress(true).build())
     val reader = scanner.scanBatches()
@@ -151,7 +167,7 @@ class LanceFragmentRefinementTest {
       }
       val sorted = rows.result().sortBy(_._1)
       assertEquals(9, sorted.length)
-      assertTrue(sorted.exists { case (_, id, address) => id != address })
+      assertEquals(stable, sorted.exists { case (_, id, address) => id != address })
       sorted.map(_._2)
     } finally {
       reader.close()
