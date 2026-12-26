@@ -14,7 +14,8 @@
 package org.lance.spark.search
 
 import org.apache.spark.{HashPartitioner, TaskContext}
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.types.{ArrayType, FloatType, LongType}
 import org.lance.Dataset
 import org.lance.index.DistanceType
@@ -39,12 +40,13 @@ object LanceFragmentRefinement extends Serializable {
       vector: Array[Float],
       rowIds: Array[Long]) {
     def projectedBytes: Long = rowIds.length.toLong * (8L + 4L * vector.length)
+    def maxRows: Int = Math.max(1L, MaxProjectedBytes / (8L + 4L * vector.length)).toInt
   }
 
   private case class Scored(rowId: Long, distance: Float)
 
   /**
-   * Re-score caller-selected candidate IDs together when they belong to the same data fragment.
+   * Re-score candidates in bounded native batches within each input partition, without a shuffle.
    *
    * Input requires `queryId: long`, `vector: array<float>` and `candidateRowIds: array<long>`.
    * Each input row represents one search and should have a unique `queryId`. The row IDs are
@@ -54,8 +56,20 @@ object LanceFragmentRefinement extends Serializable {
    *
    * {{{
    * val hits = LanceFragmentRefinement.refine(
-   *   candidates, readOptions, "embedding", DistanceType.L2, k = 10, numPartitions = 32)
+   *   candidates, readOptions, "embedding", DistanceType.L2, k = 10)
    * }}}
+   */
+  def refine(
+      candidates: DataFrame,
+      readOptions: LanceSparkReadOptions,
+      column: String,
+      metric: DistanceType,
+      k: Int): DataFrame =
+    run(candidates, readOptions, column, metric, k, None)
+
+  /**
+   * Route candidates to fragment owners across input partitions, then merge their top-k results.
+   * This adds two shuffles and can improve read sharing for candidates spread across many tasks.
    */
   def refine(
       candidates: DataFrame,
@@ -64,8 +78,18 @@ object LanceFragmentRefinement extends Serializable {
       metric: DistanceType,
       k: Int,
       numPartitions: Int): DataFrame = {
-    require(k > 0, s"k must be positive, got $k")
     require(numPartitions > 0, s"numPartitions must be positive, got $numPartitions")
+    run(candidates, readOptions, column, metric, k, Some(new HashPartitioner(numPartitions)))
+  }
+
+  private def run(
+      candidates: DataFrame,
+      readOptions: LanceSparkReadOptions,
+      column: String,
+      metric: DistanceType,
+      k: Int,
+      owners: Option[HashPartitioner]): DataFrame = {
+    require(k > 0, s"k must be positive, got $k")
     require(column != null && column.nonEmpty, "column must be a non-empty vector column name")
     require(
       metric == DistanceType.L2 || metric == DistanceType.Cosine || metric == DistanceType.Dot,
@@ -87,43 +111,16 @@ object LanceFragmentRefinement extends Serializable {
       },
       "expected queryId: long, vector: array<float> and candidateRowIds: array<long>")
 
-    val routed = input.rdd.zipWithUniqueId().mapPartitions { rows =>
-      if (!rows.hasNext) Iterator.empty
-      else {
-        val dataset = openForTask(readOptions)
-        val stableRowIds = dataset.hasStableRowIds()
-        rows.flatMap { case (row, inputId) =>
-          require(!row.anyNull, "queryId, vector and candidateRowIds must be non-null")
-          val queryId = row.getLong(0)
-          val vector = row.getSeq[JavaFloat](1).iterator.map { value =>
-            require(value != null, s"query $queryId has a null vector element")
-            value.floatValue()
-          }.toArray
-          require(vector.nonEmpty, s"query $queryId has an empty vector")
-          val rowIds = row.getSeq[JavaLong](2).distinct
-          require(!rowIds.contains(null), s"query $queryId has a null candidate row ID")
-          // Physical IDs are already addresses. Avoid a JNI round trip per query in that case.
-          val addresses =
-            if (stableRowIds && rowIds.nonEmpty)
-              dataset.getRowAddresses(rowIds.asJava).iterator().asScala
-            else rowIds.iterator
-          val maxRows = Math.max(1L, MaxProjectedBytes / (8L + 4L * vector.length)).toInt
-          rowIds.iterator.zip(addresses)
-            .collect {
-              case (rowId, address) if address != null && address.longValue() != -1L =>
-                (FragmentAwareJoinUtils.extractFragmentId(address.longValue()), rowId.longValue())
-            }
-            .toVector.groupBy(_._1).iterator.flatMap { case (fragment, entries) =>
-              entries.iterator.map(_._2).grouped(maxRows).map { ids =>
-                fragment -> FragmentWork(inputId, queryId, vector, ids.toArray)
-              }
-            }
-        }
-      }
+    val queries = input.rdd.zipWithUniqueId().map { case (row, inputId) =>
+      decode(row, inputId)
+    }.filter(_.rowIds.nonEmpty)
+    val grouped = owners match {
+      // A single group per input partition lets Lance fetch shared IDs across queries in one take.
+      case None => queries.map(query => 0 -> query)
+      case Some(partitioner) =>
+        route(queries, readOptions).repartitionAndSortWithinPartitions(partitioner)
     }
-
-    val fragmentOwners = new HashPartitioner(numPartitions)
-    val partial = routed.repartitionAndSortWithinPartitions(fragmentOwners).mapPartitions { rows =>
+    val partial = grouped.mapPartitions { rows =>
       val pending = rows.buffered
       if (!pending.hasNext) Iterator.empty
       else {
@@ -139,24 +136,42 @@ object LanceFragmentRefinement extends Serializable {
             batch += work
             bytes += work.projectedBytes
           }
-          // A single vector may exceed the estimate. Process it on its own.
-          if (batch.isEmpty) batch += pending.next()._2
-          val results = dataset.refineVectorCandidates(
-            column,
-            metric,
-            batch.iterator.map(_.vector).toArray,
-            batch.iterator.map(_.rowIds).toArray,
-            k)
-          batch.iterator.zip(results.iterator).map { case (work, hits) =>
-            (work.inputId, (work.queryId, hits.map(hit => Scored(hit.getRowId, hit.getDistance))))
+          // Split an oversized query before reading and merge its results in this task.
+          if (batch.isEmpty) {
+            val query = pending.next()._2
+            val hits = query.rowIds.distinct.grouped(query.maxRows).map { ids =>
+              val result = dataset.refineVectorCandidates(
+                column,
+                metric,
+                Array(query.vector),
+                Array(ids),
+                k)
+              result.head.map(hit => Scored(hit.getRowId, hit.getDistance))
+            }.reduce((left, right) => mergeTopK(left, right, k))
+            Iterator.single((query.inputId, (query.queryId, hits)))
+          } else {
+            val results = dataset.refineVectorCandidates(
+              column,
+              metric,
+              batch.iterator.map(_.vector).toArray,
+              batch.iterator.map(_.rowIds).toArray,
+              k)
+            batch.iterator.zip(results.iterator).map { case (work, hits) =>
+              (work.inputId, (work.queryId, hits.map(hit => Scored(hit.getRowId, hit.getDistance))))
+            }
           }
         }
       }
     }
 
-    val hits = partial
-      .reduceByKey(fragmentOwners, (left, right) => (left._1, mergeTopK(left._2, right._2, k)))
-      .values
+    val ranked = owners match {
+      case None => partial
+      case Some(partitioner) =>
+        partial.reduceByKey(
+          partitioner,
+          (left, right) => (left._1, mergeTopK(left._2, right._2, k)))
+    }
+    val hits = ranked.values
       .flatMap { case (queryId, hits) =>
         hits.iterator.zipWithIndex.map { case (hit, offset) =>
           (queryId, hit.rowId, hit.distance, offset + 1)
@@ -166,6 +181,52 @@ object LanceFragmentRefinement extends Serializable {
     import spark.implicits._
     spark.createDataset(hits).toDF("queryId", "rowId", "distance", "rank")
   }
+
+  private def decode(row: Row, inputId: Long): FragmentWork = {
+    require(!row.anyNull, "queryId, vector and candidateRowIds must be non-null")
+    val queryId = row.getLong(0)
+    val vector = row.getSeq[JavaFloat](1).iterator.map { value =>
+      require(value != null, s"query $queryId has a null vector element")
+      value.floatValue()
+    }.toArray
+    require(vector.nonEmpty, s"query $queryId has an empty vector")
+    val ids = row.getSeq[JavaLong](2).iterator.map { id =>
+      require(id != null, s"query $queryId has a null candidate row ID")
+      id.longValue()
+    }.toArray
+    FragmentWork(inputId, queryId, vector, ids)
+  }
+
+  private def route(
+      queries: RDD[FragmentWork],
+      options: LanceSparkReadOptions): RDD[(Int, FragmentWork)] =
+    queries.mapPartitions { rows =>
+      if (!rows.hasNext) Iterator.empty
+      else {
+        val dataset = openForTask(options)
+        val stableRowIds = dataset.hasStableRowIds()
+        rows.flatMap { query =>
+          // Physical IDs are already addresses. Only stable IDs require an extra lookup.
+          val ids = query.rowIds.distinct
+          val addresses =
+            if (stableRowIds)
+              dataset.getRowAddresses(ids.iterator.map(JavaLong.valueOf).toList.asJava)
+                .iterator().asScala.map(address =>
+                  if (address == null) -1L else address.longValue())
+            else ids.iterator
+          ids.iterator.zip(addresses)
+            .collect {
+              case (id, address) if address != -1L =>
+                (FragmentAwareJoinUtils.extractFragmentId(address), id)
+            }
+            .toVector.groupBy(_._1).iterator.flatMap { case (fragment, entries) =>
+              entries.iterator.map(_._2).grouped(query.maxRows).map { chunk =>
+                fragment -> query.copy(rowIds = chunk.toArray)
+              }
+            }
+        }
+      }
+    }
 
   private def openForTask(options: LanceSparkReadOptions): Dataset = {
     val dataset = Utils.openDatasetBuilder(options).build()

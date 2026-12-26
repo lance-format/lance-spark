@@ -106,12 +106,23 @@ import org.lance.spark.search.LanceFragmentRefinement
 
 val readOptions = LanceSparkReadOptions.from(uri).withRef(LanceRef.ofMain(candidateVersion))
 val hits = LanceFragmentRefinement.refine(
+  candidates, readOptions, "embedding", DistanceType.L2, k = 10)
+
+// To share reads across input partitions, explicitly request fragment routing.
+val routed = LanceFragmentRefinement.refine(
   candidates, readOptions, "embedding", DistanceType.L2, k = 10, numPartitions = 32)
 ```
 
-Spark routes the candidates by physical fragment and Lance reads shared candidate rows
-together for each fragment batch. The connector merges the exact top results for each
-input row and returns `queryId`, `rowId`, `distance` and a one-based `rank`. Use
+Omit `numPartitions` to batch queries within each input partition without a shuffle.
+Lance reads shared candidate rows once per batch. Each batch targets at most 512 queries
+and 32 MiB of projected candidate data. The connector splits oversized candidate lists
+and merges their top results in the same task.
+
+Set `numPartitions` to group candidates by physical fragment across input partitions.
+This adds two shuffles to route candidates and merge exact top results. Consider this
+when many tasks would otherwise fetch the same remote vectors.
+
+Both forms return `queryId`, `rowId`, `distance` and a one-based `rank`. Use
 `orderBy("queryId", "rank")` if you need ordered output. Use direct dataset
 read options with a numeric version. Tags and namespace-backed table options are
 unsupported. Empty candidate lists, deleted rows, and null stored vectors produce no

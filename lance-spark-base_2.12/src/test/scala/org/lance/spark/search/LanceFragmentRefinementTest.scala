@@ -87,6 +87,14 @@ class LanceFragmentRefinementTest {
           () =>
             LanceFragmentRefinement.refine(candidates, options, "vector", DistanceType.L2, 0, 3))
 
+        assertThrows(
+          classOf[IllegalArgumentException],
+          () => LanceFragmentRefinement.refine(candidates, latest, "vector", DistanceType.L2, k))
+        assertThrows(
+          classOf[IllegalArgumentException],
+          () =>
+            LanceFragmentRefinement.refine(candidates, options, "vector", DistanceType.L2, k, 0))
+
         // Move the table head past the version that supplied the candidates.
         val writer = Utils.openDatasetBuilder(latest).build()
         try writer.delete("id = 2")
@@ -101,6 +109,9 @@ class LanceFragmentRefinementTest {
             k)
           val actual = LanceFragmentRefinement.refine(candidates, options, "vector", metric, k, 3)
             .orderBy("queryId", "rank").collect()
+          val local = LanceFragmentRefinement.refine(candidates, options, "vector", metric, k)
+          assertEquals(candidates.rdd.getNumPartitions, local.rdd.getNumPartitions)
+          assertEquals(actual.toList, local.orderBy("queryId", "rank").collect().toList)
           assertEquals(2 * k, actual.length)
           for (query <- expected.indices; offset <- 0 until k) {
             val hit = actual(query * k + offset)
@@ -110,6 +121,14 @@ class LanceFragmentRefinementTest {
             assertEquals(offset + 1, hit.getInt(3))
           }
         }
+        // Cross a full native batch boundary and read the final partial batch in the same task.
+        val repeated = (0 until 513).map(i => (i.toLong, Seq(0f, 0f), shared))
+          .toDF("queryId", "vector", "candidateRowIds").coalesce(1)
+        val matches =
+          LanceFragmentRefinement.refine(repeated, options, "vector", DistanceType.L2, 1)
+            .collect()
+        assertEquals((0L until 513L).toSet, matches.iterator.map(_.getLong(0)).toSet)
+        assertEquals(Set(shared.head), matches.iterator.map(_.getLong(1)).toSet)
       } finally {
         reference.close()
       }
