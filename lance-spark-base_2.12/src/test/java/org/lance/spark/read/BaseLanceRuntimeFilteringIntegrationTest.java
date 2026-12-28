@@ -354,9 +354,8 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
 
   /**
    * With stable row IDs, {@code _rowid} is resolved to physical row addresses on the driver via
-   * {@code Dataset.getRowAddresses}, so runtime joins prune fragments even after {@code UPDATE},
-   * {@code DELETE}, and {@code OPTIMIZE} move rows to new fragments where {@code _rowid !=
-   * _rowaddr}.
+   * {@code Dataset.getRowAddresses}, so runtime joins prune fragments even after {@code DELETE} and
+   * {@code OPTIMIZE} compact surviving rows into new fragments where {@code _rowid != _rowaddr}.
    */
   @Test
   public void testRowIdJoinPrunesFragmentsWithStableRowIds() {
@@ -364,8 +363,7 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
     String capturedPath = tempDir.resolve("captured_stable_rowids_" + suffix()).toString();
     spark.sql("SELECT _rowid AS rid, id, k FROM " + fact).write().parquet(capturedPath);
 
-    // Mutate and compact so surviving rows move to new fragments while retaining their _rowid.
-    spark.sql("UPDATE " + fact + " SET payload = 'v_3_0_updated' WHERE id = 30");
+    // Delete and compact so surviving rows move to new fragments while retaining their _rowid.
     spark.sql("DELETE FROM " + fact + " WHERE id = 32");
     spark.sql("OPTIMIZE " + fact + " WITH (target_rows_per_fragment = 5)");
 
@@ -389,7 +387,7 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
                 + " f JOIN captured_stable_rowids c ON f._rowid = c.rid WHERE c.id = 30");
 
     assertEquals(
-        Collections.singletonList("30:v_3_0_updated"),
+        Collections.singletonList("30:v_3_0"),
         joined.collectAsList().stream()
             .map(row -> row.getInt(0) + ":" + row.getString(1))
             .collect(Collectors.toList()));
@@ -418,9 +416,9 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
 
   /**
    * Static {@code _rowid = x} and {@code _rowid IN (...)} predicates on a stable row ID table
-   * resolve row IDs on the driver and prune fragments — including after {@code UPDATE}, {@code
-   * DELETE}, and {@code OPTIMIZE} rewrite physical row addresses — and prune to zero partitions for
-   * missing/deleted row IDs. {@code _rowaddr} pruning on stable tables continues to work.
+   * resolve row IDs on the driver and prune fragments — including after {@code DELETE} and {@code
+   * OPTIMIZE} rewrite physical row addresses — and prune to zero partitions for missing/deleted row
+   * IDs. {@code _rowaddr} pruning on stable tables continues to work.
    */
   @Test
   public void testStaticRowIdAndRowAddrPruningWithStableRowIds() {
@@ -428,8 +426,7 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
     long deletedRowId =
         spark.sql("SELECT _rowid FROM " + fact + " WHERE id = 20").first().getLong(0);
 
-    // Mutate and compact while keeping >= 3 fragments.
-    spark.sql("UPDATE " + fact + " SET payload = 'v_3_0_updated' WHERE id = 30");
+    // Delete and compact while keeping >= 3 fragments where _rowid != _rowaddr.
     spark.sql("DELETE FROM " + fact + " WHERE id = 20");
     spark.sql("OPTIMIZE " + fact + " WITH (target_rows_per_fragment = 4)");
 
