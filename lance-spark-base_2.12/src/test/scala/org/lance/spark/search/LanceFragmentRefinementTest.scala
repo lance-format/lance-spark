@@ -18,7 +18,7 @@ import org.apache.arrow.vector.{Float4Vector, IntVector, UInt8Vector, VectorSche
 import org.apache.arrow.vector.complex.FixedSizeListVector
 import org.apache.arrow.vector.types.FloatingPointPrecision
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{Row, SparkSession}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertThrows}
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
@@ -38,14 +38,8 @@ class LanceFragmentRefinementTest {
   @ValueSource(booleans = Array(true, false))
   def matchesUnpartitionedRefinement(stable: Boolean, @TempDir root: Path): Unit = {
     val uri = root.resolve("refinement.lance").toString
-    writeFixture(uri, stable)
-    val spark = SparkSession.builder()
-      .master("local[2]")
-      .appName("lance-fragment-refinement-test")
-      .config("spark.ui.enabled", "false")
-      .config("spark.sql.codegen.fallback", "false")
-      .config("spark.sql.shuffle.partitions", "3")
-      .getOrCreate()
+    writeFixture(uri, stable, Seq.tabulate(9)(i => Array(i.toFloat, 1f)), rowsPerFile = 3)
+    val spark = newSession()
     try {
       import spark.implicits._
       val latest = LanceSparkReadOptions.from(uri)
@@ -137,31 +131,113 @@ class LanceFragmentRefinementTest {
     }
   }
 
-  private def writeFixture(uri: String, stable: Boolean): Unit = {
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def skipsNonFiniteDistancesBeforeTopK(stable: Boolean, @TempDir root: Path): Unit = {
+    val spark = newSession()
+    try {
+      val tiny = Array(1e-30f, 1e-30f)
+      val exact = Array(1f, 0f)
+      val uri = root.resolve("finite.lance").toString
+      writeFixture(uri, stable, Seq(tiny, Array(Float.MaxValue, 0f), exact), rowsPerFile = 2)
+      // Cosine norm underflow must not displace the exact match at k=1. Squared L2
+      // overflow must not fill a spare slot at k=2. Neither expectation uses native scores.
+      checkBoth(spark, uri, stable, Seq(0, 2), exact, DistanceType.Cosine, 1, Seq(2 -> 0f))
+      checkBoth(spark, uri, stable, Seq(1, 2), exact, DistanceType.L2, 2, Seq(2 -> 0f))
+
+      // 2,048 distinct IDs in one fragment exceed 32 MiB by the projected row ID bytes.
+      // The exact match is alone in the second chunk. The runner-up is in the first.
+      val wideUri = root.resolve("oversized.lance").toString
+      val query = exact.padTo(4096, 0f)
+      val opposite = Array(-1f, 0f).padTo(4096, 0f)
+      val rows = Seq(tiny.padTo(4096, 0f), Array(0f, 1f).padTo(4096, 0f)) ++
+        Seq.fill(2045)(opposite) :+ query
+      writeFixture(wideUri, stable, rows, rowsPerFile = rows.size)
+      checkBoth(
+        spark,
+        wideUri,
+        stable,
+        rows.indices,
+        query,
+        DistanceType.Cosine,
+        2,
+        Seq(2047 -> 0f, 1 -> 1f))
+    } finally {
+      spark.stop()
+    }
+  }
+
+  private def checkBoth(
+      spark: SparkSession,
+      uri: String,
+      stable: Boolean,
+      indices: Seq[Int],
+      query: Array[Float],
+      metric: DistanceType,
+      k: Int,
+      expected: Seq[(Int, Float)]): Unit = {
+    import spark.implicits._
+    val latest = LanceSparkReadOptions.from(uri)
+    val dataset = Utils.openDatasetBuilder(latest).build()
+    try {
+      val options = latest.withRef(LanceRef.ofMain(dataset.getVersion.getId))
+      val ids = readRowIds(dataset, stable)
+      val candidates = Seq((1L, query.toSeq, indices.map(ids(_))))
+        .toDF("queryId", "vector", "candidateRowIds")
+      val hits = expected.zipWithIndex.map { case ((index, distance), rank) =>
+        Row(1L, ids(index), distance, rank + 1)
+      }
+      val local = LanceFragmentRefinement.refine(candidates, options, "vector", metric, k)
+      val routed = LanceFragmentRefinement.refine(candidates, options, "vector", metric, k, 2)
+      for (result <- Seq(local, routed)) {
+        assertEquals(hits, result.collect().sortBy(_.getInt(3)).toSeq)
+      }
+    } finally {
+      dataset.close()
+    }
+  }
+
+  private def newSession(): SparkSession =
+    SparkSession.builder()
+      .master("local[2]")
+      .appName("lance-fragment-refinement-test")
+      .config("spark.ui.enabled", "false")
+      .config("spark.sql.codegen.fallback", "false")
+      .config("spark.sql.shuffle.partitions", "3")
+      .getOrCreate()
+
+  private def writeFixture(
+      uri: String,
+      stable: Boolean,
+      rows: Seq[Array[Float]],
+      rowsPerFile: Int): Unit = {
+    val dim = rows.head.length
     val schema = new Schema(Arrays.asList(
       Field.notNullable("id", new ArrowType.Int(32, true)),
       new Field(
         "vector",
-        FieldType.notNullable(new ArrowType.FixedSizeList(2)),
+        FieldType.notNullable(new ArrowType.FixedSizeList(dim)),
         Collections.singletonList(
           Field.notNullable("item", new ArrowType.FloatingPoint(FloatingPointPrecision.SINGLE))))))
     val allocator = new RootAllocator()
     val root = VectorSchemaRoot.create(schema, allocator)
     val reader = new SingleBatchArrowReader(allocator, root)
     try {
-      root.allocateNew()
       val ids = root.getVector("id").asInstanceOf[IntVector]
       val vectors = root.getVector("vector").asInstanceOf[FixedSizeListVector]
       val values = vectors.getDataVector.asInstanceOf[Float4Vector]
-      for (index <- 0 until 9) {
+      vectors.setInitialCapacity(rows.size)
+      root.allocateNew()
+      for (index <- rows.indices) {
         ids.setSafe(index, index)
         vectors.setNotNull(index)
-        values.setSafe(2 * index, index.toFloat)
-        values.setSafe(2 * index + 1, 1.0f)
+        val vector = rows(index)
+        for (j <- vector.indices) values.setSafe(dim * index + j, vector(j))
       }
-      root.setRowCount(9)
+      root.setRowCount(rows.size)
       Dataset.write().allocator(allocator).reader(reader).uri(uri)
-        .maxRowsPerFile(3).maxRowsPerGroup(3).enableStableRowIds(stable).execute().close()
+        .maxRowsPerFile(rowsPerFile).maxRowsPerGroup(rowsPerFile)
+        .enableStableRowIds(stable).execute().close()
     } finally {
       reader.close()
       root.close()
@@ -170,8 +246,8 @@ class LanceFragmentRefinementTest {
   }
 
   private def readRowIds(dataset: Dataset, stable: Boolean): Seq[Long] = {
-    val scanner =
-      dataset.newScan(new ScanOptions.Builder().withRowId(true).withRowAddress(true).build())
+    val scanner = dataset.newScan(new ScanOptions.Builder()
+      .columns(Collections.singletonList("id")).withRowId(true).withRowAddress(true).build())
     val reader = scanner.scanBatches()
     val rows = Vector.newBuilder[(Int, Long, Long)]
     try {
@@ -185,8 +261,11 @@ class LanceFragmentRefinementTest {
         }
       }
       val sorted = rows.result().sortBy(_._1)
-      assertEquals(9, sorted.length)
-      assertEquals(stable, sorted.exists { case (_, id, address) => id != address })
+      assertEquals(dataset.countRows(), sorted.length.toLong)
+      assertEquals(stable, dataset.hasStableRowIds())
+      if (dataset.getFragments.size() > 1) {
+        assertEquals(stable, sorted.exists { case (_, id, address) => id != address })
+      }
       sorted.map(_._2)
     } finally {
       reader.close()

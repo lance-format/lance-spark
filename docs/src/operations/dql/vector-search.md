@@ -125,6 +125,10 @@ when many tasks would otherwise fetch the same remote vectors.
 Both forms return `queryId`, `rowId`, `distance` and a one-based `rank`. Use
 `orderBy("queryId", "rank")` if you need ordered output. Use direct dataset
 read options with a numeric version. Tags and namespace-backed table options are
-unsupported. Empty candidate lists, deleted rows, and null stored vectors produce no
-hits. The vector column must be a fixed-size list of Float32 values. Supported metrics
-are L2, cosine, and dot product.
+unsupported. The vector column must be a fixed-size list of Float32 values. Supported
+metrics are L2, cosine, and dot product.
+
+Each query returns at most `k` hits. Lance skips deleted rows, null stored vectors and
+candidates with non-finite distances before ranking. Even finite Float32 inputs can
+produce a non-finite distance through cosine norm underflow or squared L2 overflow.
+An empty candidate list or a query with no valid candidates returns no rows.
