@@ -25,14 +25,19 @@ import java.util.Optional;
  * A way of organizing the data of Lance tables by their keys. Providers other than the built-in one
  * are found through {@link java.util.ServiceLoader} and selected by {@link #name()}.
  *
- * <p>What a provider keeps on a table to recognize it belongs in the table metadata, under keys
- * that start with its name and a dot: replacing the table removes those keys. A provider must be
- * installed in every session that writes to or replaces its tables: a session without it takes them
- * for plain tables and leaves those keys on a table it replaces.
+ * <p>An existing table belongs to the provider named by the newest {@link
+ * org.lance.ClusteringDefinition} it holds. What else a provider keeps on a table belongs in the
+ * table metadata, under keys that start with its name and a dot. Replacing the table removes both.
+ * A provider must be installed in every session that writes to its tables: a session without it
+ * takes them for plain tables, and gives a table replacing one of them keys only when the statement
+ * names a provider.
  */
 public interface ClusteringSchemeProvider {
 
-  /** Unique name a statement, catalog or session selects this provider by. */
+  /**
+   * Unique name a statement, catalog or session selects this provider by, and the provider name of
+   * the clustering definitions it registers.
+   */
   String name();
 
   /**
@@ -43,9 +48,9 @@ public interface ClusteringSchemeProvider {
       StructType schema, Transform[] partitioning, Map<String, String> properties);
 
   /**
-   * Returns the scheme of an existing table, or empty when this provider does not organize it. It
-   * is asked whenever lance-spark opens a table, so it should be cheap. The snapshot is borrowed
-   * and stays open.
+   * Returns the scheme of an existing table of this provider, or empty when it cannot tell how the
+   * table is organized. It is asked whenever lance-spark opens such a table, so it should be cheap.
+   * The snapshot is borrowed and stays open.
    */
   Optional<ClusteringScheme> load(TableContext table, Dataset snapshot);
 }

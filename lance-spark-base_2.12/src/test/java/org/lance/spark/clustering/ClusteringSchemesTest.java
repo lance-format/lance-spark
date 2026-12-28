@@ -41,6 +41,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -73,10 +74,18 @@ public class ClusteringSchemesTest {
     }
   }
 
+  @Test
+  public void testFragmentValuesTakeTheFormOfZonemapBounds() {
+    FragmentPartitions.Field field =
+        new FragmentPartitions.Field(
+            "k", Expressions.column("k"), Collections.singletonMap(0, (Object) 7));
+    assertEquals(7L, field.value(0).get());
+  }
+
   /**
    * Registered in the test {@code META-INF/services}. It lays out writes by its first key, and
-   * marks the tables it creates with that key's column in their table metadata so that it loads
-   * them.
+   * registers a clustering definition on the tables it creates, with that key's column in their
+   * table metadata.
    */
   public static class TestProvider implements ClusteringSchemeProvider {
     public static final String NAME = "org.lance.spark.clustering.test";
@@ -87,7 +96,7 @@ public class ClusteringSchemesTest {
     /** Whether a definition of this provider has been registered on a table. */
     public static volatile boolean registered;
 
-    /** The table metadata entry that marks its tables, holding the key column. */
+    /** The table metadata entry of its tables that holds the key column. */
     public static final String KEY_COLUMN = NAME + ".key_column";
 
     /** How many times {@link #load} has been asked about a table. */
@@ -146,8 +155,22 @@ public class ClusteringSchemesTest {
                   UpdateMap.builder()
                       .updates(Collections.singletonMap(TestProvider.KEY_COLUMN, column))
                       .build())
-              .build());
+              .build(),
+          Collections.singletonList(
+              new org.lance.ClusteringDefinition(
+                  current.getMaxClusteringId() + 1,
+                  Collections.singletonList(fieldId(current, column)),
+                  TestProvider.NAME,
+                  1L)));
     }
+  }
+
+  private static int fieldId(Dataset table, String column) {
+    return table.getLanceSchema().fields().stream()
+        .filter(field -> field.getName().equals(column))
+        .findFirst()
+        .get()
+        .getId();
   }
 
   private static final class Scheme implements ClusteringScheme {

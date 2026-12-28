@@ -17,6 +17,7 @@ import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.Transaction;
 import org.lance.operation.Operation;
+import org.lance.operation.UpdateConfig;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkReadOptions;
@@ -24,6 +25,7 @@ import org.lance.spark.LanceSparkWriteOptions;
 
 import java.io.Serializable;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -83,8 +85,23 @@ public final class TableContext implements Serializable {
    * table's versions. The caller closes the returned dataset.
    */
   public Dataset commit(Dataset base, Operation operation) {
+    return execute(base, operation, null);
+  }
+
+  /**
+   * Like {@link #commit(Dataset, Operation)}, and in the same commit makes {@code definitions} the
+   * complete list of the table's clustering definitions; an empty list removes them all.
+   */
+  public Dataset commit(
+      Dataset base, UpdateConfig operation, List<org.lance.ClusteringDefinition> definitions) {
+    return execute(base, operation, definitions);
+  }
+
+  private Dataset execute(
+      Dataset base, Operation operation, List<org.lance.ClusteringDefinition> definitions) {
     CommitBuilder builder =
         new CommitBuilder(base)
+            .clusteringDefinitions(definitions)
             .writeParams(
                 LanceRuntime.mergeStorageOptions(
                     readOptions.getStorageOptions(), initialStorageOptions));

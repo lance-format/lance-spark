@@ -13,9 +13,12 @@
  */
 package org.lance.spark.clustering;
 
+import org.lance.spark.read.ZoneValues;
+
 import org.apache.spark.sql.connector.expressions.Expression;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -42,13 +45,15 @@ public class FragmentPartitions {
     /**
      * @param column the dotted name of the field's column
      * @param expression the column, or a bucket transform of it; null when no fragment has a value
-     * @param values the value of each fragment whose rows all hold one value in the column, in the
-     *     form of zonemap bounds (see {@code ZoneValues}); for a bucket field, the column value
+     * @param values the value of each fragment whose rows all hold one value in the column, as
+     *     Spark holds it or in the form of zonemap bounds; for a bucket field, the column value
      */
     public Field(String column, Expression expression, Map<Integer, Object> values) {
       this.column = column;
       this.expression = expression;
-      this.values = Collections.unmodifiableMap(values);
+      // Scans compare the values in the form of zonemap bounds, in which every integer is a Long.
+      this.values = new HashMap<>();
+      values.forEach((id, value) -> this.values.put(id, ZoneValues.fromSpark(value)));
     }
 
     public String column() {
@@ -59,7 +64,10 @@ public class FragmentPartitions {
       return expression;
     }
 
-    /** The value every row of the fragment holds, or empty when that cannot be told. */
+    /**
+     * The value every row of the fragment holds, in the form of zonemap bounds (see {@link
+     * ZoneValues}), or empty when that cannot be told.
+     */
     public Optional<Object> value(int fragmentId) {
       return Optional.ofNullable(values.get(fragmentId));
     }

@@ -19,6 +19,8 @@ import org.lance.operation.UpdateMap;
 import org.lance.spark.sharding.ShardingClusteringSchemeProvider;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,6 +49,16 @@ public final class ClusteringSchemes {
    */
   public static ClusteringSchemeProvider byName(String name) {
     List<String> names = new ArrayList<>();
+    ClusteringSchemeProvider found = find(name, names);
+    if (found == null) {
+      throw new IllegalArgumentException(
+          "No clustering scheme provider is named '" + name + "'; the available ones are " + names);
+    }
+    return found;
+  }
+
+  /** The provider of the given name, or null; adds the names of all available ones to names. */
+  private static ClusteringSchemeProvider find(String name, List<String> names) {
     names.add(DEFAULT.name());
     ClusteringSchemeProvider found = DEFAULT.name().equals(name) ? DEFAULT : null;
     for (ClusteringSchemeProvider provider : installed()) {
@@ -64,10 +76,6 @@ public final class ClusteringSchemes {
         found = provider;
       }
     }
-    if (found == null) {
-      throw new IllegalArgumentException(
-          "No clustering scheme provider is named '" + name + "'; the available ones are " + names);
-    }
     return found;
   }
 
@@ -77,15 +85,19 @@ public final class ClusteringSchemes {
   }
 
   /**
-   * Returns how an existing table is organized: by the first installed provider whose {@code load}
-   * returns a scheme for it, else by the built-in provider (a table with a MemWAL sharding spec),
-   * else as a plain table.
+   * Returns how an existing table is organized: by its {@link #registrant} when that is installed
+   * and returns a scheme for it, else by the built-in provider (a table with a MemWAL sharding
+   * spec), else as a plain table. No other provider is asked.
    */
   public static Resolved resolve(TableContext table, Dataset snapshot) {
-    for (ClusteringSchemeProvider provider : installed()) {
-      Optional<ClusteringScheme> scheme = provider.load(table, snapshot);
-      if (scheme.isPresent()) {
-        return new Resolved(provider.name(), scheme.get());
+    String registrant = registrant(snapshot);
+    if (registrant != null) {
+      ClusteringSchemeProvider provider = find(registrant, new ArrayList<>());
+      if (provider != null) {
+        Optional<ClusteringScheme> scheme = provider.load(table, snapshot);
+        if (scheme.isPresent()) {
+          return new Resolved(registrant, scheme.get());
+        }
       }
     }
     return DEFAULT
@@ -95,30 +107,38 @@ public final class ClusteringSchemes {
   }
 
   /**
-   * Removes from a replaced table the table metadata that providers keep under keys starting with
-   * their name and a dot. Replacing a table keeps its table metadata, but the new table must not be
-   * loaded as organized the way the old one was.
+   * The name of the provider that registered the newest clustering definition of a table, installed
+   * or not; null when the table has no definition.
    */
-  public static Dataset clearProviderMetadata(TableContext table, Dataset replaced) {
-    List<String> prefixes = new ArrayList<>();
-    prefixes.add(DEFAULT.name() + ".");
-    for (ClusteringSchemeProvider provider : installed()) {
-      prefixes.add(provider.name() + ".");
+  public static String registrant(Dataset snapshot) {
+    return snapshot.getClusteringDefinitions().stream()
+        .max(Comparator.comparingLong(org.lance.ClusteringDefinition::getId))
+        .map(org.lance.ClusteringDefinition::getProvider)
+        .orElse(null);
+  }
+
+  /**
+   * Removes the clustering definitions of a replaced table, with the table metadata their providers
+   * keep under keys starting with their name and a dot. Replacing a table keeps both, but the new
+   * table must not be loaded as organized the way the old one was.
+   */
+  public static Dataset clearDefinitions(TableContext table, Dataset replaced) {
+    List<org.lance.ClusteringDefinition> definitions = replaced.getClusteringDefinitions();
+    if (definitions.isEmpty()) {
+      return replaced;
     }
     Map<String, String> removed = new HashMap<>();
     for (String key : replaced.getTableMetadata().keySet()) {
-      if (prefixes.stream().anyMatch(key::startsWith)) {
+      if (definitions.stream().anyMatch(held -> key.startsWith(held.getProvider() + "."))) {
         removed.put(key, null);
       }
-    }
-    if (removed.isEmpty()) {
-      return replaced;
     }
     return table.commit(
         replaced,
         UpdateConfig.builder()
             .tableMetadataUpdates(UpdateMap.builder().updates(removed).replace(false).build())
-            .build());
+            .build(),
+        Collections.emptyList());
   }
 
   /** The scheme of a table and the name of the provider it comes from; null for a plain table. */

@@ -356,10 +356,23 @@ public abstract class BasePartitionedWriteTest {
       assertEquals(TestProvider.NAME, shownProperties(table).get("clustering_scheme"));
       assertEquals("region", shownProperties(table).get("partition_by"));
 
-      // Replaced by a table without keys, it is a plain table: the provider no longer loads it.
+      // Replaced by a table with keys, it stays with its provider without naming it.
+      spark.sql(
+          "CREATE OR REPLACE TABLE "
+              + table
+              + " USING lance PARTITIONED BY (kind) AS SELECT 1 AS id, 'a' AS kind");
+      assertEquals(TestProvider.NAME, shownProperties(table).get("clustering_scheme"));
+      assertEquals("kind", shownProperties(table).get("partition_by"));
+
+      // Replaced by a table without keys, it is a plain table, which no provider is asked about.
       spark.sql("CREATE OR REPLACE TABLE " + table + " USING lance AS SELECT 2 AS id");
+      TestProvider.LOAD_CALLS.set(0);
       spark.sql("INSERT INTO " + table + " SELECT 3 AS id");
       assertEquals(2, spark.table(table).count());
+      assertEquals(0, TestProvider.LOAD_CALLS.get());
+      try (org.lance.Dataset replaced = open(table)) {
+        assertFalse(replaced.getTableMetadata().containsKey(TestProvider.KEY_COLUMN));
+      }
       assertFalse(shownProperties(table).containsKey("clustering_scheme"));
       assertFalse(shownProperties(table).containsKey("partition_by"));
     } finally {

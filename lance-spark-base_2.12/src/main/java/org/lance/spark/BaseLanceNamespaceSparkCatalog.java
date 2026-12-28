@@ -1018,15 +1018,14 @@ public abstract class BaseLanceNamespaceSparkCatalog
       }
       return null;
     }
-    // A replaced table that has a sharding spec stays with the built-in provider unless named.
-    ClusteringSchemeProvider provider =
-        name == null
-                && replaced != null
-                && !SparkLanceShardingUtils.isEmpty(
-                    SparkLanceShardingUtils.firstShardingSpec(replaced))
-            ? ClusteringSchemes.defaultProvider()
-            : clusteringSchemeProvider(name);
-    return provider.define(schema, keys, properties);
+    // A replaced table stays with its provider unless the statement names one.
+    if (name == null && replaced != null) {
+      name =
+          SparkLanceShardingUtils.isEmpty(SparkLanceShardingUtils.firstShardingSpec(replaced))
+              ? ClusteringSchemes.registrant(replaced)
+              : ClusteringSchemes.defaultProvider().name();
+    }
+    return clusteringSchemeProvider(name).define(schema, keys, properties);
   }
 
   /** {@link #defineClustering} for a table being replaced, closing it if the statement fails. */

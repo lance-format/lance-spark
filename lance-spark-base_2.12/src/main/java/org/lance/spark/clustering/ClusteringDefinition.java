@@ -26,9 +26,11 @@ public interface ClusteringDefinition {
   WriteLayout layoutForWrite(StructType writeSchema, Map<String, String> writeOptions);
 
   /**
-   * Applies the organization to the table once the statement has committed {@code current}. Returns
-   * the dataset at the version it leaves the table at; the caller closes it when it is not {@code
-   * current}.
+   * Applies the organization to the table once the statement has committed {@code current}, which
+   * holds no clustering definition. A provider other than the built-in one registers one under its
+   * name, see {@link TableContext#commit(Dataset, org.lance.operation.UpdateConfig,
+   * java.util.List)}, since that is what the table is recognized by. Returns the dataset at the
+   * version it leaves the table at; the caller closes it when it is not {@code current}.
    */
   Dataset register(TableContext table, Dataset current);
 }

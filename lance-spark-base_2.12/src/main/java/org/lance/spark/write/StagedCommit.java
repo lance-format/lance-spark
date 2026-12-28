@@ -178,10 +178,9 @@ public class StagedCommit {
    * clustering of the statement: a replaced table first loses what providers kept on it.
    */
   public void commit(final TableContext table) {
-    final boolean replacing = dataset.isPresent();
     final Dataset committed;
     try {
-      committed = replacing ? commitExistingTable() : commitNewTable();
+      committed = dataset.isPresent() ? commitExistingTable() : commitNewTable();
     } catch (IllegalArgumentException e) {
       if (fileFormatVersion == null) {
         throw e;
@@ -194,8 +193,7 @@ public class StagedCommit {
           e);
     }
     try (Dataset ignored = committed) {
-      final Dataset cleared =
-          replacing ? ClusteringSchemes.clearProviderMetadata(table, committed) : committed;
+      final Dataset cleared = ClusteringSchemes.clearDefinitions(table, committed);
       try {
         registerClusteringDefinition(table, cleared);
       } finally {
