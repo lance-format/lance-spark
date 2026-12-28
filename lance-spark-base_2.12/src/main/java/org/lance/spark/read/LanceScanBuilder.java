@@ -23,8 +23,6 @@ import org.lance.index.IndexDescription;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.ipc.ColumnOrdering;
-import org.lance.memwal.ShardingField;
-import org.lance.memwal.ShardingSpec;
 import org.lance.schema.LanceField;
 import org.lance.schema.LanceSchema;
 import org.lance.spark.LanceConstant;
@@ -32,11 +30,14 @@ import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.LanceSparkSQLProperties;
+import org.lance.spark.clustering.ClusteringSchemes;
+import org.lance.spark.clustering.FragmentPartitions;
+import org.lance.spark.clustering.TableContext;
 import org.lance.spark.internal.ArrowBatchAdapter;
 import org.lance.spark.search.LanceSearchQuery;
 import org.lance.spark.search.LanceSearchScan;
-import org.lance.spark.sharding.SparkLanceShardingUtils;
 import org.lance.spark.utils.BlobUtils;
+import org.lance.spark.utils.BucketHashUtil;
 import org.lance.spark.utils.FieldPathUtils;
 import org.lance.spark.utils.FullTextQueryUtils;
 import org.lance.spark.utils.Optional;
@@ -49,6 +50,7 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
+import org.apache.spark.sql.connector.expressions.BucketTransform;
 import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.FieldReference;
 import org.apache.spark.sql.connector.expressions.NamedReference;
@@ -130,7 +132,8 @@ public class LanceScanBuilder
 
   private final java.util.Map<String, String> namespaceProperties;
 
-  private final ShardingSpec shardingSpec;
+  /** Whether the namespace manages the table's versions; see {@link TableContext}. */
+  private final boolean managedVersioning;
 
   public LanceScanBuilder(
       StructType schema,
@@ -138,7 +141,7 @@ public class LanceScanBuilder
       java.util.Map<String, String> initialStorageOptions,
       String namespaceImpl,
       java.util.Map<String, String> namespaceProperties) {
-    this(schema, readOptions, initialStorageOptions, namespaceImpl, namespaceProperties, null);
+    this(schema, readOptions, initialStorageOptions, namespaceImpl, namespaceProperties, false);
   }
 
   public LanceScanBuilder(
@@ -147,7 +150,7 @@ public class LanceScanBuilder
       java.util.Map<String, String> initialStorageOptions,
       String namespaceImpl,
       java.util.Map<String, String> namespaceProperties,
-      ShardingSpec shardingSpec) {
+      boolean managedVersioning) {
     this.fullSchema = BlobUtils.applyBlobV2DescriptorSchema(schema);
     this.residualFilterColumns = new HashSet<>(BlobUtils.blobV2ColumnNames(this.fullSchema));
     // Blob v1 virtual columns are computed by the connector and do not exist in the Lance
@@ -167,7 +170,7 @@ public class LanceScanBuilder
     this.initialStorageOptions = initialStorageOptions;
     this.namespaceImpl = namespaceImpl;
     this.namespaceProperties = namespaceProperties;
-    this.shardingSpec = shardingSpec;
+    this.managedVersioning = managedVersioning;
   }
 
   /**
@@ -243,10 +246,6 @@ public class LanceScanBuilder
               ? exactEqualityIndexedColumns(dataset, lanceSchema, schema)
               : Collections.emptySet();
       columnsToLoad.addAll(exactEqualityIndexedColumns);
-      ShardingSpec activeShardingSpec =
-          SparkLanceShardingUtils.isEmpty(shardingSpec)
-              ? SparkLanceShardingUtils.firstShardingSpec(dataset)
-              : shardingSpec;
 
       // Pre-compute splits and per-fragment row counts from the same Dataset handle that we
       // already opened above. This provides the live fragment IDs needed for safe sharding
@@ -257,51 +256,38 @@ public class LanceScanBuilder
       boolean rowIdIsRowAddress = !dataset.hasStableRowIds();
       Set<Integer> liveFragmentIds = new HashSet<>(scanPlan.getFragmentRowCounts().keySet());
 
-      for (ShardingField field : SparkLanceShardingUtils.fields(activeShardingSpec)) {
-        columnsToLoad.add(SparkLanceShardingUtils.columnName(field, lanceSchema));
+      // The table's partition fields and the value each fragment holds in them, then the zonemap
+      // stats of those columns and the filter columns, with each column's index coverage. The
+      // memo lets the second load reuse the zonemaps the first one read.
+      TableContext table =
+          new TableContext(
+              readOptions,
+              initialStorageOptions,
+              namespaceImpl,
+              namespaceProperties,
+              managedVersioning);
+      List<FragmentPartitions.Field> partitionFields;
+      ZonemapLoadResult zonemapLoad;
+      try (ZoneStatsLoader.Memo ignored = ZoneStatsLoader.memoize(dataset)) {
+        partitionFields =
+            ClusteringSchemes.load(table, dataset).fragmentPartitions(dataset).fields();
+        for (FragmentPartitions.Field field : partitionFields) {
+          columnsToLoad.add(field.column());
+        }
+        zonemapLoad = loadZonemapStats(dataset, columnsToLoad);
       }
-
-      // Load zonemap stats for all requested columns in one pass, along with each
-      // column's index coverage.
-      ZonemapLoadResult zonemapLoad = loadZonemapStats(getOrOpenDataset(), columnsToLoad);
       Map<String, List<ZoneStats>> zonemapStats = zonemapLoad.stats;
 
-      // Detect sharding-compatible fragments from zonemap stats. Each field checks its column's
-      // zones; if every fragment has a single sharding value, we get a fragment-to-key map.
+      // Report the first partition field valued in every fragment as the scan's grouping key.
       Map<Integer, Object> fragmentShardingKeys = null;
       Expression activeShardingExpression = null;
       String activeShardingColumn = null;
-      for (ShardingField field : SparkLanceShardingUtils.fields(activeShardingSpec)) {
-        String column = SparkLanceShardingUtils.columnName(field, lanceSchema);
-        List<ZoneStats> colStats = zonemapStats.get(column);
-        if (colStats == null || colStats.isEmpty()) {
-          LOG.warn(
-              "Sharding column '{}' (transform={}) has no zonemap stats;"
-                  + " sharding detection disabled",
-              column,
-              field.transform().orElse(null));
-          continue;
-        }
-        // Bucket keys hash zonemap values as the column's Spark type, as the bucket function does.
-        DataType columnType =
-            sparkType(
-                fullSchema,
-                SparkLanceShardingUtils.toClusteringRef(field, lanceSchema).fieldNames());
-        if (columnType == null) {
-          continue;
-        }
-        java.util.Optional<Map<Integer, Object>> keys =
-            SparkLanceShardingUtils.detectFragmentKeys(
-                field, lanceSchema, columnType, colStats, liveFragmentIds);
-        if (keys.isPresent()) {
-          fragmentShardingKeys = keys.get();
-          activeShardingExpression = SparkLanceShardingUtils.toSparkExpression(field, lanceSchema);
-          activeShardingColumn = column;
-          LOG.info(
-              "Detected Lance sharding field {}('{}') with {} fragments",
-              field.transform().orElse(null),
-              column,
-              fragmentShardingKeys.size());
+      for (FragmentPartitions.Field field : partitionFields) {
+        Map<Integer, Object> keys = partitionKeys(field, liveFragmentIds);
+        if (keys != null) {
+          fragmentShardingKeys = keys;
+          activeShardingExpression = field.expression();
+          activeShardingColumn = field.column();
           break;
         }
       }
@@ -771,6 +757,39 @@ public class LanceScanBuilder
     return type;
   }
 
+  /**
+   * The key Spark groups each fragment by: its value in the field, or for a bucket field the bucket
+   * of that value as the bucket function computes it. Null unless every fragment has one.
+   */
+  private Map<Integer, Object> partitionKeys(
+      FragmentPartitions.Field field, Set<Integer> fragmentIds) {
+    Expression expression = field.expression();
+    if (expression == null || fragmentIds.isEmpty()) {
+      return null;
+    }
+    DataType type = sparkType(fullSchema, expression.references()[0].fieldNames());
+    if (type == null) {
+      return null;
+    }
+    Map<Integer, Object> keys = new HashMap<>();
+    for (int fragmentId : fragmentIds) {
+      java.util.Optional<Object> value = field.value(fragmentId);
+      if (!value.isPresent()) {
+        return null;
+      }
+      Object key = value.get();
+      if (expression instanceof BucketTransform) {
+        Object buckets = ((BucketTransform) expression).numBuckets().value();
+        // Zonemap stats widen narrow types, which the bucket function hashes as their own type.
+        key =
+            BucketHashUtil.computeBucketIdFromValue(
+                ZoneValues.toSpark(key, type), ((Number) buckets).intValue());
+      }
+      keys.put(fragmentId, key);
+    }
+    return keys;
+  }
+
   private static ArrowType lanceType(List<LanceField> fields, String[] names) {
     ArrowType type = null;
     for (String name : names) {
@@ -980,36 +999,8 @@ public class LanceScanBuilder
     }
   }
 
-  /** Loads zone stats for every requested column, without consulting index coverage. */
-  private Map<String, List<ZoneStats>> loadStatsForColumns(Dataset dataset, Set<String> columns) {
-    Map<String, List<ZoneStats>> result = new HashMap<>();
-    Schema schema = dataset.getSchema();
-    for (String col : columns) {
-      try {
-        List<ZoneStats> stats = dataset.getZonemapStats(col);
-        if (stats.isEmpty()) {
-          continue;
-        }
-        Field field = findField(schema.getFields(), col);
-        if (field == null) {
-          LOG.debug("Cannot resolve the type of column '{}'; skipping its zonemap stats", col);
-          continue;
-        }
-        List<ZoneStats> sparkStats = ZonemapFragmentPruner.toSparkUnits(stats, field.getType());
-        if (sparkStats != null) {
-          result.put(col, sparkStats);
-        } else {
-          LOG.debug("Zonemap bounds for '{}' do not fit Spark's unit; skipping them", col);
-        }
-      } catch (Exception e) {
-        LOG.debug("Failed to load zonemap stats for column '{}': {}", col, e.getMessage());
-      }
-    }
-    return result;
-  }
-
   /** Resolves a possibly dotted column path to its Arrow field. */
-  private static Field findField(List<Field> fields, String column) {
+  static Field findField(List<Field> fields, String column) {
     for (Field field : fields) {
       if (field.getName().equals(column)) {
         return field;
@@ -1049,7 +1040,7 @@ public class LanceScanBuilder
       return new ZonemapLoadResult(Collections.emptyMap(), Collections.emptyMap());
     }
 
-    Map<String, List<ZoneStats>> stats = loadStatsForColumns(dataset, columns);
+    Map<String, List<ZoneStats>> stats = ZoneStatsLoader.load(dataset, columns);
     if (stats.isEmpty()) {
       return new ZonemapLoadResult(stats, Collections.emptyMap());
     }

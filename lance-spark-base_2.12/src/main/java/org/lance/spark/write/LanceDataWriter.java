@@ -13,19 +13,14 @@
  */
 package org.lance.spark.write;
 
-import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.WriteParams;
-import org.lance.memwal.MemWalIndexDetails;
-import org.lance.memwal.ShardingField;
-import org.lance.memwal.ShardingSpec;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
-import org.lance.spark.sharding.SparkLanceShardingUtils;
+import org.lance.spark.clustering.FragmentKeyFunction;
 import org.lance.spark.utils.BlobReferenceResolver;
 import org.lance.spark.utils.BlobSourceContext;
-import org.lance.spark.utils.Utils;
 import org.lance.spark.write.metric.LanceWriteMetricsTracker;
 
 import org.apache.arrow.c.ArrowArrayStream;
@@ -36,18 +31,13 @@ import org.apache.spark.sql.connector.write.DataWriter;
 import org.apache.spark.sql.connector.write.DataWriterFactory;
 import org.apache.spark.sql.connector.write.WriterCommitMessage;
 import org.apache.spark.sql.types.StructType;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -56,11 +46,10 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 public class LanceDataWriter implements DataWriter<InternalRow> {
-  private static final Logger LOG = LoggerFactory.getLogger(LanceDataWriter.class);
-
   private final Supplier<BufferAndTask> bufferTaskFactory;
-  private final ShardingBatchKeyEvaluator shardingKeyEvaluator;
+  private final FragmentKeyFunction.Evaluator keyEvaluator;
   private final List<FragmentMetadata> completedFragments = new ArrayList<>();
+
   private final LanceWriteMetricsTracker metricsTracker = new LanceWriteMetricsTracker();
 
   /**
@@ -88,21 +77,21 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
       FutureTask<List<FragmentMetadata>> fragmentCreationTask,
       Thread fragmentCreationThread,
       Supplier<BufferAndTask> bufferTaskFactory,
-      ShardingBatchKeyEvaluator shardingKeyEvaluator,
+      FragmentKeyFunction.Evaluator keyEvaluator,
       BlobReferenceResolver blobResolver) {
     this.writeBuffer = writeBuffer;
     this.fragmentCreationThread = fragmentCreationThread;
     this.fragmentCreationTask = fragmentCreationTask;
     this.bufferTaskFactory = bufferTaskFactory;
-    this.shardingKeyEvaluator = shardingKeyEvaluator;
+    this.keyEvaluator = keyEvaluator;
     this.blobResolver = blobResolver;
   }
 
   @Override
   public void write(InternalRow record) throws IOException {
     metricsTracker.incrementRecordsWritten();
-    if (shardingKeyEvaluator != null) {
-      shardingKeyEvaluator.write(record, this::writePartitionedRow);
+    if (keyEvaluator != null) {
+      keyEvaluator.write(record, this::writePartitionedRow);
       return;
     }
     writeBuffer.write(record);
@@ -142,8 +131,8 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
 
   @Override
   public WriterCommitMessage commit() throws IOException {
-    if (shardingKeyEvaluator != null) {
-      shardingKeyEvaluator.flush(this::writePartitionedRow);
+    if (keyEvaluator != null) {
+      keyEvaluator.flush(this::writePartitionedRow);
     }
     writeBuffer.setFinished();
 
@@ -189,8 +178,8 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
   @Override
   public void close() throws IOException {
     try {
-      if (shardingKeyEvaluator != null) {
-        shardingKeyEvaluator.close();
+      if (keyEvaluator != null) {
+        keyEvaluator.close();
       }
     } finally {
       try {
@@ -242,7 +231,7 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
     private final String namespaceImpl;
     private final Map<String, String> namespaceProperties;
     private final List<String> tableId;
-    private final ShardingSpecSnapshot shardingSpec;
+    private final FragmentKeyFunction keyFunction;
 
     /**
      * Per-source blob credential/open contexts keyed by source dataset URI, captured on the driver
@@ -277,7 +266,7 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
         String namespaceImpl,
         Map<String, String> namespaceProperties,
         List<String> tableId,
-        ShardingSpec shardingSpec,
+        FragmentKeyFunction keyFunction,
         Map<String, BlobSourceContext> blobSourceContexts) {
       // Everything passed to writer factory should be serializable
       this.schema = schema;
@@ -286,10 +275,7 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
       this.namespaceImpl = namespaceImpl;
       this.namespaceProperties = namespaceProperties;
       this.tableId = tableId;
-      this.shardingSpec =
-          SparkLanceShardingUtils.isEmpty(shardingSpec)
-              ? null
-              : ShardingSpecSnapshot.from(shardingSpec);
+      this.keyFunction = keyFunction;
       this.blobSourceContexts =
           blobSourceContexts == null ? Collections.emptyMap() : blobSourceContexts;
     }
@@ -335,13 +321,13 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
     }
 
     @Override
-    public DataWriter<InternalRow> createWriter(int partitionId, long taskId) {
+    public LanceDataWriter createWriter(int partitionId, long taskId) {
       LanceRuntime.enableOpenTelemetry();
 
-      ShardingBatchKeyEvaluator shardingKeyEvaluator =
-          shardingSpec == null
+      FragmentKeyFunction.Evaluator keyEvaluator =
+          keyFunction == null
               ? null
-              : new ShardingBatchKeyEvaluator(schema, writeOptions, shardingBinding());
+              : keyFunction.open(schema, writeOptions, initialStorageOptions);
 
       // One resolver per write task, shared across all batches and fragments (rolled by
       // bufferTaskFactory) and closed when the LanceDataWriter is closed. Always created so blob
@@ -355,115 +341,8 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
           initial.task,
           initial.thread,
           () -> buildBufferAndTask(resolver),
-          shardingKeyEvaluator,
+          keyEvaluator,
           resolver);
-    }
-
-    private ShardingBatchKeyEvaluator.ShardingBinding shardingBinding() {
-      // A write that is not pinned to a version creates or replaces the table (see
-      // LanceBatchWrite), and a spec without source ids is the statement's own. A table already at
-      // the location is the one being replaced, so its spec is not the one to shard the rows by.
-      if (writeOptions.getRef() == null && !shardingSpec.hasSourceIds()) {
-        return new ShardingBatchKeyEvaluator.ShardingBinding(shardingSpec.toShardingSpec(), null);
-      }
-      try (Dataset dataset =
-          Utils.openDatasetBuilder(
-                  writeOptions.toBuilder()
-                      .storageOptions(
-                          LanceRuntime.mergeStorageOptions(
-                              writeOptions.getStorageOptions(), initialStorageOptions))
-                      .build())
-              .build()) {
-        Optional<MemWalIndexDetails> details = dataset.memWalIndexDetails();
-        if (details.isPresent() && !details.get().shardingSpecs().isEmpty()) {
-          return new ShardingBatchKeyEvaluator.ShardingBinding(
-              details.get().shardingSpecs().get(0), dataset.getLanceSchema());
-        }
-      } catch (RuntimeException e) {
-        if (shardingSpec.hasSourceIds()) {
-          throw e;
-        }
-        // The spec is the statement's own, which needs no table metadata to be evaluated.
-        LOG.warn("Falling back to in-memory sharding metadata for sharded write", e);
-      }
-      return new ShardingBatchKeyEvaluator.ShardingBinding(shardingSpec.toShardingSpec(), null);
-    }
-
-    private static final class ShardingSpecSnapshot implements Serializable {
-      private static final long serialVersionUID = 1L;
-
-      private final int specId;
-      private final List<ShardingFieldSnapshot> fields;
-
-      private ShardingSpecSnapshot(int specId, List<ShardingFieldSnapshot> fields) {
-        this.specId = specId;
-        this.fields = fields;
-      }
-
-      private static ShardingSpecSnapshot from(ShardingSpec spec) {
-        List<ShardingFieldSnapshot> fields = new ArrayList<>();
-        for (ShardingField field : spec.fields()) {
-          fields.add(ShardingFieldSnapshot.from(field));
-        }
-        return new ShardingSpecSnapshot(spec.specId(), fields);
-      }
-
-      private ShardingSpec toShardingSpec() {
-        List<ShardingField> restored = new ArrayList<>();
-        for (ShardingFieldSnapshot field : fields) {
-          restored.add(field.toShardingField());
-        }
-        return new ShardingSpec(specId, restored);
-      }
-
-      private boolean hasSourceIds() {
-        for (ShardingFieldSnapshot field : fields) {
-          if (!field.sourceIds.isEmpty()) {
-            return true;
-          }
-        }
-        return false;
-      }
-    }
-
-    private static final class ShardingFieldSnapshot implements Serializable {
-      private static final long serialVersionUID = 1L;
-
-      private final String fieldId;
-      private final List<Integer> sourceIds;
-      private final String transform;
-      private final String expression;
-      private final String resultType;
-      private final Map<String, String> parameters;
-
-      private ShardingFieldSnapshot(
-          String fieldId,
-          List<Integer> sourceIds,
-          String transform,
-          String expression,
-          String resultType,
-          Map<String, String> parameters) {
-        this.fieldId = fieldId;
-        this.sourceIds = sourceIds;
-        this.transform = transform;
-        this.expression = expression;
-        this.resultType = resultType;
-        this.parameters = parameters;
-      }
-
-      private static ShardingFieldSnapshot from(ShardingField field) {
-        return new ShardingFieldSnapshot(
-            field.fieldId(),
-            new ArrayList<>(field.sourceIds()),
-            field.transform().orElse(null),
-            field.expression().orElse(null),
-            field.resultType(),
-            new HashMap<>(field.parameters()));
-      }
-
-      private ShardingField toShardingField() {
-        return new ShardingField(fieldId, sourceIds, transform, expression, resultType, parameters);
-      }
     }
   }
 }
