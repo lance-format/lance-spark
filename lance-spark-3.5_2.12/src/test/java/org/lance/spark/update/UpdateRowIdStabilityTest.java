@@ -13,6 +13,12 @@
  */
 package org.lance.spark.update;
 
+import org.lance.Transaction;
+import org.lance.operation.Update;
+import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.utils.FieldPathUtils;
+import org.lance.spark.utils.Utils;
+
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
@@ -21,13 +27,23 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Verifies that SQL UPDATE on a Lance table with stable row IDs preserves _rowid values. Uses the
@@ -298,16 +314,87 @@ public class UpdateRowIdStabilityTest {
   @Test
   public void testIndexedFiltersSeeMergedText() {
     createIndexedTable();
+    Map<Integer, Long> before = readRowIds();
     spark.sql(
         "MERGE INTO "
             + fullTableName
             + " t USING (SELECT 3 AS id, 'purple' AS body UNION ALL SELECT 4, 'orange') s"
             + " ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *");
 
+    Map<Integer, Long> after = readRowIds();
+    assertEquals(before.get(1), after.get(1));
+    assertEquals(before.get(2), after.get(2));
+    assertEquals(before.get(3), after.get(3), "matched MERGE update should preserve _rowid");
+    assertNotNull(after.get(4));
+    assertFalse(before.containsValue(after.get(4)));
     assertEquals(List.of(3), idsWhere("lance_match(body, 'purple')"));
     assertEquals(List.of(4), idsWhere("lance_match(body, 'orange')"));
     assertEquals(List.of(), idsWhere("lance_match(body, 'green')"));
     assertEquals(2L, unindexedRows());
+  }
+
+  @Test
+  public void testMergeIntoPreservesRowIdAndInvalidatesRetainedLance15FtsIndex() throws Exception {
+    Path fixtureCopy = copyFixture("/lance15_srid_fts/merge_fts.lance", "merge_fts.lance");
+    String tablePath = fixtureCopy.toAbsolutePath().toString();
+    fullTableName = catalogName + ".`" + tablePath + "`";
+
+    assertEquals(List.of(2), idsWhere("lance_match(body, 'blue')"));
+    Map<Integer, Long> before = readRowIds();
+
+    spark.sql(
+        "MERGE INTO "
+            + fullTableName
+            + " t USING (SELECT 2 AS id, 'purple' AS body UNION ALL SELECT 4, 'orange') s"
+            + " ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *");
+
+    Map<Integer, Long> after = readRowIds();
+    assertEquals(before.get(1), after.get(1));
+    assertEquals(before.get(2), after.get(2), "matched MERGE update should preserve _rowid");
+    assertEquals(before.get(3), after.get(3));
+    assertNotNull(after.get(4));
+    assertFalse(before.containsValue(after.get(4)));
+
+    assertEquals(List.of(2), idsWhere("lance_match(body, 'purple')"));
+    assertEquals(List.of(), idsWhere("lance_match(body, 'blue')"));
+    assertEquals(List.of(4), idsWhere("lance_match(body, 'orange')"));
+    assertEquals(2L, unindexedRows());
+
+    try (var ds = Utils.openDatasetBuilder(LanceSparkReadOptions.from(tablePath)).build()) {
+      Transaction txn = ds.readTransaction().orElseThrow();
+      Update updateOp = assertInstanceOf(Update.class, txn.operation());
+      assertArrayEquals(
+          FieldPathUtils.allFieldIds(ds.getLanceSchema()),
+          updateOp.fieldsForPreservingFragBitmap(),
+          "MERGE RewriteRows commit should pass all field IDs in fieldsForPreservingFragBitmap");
+    }
+
+    // Rebuilding the retained Lance 15 FTS index on Lance 16 restores full coverage.
+    spark.sql("ALTER TABLE " + fullTableName + " CREATE INDEX body_idx USING fts (body)");
+    assertEquals(0L, unindexedRows());
+    assertEquals(List.of(2), idsWhere("lance_match(body, 'purple')"));
+    assertEquals(List.of(), idsWhere("lance_match(body, 'blue')"));
+    assertEquals(List.of(4), idsWhere("lance_match(body, 'orange')"));
+    assertTrue(after.size() == 4);
+  }
+
+  private Path copyFixture(String resourcePath, String targetDirName)
+      throws IOException, URISyntaxException {
+    URL url = UpdateRowIdStabilityTest.class.getResource(resourcePath);
+    assertNotNull(url, "Missing test fixture resource: " + resourcePath);
+    Path source = Paths.get(url.toURI());
+    Path target = tempDir.resolve(targetDirName);
+    try (Stream<Path> walk = Files.walk(source)) {
+      for (Path p : walk.collect(Collectors.toList())) {
+        Path dest = target.resolve(source.relativize(p));
+        if (Files.isDirectory(p)) {
+          Files.createDirectories(dest);
+        } else {
+          Files.copy(p, dest);
+        }
+      }
+    }
+    return target;
   }
 
   @Test
