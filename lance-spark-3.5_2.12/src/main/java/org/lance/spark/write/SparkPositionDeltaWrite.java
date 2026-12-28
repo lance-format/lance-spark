@@ -32,6 +32,7 @@ import org.lance.spark.clustering.WriteKind;
 import org.lance.spark.clustering.WriteLayout;
 import org.lance.spark.internal.ExecutorNamespace;
 import org.lance.spark.utils.BlobSourceContext;
+import org.lance.spark.utils.FieldPathUtils;
 import org.lance.spark.utils.Utils;
 
 import com.google.common.collect.ImmutableList;
@@ -308,6 +309,12 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
                 .removedFragmentIds(removedFragmentIds)
                 .updatedFragments(updatedFragments)
                 .newFragments(newFragments)
+                // Rewritten rows can change any column, so no index may claim the new fragments.
+                // Lance's merge_insert passes every field id for the same reason.
+                .fieldsForPreservingFragBitmap(
+                    useStableRowIds && !newFragments.isEmpty()
+                        ? FieldPathUtils.allFieldIds(dataset.getLanceSchema())
+                        : new long[0])
                 .updateMode(Optional.of(Update.UpdateMode.RewriteRows))
                 .build();
 

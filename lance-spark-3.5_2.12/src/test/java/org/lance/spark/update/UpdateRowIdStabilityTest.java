@@ -38,7 +38,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Verifies that SQL UPDATE on a Lance table with stable row IDs preserves _rowid values. Uses the
- * native DeltaWriter.update() path with task-level RowIdMeta attachment.
+ * native DeltaWriter.update() path with task-level RowIdMeta attachment. Also checks that indexed
+ * filters stay correct after UPDATE and MERGE rewrite rows on such a table.
  */
 public class UpdateRowIdStabilityTest {
   private SparkSession spark;
@@ -55,11 +56,12 @@ public class UpdateRowIdStabilityTest {
             .appName("update-rowid-stability-test")
             .master("local")
             .config(
-                "spark.sql.extensions", "org.lance.spark.extensions.LanceSparkSessionExtensions")
-            .config(
                 "spark.sql.catalog." + catalogName, "org.lance.spark.LanceNamespaceSparkCatalog")
+            .config("spark.sql.defaultCatalog", catalogName)
             .config("spark.sql.catalog." + catalogName + ".impl", "dir")
             .config("spark.sql.catalog." + catalogName + ".root", tempDir.toString())
+            .config(
+                "spark.sql.extensions", "org.lance.spark.extensions.LanceSparkSessionExtensions")
             .getOrCreate();
 
     spark.sql("CREATE NAMESPACE IF NOT EXISTS " + catalogName + ".default");
@@ -415,12 +417,89 @@ public class UpdateRowIdStabilityTest {
     verifyDataValues(Map.of(1, 15, 2, 20, 3, 35));
   }
 
+  @Test
+  public void testIndexedFiltersSeeUpdatedText() {
+    createIndexedTable();
+    Map<Integer, Long> before = readRowIds();
+    spark.sql("UPDATE " + fullTableName + " SET body = 'purple' WHERE id = 2");
+
+    assertEquals(before, readRowIds());
+    assertEquals(List.of(2), idsWhere("lance_match(body, 'purple')"));
+    assertEquals(List.of(), idsWhere("lance_match(body, 'blue')"));
+    assertEquals(1L, unindexedRows());
+
+    spark.sql("ALTER TABLE " + fullTableName + " REFRESH INDEX body_idx");
+    assertEquals(0L, unindexedRows());
+    assertEquals(List.of(2), idsWhere("lance_match(body, 'purple')"));
+    assertEquals(List.of(), idsWhere("lance_match(body, 'blue')"));
+  }
+
+  @Test
+  public void testIndexedFiltersSeeMergedText() {
+    createIndexedTable();
+    spark.sql(
+        "MERGE INTO "
+            + fullTableName
+            + " t USING (SELECT 3 AS id, 'purple' AS body UNION ALL SELECT 4, 'orange') s"
+            + " ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *");
+
+    assertEquals(List.of(3), idsWhere("lance_match(body, 'purple')"));
+    assertEquals(List.of(4), idsWhere("lance_match(body, 'orange')"));
+    assertEquals(List.of(), idsWhere("lance_match(body, 'green')"));
+    assertEquals(2L, unindexedRows());
+  }
+
+  @Test
+  public void testIndexedFiltersSeeNestedFieldsRewrittenByUpdate() {
+    spark.sql(
+        "CREATE TABLE "
+            + fullTableName
+            + " (id INT NOT NULL, payload STRUCT<body: STRING>)"
+            + " TBLPROPERTIES ('enable_stable_row_ids' = 'true')");
+    spark.sql(
+        "INSERT INTO "
+            + fullTableName
+            + " VALUES (1, named_struct('body', 'red')),"
+            + " (2, named_struct('body', 'blue'))");
+    spark.sql(
+        "ALTER TABLE " + fullTableName + " CREATE INDEX payload_idx USING fts (payload.body)");
+    spark.sql("UPDATE " + fullTableName + " SET payload.body = 'purple' WHERE id = 2");
+
+    assertEquals(1L, unindexedRows());
+    assertEquals(List.of(2), idsWhere("payload.body = 'purple'"));
+  }
+
   private Dataset openNativeDataset() throws Exception {
     TableCatalog catalog =
         (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);
     LanceDataset table =
         (LanceDataset) catalog.loadTable(Identifier.of(new String[] {"default"}, tableName));
     return Utils.openDatasetBuilder(table.readOptions()).build();
+  }
+
+  private long unindexedRows() {
+    return spark.sql("SHOW INDEXES IN " + fullTableName).first().getAs("num_unindexed_rows");
+  }
+
+  private void createIndexedTable() {
+    spark.sql(
+        "CREATE TABLE "
+            + fullTableName
+            + " (id INT NOT NULL, body STRING)"
+            + " TBLPROPERTIES ('enable_stable_row_ids' = 'true')");
+    spark.sql("INSERT INTO " + fullTableName + " VALUES (1, 'red'), (2, 'blue'), (3, 'green')");
+    // Unlike new bitmap indexes, FTS indexes still follow stable row IDs on Lance 15.
+    spark.sql("ALTER TABLE " + fullTableName + " CREATE INDEX body_idx USING fts (body)");
+    assertEquals(List.of(2), idsWhere("lance_match(body, 'blue')"));
+  }
+
+  private List<Integer> idsWhere(String condition) {
+    return spark
+        .sql("SELECT id FROM " + fullTableName + " WHERE " + condition + " ORDER BY id")
+        .collectAsList()
+        .stream()
+        .map(r -> r.getInt(0))
+        .collect(Collectors.toList());
   }
 
   private Map<Integer, Long> readRowIds() {
