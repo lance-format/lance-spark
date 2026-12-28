@@ -21,7 +21,6 @@ import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.internal.ArrowBatchAdapter;
 import org.lance.spark.read.metric.LanceCustomMetrics;
-import org.lance.spark.sharding.SparkLanceShardingUtils;
 import org.lance.spark.utils.BucketHashUtil;
 import org.lance.spark.utils.FullTextQueryUtils;
 import org.lance.spark.utils.Optional;
@@ -30,6 +29,7 @@ import org.lance.spark.utils.Utils;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
 import org.apache.spark.sql.connector.expressions.BucketTransform;
 import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.FieldReference;
@@ -61,7 +61,6 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
-import org.apache.spark.unsafe.types.UTF8String;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import scala.collection.immutable.Map;
@@ -570,7 +569,9 @@ public class LanceScan
                     int fragId = split.getFragments().get(0);
                     Object key = fragmentShardingKeys.get(fragId);
                     if (key != null) {
-                      partKeyRow = SparkLanceShardingUtils.partitionKeyRow(key, partitionKeyType);
+                      partKeyRow =
+                          new GenericInternalRow(
+                              new Object[] {ZoneValues.toSpark(key, partitionKeyType)});
                     }
                   }
                   return new LanceInputPartition(
@@ -1036,7 +1037,7 @@ public class LanceScan
   }
 
   private static String runtimeLiteralFingerprint(Literal<?> literal) {
-    Object value = normalizeLiteral(literal.value());
+    Object value = ZoneValues.fromSpark(literal.value());
     return literal.dataType().sql() + ":" + value.getClass().getName() + ":" + value.toString();
   }
 
@@ -1162,20 +1163,7 @@ public class LanceScan
       Object buckets = ((BucketTransform) shardingExpression).numBuckets().value();
       return BucketHashUtil.computeBucketIdFromValue(value, ((Number) buckets).intValue());
     }
-    return normalizeLiteral(value);
-  }
-
-  private static Object normalizeLiteral(Object value) {
-    if (value instanceof UTF8String) {
-      return value.toString();
-    }
-    if (value instanceof Byte || value instanceof Short || value instanceof Integer) {
-      return ((Number) value).longValue();
-    }
-    if (value instanceof Float) {
-      return ((Float) value).doubleValue();
-    }
-    return value;
+    return ZoneValues.fromSpark(value);
   }
 
   private static Predicate[] concatPredicates(Predicate[] left, Predicate[] right) {
