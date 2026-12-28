@@ -50,6 +50,36 @@ public class TestUtils {
     }
   }
 
+  public static boolean hasStableRowIds(LanceSparkReadOptions readOptions) {
+    try (Dataset dataset = Utils.openDatasetBuilder(readOptions).build()) {
+      return dataset.hasStableRowIds();
+    }
+  }
+
+  /**
+   * Temporarily sets or clears {@link LanceSparkCatalogConfig#TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY}
+   * for {@code action}. Callers should annotate their test class or method with
+   * {@code @ResourceLock(Resources.SYSTEM_PROPERTIES)}.
+   */
+  public static void withDefaultStableRowIdsProperty(String value, Runnable action) {
+    String previous =
+        System.getProperty(LanceSparkCatalogConfig.TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY);
+    try {
+      if (value == null) {
+        System.clearProperty(LanceSparkCatalogConfig.TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY);
+      } else {
+        System.setProperty(LanceSparkCatalogConfig.TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY, value);
+      }
+      action.run();
+    } finally {
+      if (previous == null) {
+        System.clearProperty(LanceSparkCatalogConfig.TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY);
+      } else {
+        System.setProperty(LanceSparkCatalogConfig.TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY, previous);
+      }
+    }
+  }
+
   public static class TestTable1Config {
     public static final String dbPath;
     public static final String datasetName = "test_dataset1";
