@@ -334,7 +334,7 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
    */
   @Test
   public void testRowIdJoinPrunesFragmentsWithoutStableRowIds() {
-    String fact = createFact(defaultCatalog, false, false);
+    String fact = createFact(defaultCatalog, false, false, false);
     Dataset<Row> joined = joinOnCapturedRowIds(fact);
 
     assertEquals(
@@ -876,18 +876,20 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
   }
 
   private String createFact(String catalog, boolean indexed, boolean partitioned) {
-    return createFact(catalog, indexed, partitioned, false);
+    return createFact(catalog, indexed, partitioned, null);
   }
 
   private String createFact(
-      String catalog, boolean indexed, boolean partitioned, boolean stableRowIds) {
+      String catalog, boolean indexed, boolean partitioned, Boolean stableRowIds) {
     String table = catalog + ".default.fact_" + suffix();
+    String stableRowIdsProp =
+        stableRowIds == null
+            ? ""
+            : " TBLPROPERTIES ('enable_stable_row_ids' = '" + stableRowIds + "')";
     spark.sql(
         String.format(
             "CREATE TABLE %s (id INT, k INT, payload STRING) USING lance%s%s",
-            table,
-            partitioned ? " PARTITIONED BY (k)" : "",
-            stableRowIds ? " TBLPROPERTIES ('enable_stable_row_ids' = 'true')" : ""));
+            table, partitioned ? " PARTITIONED BY (k)" : "", stableRowIdsProp));
     for (int key = 0; key < 5; key++) {
       int currentKey = key;
       String values =

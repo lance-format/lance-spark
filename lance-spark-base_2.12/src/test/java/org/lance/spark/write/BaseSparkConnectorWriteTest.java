@@ -1281,7 +1281,7 @@ public abstract class BaseSparkConnectorWriteTest {
           testData
               .write()
               .format(LanceDataSource.name)
-              .option(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS, "false")
+              .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "false")
               .save(dfDisabledPath);
           assertFalse(TestUtils.hasStableRowIds(LanceSparkReadOptions.from(dfDisabledPath)));
 
