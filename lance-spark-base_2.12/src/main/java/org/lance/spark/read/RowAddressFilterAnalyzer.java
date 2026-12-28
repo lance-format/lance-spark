@@ -134,7 +134,9 @@ public final class RowAddressFilterAnalyzer {
     }
 
     // Pass 2: collect all distinct logical _rowid literals from pruning-contributing nodes and
-    // resolve them in a single batched call.
+    // resolve them in a single batched call. On resolution failure, leave rowIdToFragmentId null
+    // so only RowIdConstraint nodes become unconstrained while FragmentConstraint (_rowaddr)
+    // pruning is preserved.
     Set<Long> uniqueRowIds = new LinkedHashSet<>();
     root.collectRowIds(uniqueRowIds);
 
@@ -142,26 +144,30 @@ public final class RowAddressFilterAnalyzer {
     if (!uniqueRowIds.isEmpty()) {
       List<Long> rowIdList = new ArrayList<>(uniqueRowIds);
       List<Long> addresses = rowIdResolver.apply(rowIdList);
-      if (addresses == null || addresses.size() != rowIdList.size()) {
+      if (addresses == null) {
+        // The caller's resolver already logged the failure; degrade only _rowid constraints.
+        rowIdToFragmentId = null;
+      } else if (addresses.size() != rowIdList.size()) {
         LOG.warn(
             "Row ID resolution returned {} addresses for {} row IDs; skipping _rowid pruning",
-            addresses == null ? "null" : addresses.size(),
+            addresses.size(),
             rowIdList.size());
-        return Optional.empty();
-      }
-      rowIdToFragmentId = new HashMap<>(addresses.size());
-      for (int i = 0; i < rowIdList.size(); i++) {
-        Long address = addresses.get(i);
-        if (address != null) {
-          rowIdToFragmentId.put(
-              rowIdList.get(i), FragmentAwareJoinUtils.extractFragmentId(address));
+        rowIdToFragmentId = null;
+      } else {
+        rowIdToFragmentId = new HashMap<>(addresses.size());
+        for (int i = 0; i < rowIdList.size(); i++) {
+          Long address = addresses.get(i);
+          if (address != null) {
+            rowIdToFragmentId.put(
+                rowIdList.get(i), FragmentAwareJoinUtils.extractFragmentId(address));
+          }
         }
       }
     }
 
     // Pass 3: evaluate the constraint tree into target fragment IDs.
     Set<Integer> result = root.evaluate(rowIdToFragmentId);
-    return Optional.of(Collections.unmodifiableSet(result));
+    return result == null ? Optional.empty() : Optional.of(Collections.unmodifiableSet(result));
   }
 
   private static Constraint analyzePredicate(
@@ -327,7 +333,10 @@ public final class RowAddressFilterAnalyzer {
   private interface Constraint {
     void collectRowIds(Set<Long> out);
 
-    /** Returns a fresh mutable set of matching fragment IDs. */
+    /**
+     * Returns a fresh mutable set of matching fragment IDs, or {@code null} when this subtree is
+     * unconstrained (for example, when stable {@code _rowid} resolution failed).
+     */
     Set<Integer> evaluate(Map<Long, Integer> rowIdToFragmentId);
   }
 
@@ -361,6 +370,9 @@ public final class RowAddressFilterAnalyzer {
 
     @Override
     public Set<Integer> evaluate(Map<Long, Integer> rowIdToFragmentId) {
+      if (rowIdToFragmentId == null) {
+        return null;
+      }
       Set<Integer> result = new HashSet<>();
       for (Long rowId : rowIds) {
         Integer fragmentId = rowIdToFragmentId.get(rowId);
@@ -389,9 +401,16 @@ public final class RowAddressFilterAnalyzer {
 
     @Override
     public Set<Integer> evaluate(Map<Long, Integer> rowIdToFragmentId) {
-      Set<Integer> result = left.evaluate(rowIdToFragmentId);
-      result.retainAll(right.evaluate(rowIdToFragmentId));
-      return result;
+      Set<Integer> leftResult = left.evaluate(rowIdToFragmentId);
+      Set<Integer> rightResult = right.evaluate(rowIdToFragmentId);
+      if (leftResult == null) {
+        return rightResult;
+      }
+      if (rightResult == null) {
+        return leftResult;
+      }
+      leftResult.retainAll(rightResult);
+      return leftResult;
     }
   }
 
@@ -412,9 +431,13 @@ public final class RowAddressFilterAnalyzer {
 
     @Override
     public Set<Integer> evaluate(Map<Long, Integer> rowIdToFragmentId) {
-      Set<Integer> result = left.evaluate(rowIdToFragmentId);
-      result.addAll(right.evaluate(rowIdToFragmentId));
-      return result;
+      Set<Integer> leftResult = left.evaluate(rowIdToFragmentId);
+      Set<Integer> rightResult = right.evaluate(rowIdToFragmentId);
+      if (leftResult == null || rightResult == null) {
+        return null;
+      }
+      leftResult.addAll(rightResult);
+      return leftResult;
     }
   }
 }

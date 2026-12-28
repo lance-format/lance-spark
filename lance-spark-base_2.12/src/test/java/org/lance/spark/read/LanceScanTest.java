@@ -18,11 +18,13 @@ import org.lance.memwal.ShardingField;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.TestUtils;
 import org.lance.spark.sharding.SparkLanceShardingUtils;
+import org.lance.spark.utils.Optional;
 
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.Expressions;
 import org.apache.spark.sql.connector.expressions.FieldReference;
+import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.connector.expressions.aggregate.AggregateFunc;
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation;
@@ -38,9 +40,13 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -433,5 +439,77 @@ public class LanceScanTest {
                 .build();
 
     assertNotEquals(scan1, scan2, "Scans with different schemas should not be equal");
+  }
+
+  // --- stable _rowid resolution caching ---
+
+  @Test
+  public void testFailedStaticRowIdResolutionIsNotRetriedAndRuntimeResolutionIsMemoized() {
+    StructType schemaWithRowId =
+        new StructType().add("x", DataTypes.LongType).add("_rowid", DataTypes.LongType);
+    List<LanceSplit> splits =
+        Arrays.asList(
+            new LanceSplit(Collections.singletonList(0)),
+            new LanceSplit(Collections.singletonList(1)),
+            new LanceSplit(Collections.singletonList(2)));
+    AtomicInteger resolveCalls = new AtomicInteger();
+    LanceScan scan =
+        new LanceScan(
+            schemaWithRowId,
+            TestUtils.TestTable1Config.readOptions,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            new Predicate[] {TestPredicates.eq("_rowid", 42L)},
+            new LanceStatistics(3L, 24L),
+            null,
+            Collections.emptyMap(),
+            Collections.emptyMap(),
+            new NamedReference[] {FieldReference.column("_rowid")},
+            splits,
+            Collections.emptyMap(),
+            null,
+            null,
+            null,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap(),
+            false,
+            Collections.emptyMap(),
+            null,
+            true,
+            null) {
+          @Override
+          List<Long> resolveRowIds(List<Long> rowIds) {
+            resolveCalls.incrementAndGet();
+            List<Long> addresses = new ArrayList<>(rowIds.size());
+            for (Long id : rowIds) {
+              addresses.add(id == 42L ? (1L << 32) : (2L << 32));
+            }
+            return addresses;
+          }
+        };
+
+    // Static resolution was already attempted (staticRowAddrPruningComputed=true, cached=null),
+    // so repeated planInputPartitions() calls must not retry static resolution.
+    assertEquals(3, scan.planInputPartitions().length);
+    assertEquals(3, scan.planInputPartitions().length);
+    assertEquals(0, resolveCalls.get());
+
+    // Push a runtime _rowid filter: first plan resolves once, second plan hits memoized cache.
+    scan.filter(new Predicate[] {TestPredicates.in("_rowid", 42L)});
+    assertEquals(1, scan.planInputPartitions().length);
+    assertEquals(1, resolveCalls.get());
+    assertEquals(1, scan.planInputPartitions().length);
+    assertEquals(1, resolveCalls.get());
+
+    // Adding another runtime _rowid filter changes the fingerprint set and resolves again once.
+    scan.filter(new Predicate[] {TestPredicates.in("_rowid", 99L)});
+    assertEquals(0, scan.planInputPartitions().length);
+    assertEquals(2, resolveCalls.get());
+    assertEquals(0, scan.planInputPartitions().length);
+    assertEquals(2, resolveCalls.get());
   }
 }

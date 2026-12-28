@@ -331,6 +331,7 @@ public class LanceScanBuilder
                   scanPlan.getSplits(),
                   pushedPredicates,
                   survivingFragmentIds,
+                  true,
                   rowAddrSurvivingFragmentIds,
                   rowIdIsRowAddress,
                   activeShardingExpression,
@@ -419,6 +420,7 @@ public class LanceScanBuilder
           rowIdIsRowAddress,
           unsignedRuntimeKeyMax(runtimeFilterColumns, dataset.getSchema()),
           arrowBatchPlan,
+          true,
           rowAddrSurvivingFragmentIds);
     } finally {
       closeLazyDataset();
@@ -431,9 +433,9 @@ public class LanceScanBuilder
     } catch (RuntimeException e) {
       LOG.warn(
           "Failed to resolve {} stable _rowid value(s) to row addresses for fragment pruning;"
-              + " falling back to unpruned scan: {}",
+              + " falling back to unpruned scan",
           rowIds.size(),
-          e.getMessage());
+          e);
       return null;
     }
   }

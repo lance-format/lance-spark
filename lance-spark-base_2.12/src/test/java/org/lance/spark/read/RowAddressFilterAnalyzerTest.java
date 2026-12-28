@@ -508,4 +508,40 @@ public class RowAddressFilterAnalyzerTest {
                 filters, false, ids -> Collections.emptyList())
             .isPresent());
   }
+
+  @Test
+  public void testStableRowIdResolverFailurePreservesRowAddrPruning() {
+    // _rowaddr = frag 1 AND _rowid = 42 -> resolver failure degrades only _rowid, keeping {1}.
+    Predicate[] andFilters =
+        new Predicate[] {TestPredicates.eq("_rowaddr", 1L << 32), TestPredicates.eq("_rowid", 42L)};
+    assertEquals(
+        Optional.of(Set.of(1)),
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(andFilters, false, ids -> null));
+    assertEquals(
+        Optional.of(Set.of(1)),
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(
+            andFilters, false, ids -> Collections.emptyList()));
+
+    // (_rowaddr = frag 1 OR _rowaddr = frag 2) AND _rowid = 42 -> keeps {1, 2}.
+    Predicate[] nestedAndFilters =
+        new Predicate[] {
+          TestPredicates.and(
+              TestPredicates.or(
+                  TestPredicates.eq("_rowaddr", 1L << 32), TestPredicates.eq("_rowaddr", 2L << 32)),
+              TestPredicates.eq("_rowid", 42L))
+        };
+    assertEquals(
+        Optional.of(Set.of(1, 2)),
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(nestedAndFilters, false, ids -> null));
+
+    // _rowaddr = frag 1 OR _rowid = 42 -> unconstrained OR branch means no pruning is safe.
+    Predicate[] orFilters =
+        new Predicate[] {
+          TestPredicates.or(
+              TestPredicates.eq("_rowaddr", 1L << 32), TestPredicates.eq("_rowid", 42L))
+        };
+    assertFalse(
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(orFilters, false, ids -> null)
+            .isPresent());
+  }
 }
