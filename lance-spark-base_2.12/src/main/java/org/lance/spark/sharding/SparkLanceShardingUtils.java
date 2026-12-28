@@ -21,6 +21,7 @@ import org.lance.memwal.ShardingField;
 import org.lance.memwal.ShardingSpec;
 import org.lance.schema.LanceField;
 import org.lance.schema.LanceSchema;
+import org.lance.spark.read.ZoneValues;
 import org.lance.spark.utils.BucketHashUtil;
 
 import org.apache.spark.sql.catalyst.InternalRow;
@@ -35,7 +36,6 @@ import org.apache.spark.sql.connector.expressions.SortDirection;
 import org.apache.spark.sql.connector.expressions.SortOrder;
 import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.types.DataType;
-import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.unsafe.types.UTF8String;
 import scala.collection.JavaConverters;
 
@@ -127,6 +127,17 @@ public final class SparkLanceShardingUtils {
         toClusteringRef(field, schema), SortDirection.ASCENDING, NullOrdering.NULLS_FIRST);
   }
 
+  /** The field as a partition key, in the form {@code PARTITIONED BY} declares it. */
+  public static Transform toSparkTransform(ShardingField field, LanceSchema schema) {
+    String transform = field.transform().orElse(null);
+    if ("bucket".equals(transform)) {
+      return Expressions.bucket(numBuckets(field), quotedFieldPath(field, schema));
+    } else if ("identity".equals(transform)) {
+      return Expressions.identity(quotedFieldPath(field, schema));
+    }
+    throw new UnsupportedOperationException("Unsupported sharding transform: " + transform);
+  }
+
   public static Expression toSparkExpression(ShardingField field, LanceSchema schema) {
     String transform = field.transform().orElse(null);
     if ("bucket".equals(transform)) {
@@ -157,6 +168,28 @@ public final class SparkLanceShardingUtils {
       DataType columnType,
       List<ZoneStats> zones,
       Set<Integer> liveFragmentIds) {
+    return detectFragmentKeys(field, schema, columnType, zones, liveFragmentIds, true);
+  }
+
+  /**
+   * Like {@link #detectFragmentKeys}, but gives a bucket field's column value, in the form of the
+   * zonemap bounds, instead of its bucket.
+   */
+  public static Optional<Map<Integer, Object>> detectFragmentValues(
+      ShardingField field,
+      LanceSchema schema,
+      List<ZoneStats> zones,
+      Set<Integer> liveFragmentIds) {
+    return detectFragmentKeys(field, schema, null, zones, liveFragmentIds, false);
+  }
+
+  private static Optional<Map<Integer, Object>> detectFragmentKeys(
+      ShardingField field,
+      LanceSchema schema,
+      DataType columnType,
+      List<ZoneStats> zones,
+      Set<Integer> liveFragmentIds,
+      boolean hashBuckets) {
     columnName(field, schema);
     Objects.requireNonNull(liveFragmentIds, "liveFragmentIds");
     if (liveFragmentIds.isEmpty()) {
@@ -175,7 +208,8 @@ public final class SparkLanceShardingUtils {
 
     Map<Integer, Object> result = new HashMap<>();
     for (Map.Entry<Integer, List<ZoneStats>> fragment : zonesByFragment.entrySet()) {
-      Optional<Object> key = fragmentKeyFromZones(field, schema, columnType, fragment.getValue());
+      Optional<Object> key =
+          fragmentKeyFromZones(field, schema, columnType, fragment.getValue(), hashBuckets);
       if (!key.isPresent()) {
         return Optional.empty();
       }
@@ -187,35 +221,6 @@ public final class SparkLanceShardingUtils {
   public static InternalRow partitionKeyRow(Object value) {
     Object sparkValue = value instanceof String ? UTF8String.fromString((String) value) : value;
     return new GenericInternalRow(new Object[] {sparkValue});
-  }
-
-  /** Converts a zonemap value to the boxed representation Spark expects for a partition key. */
-  public static InternalRow partitionKeyRow(Object value, DataType dataType) {
-    return new GenericInternalRow(new Object[] {toSparkValue(value, dataType)});
-  }
-
-  /** A zonemap value as Spark holds a value of the type; zonemap stats widen INT to Long. */
-  private static Object toSparkValue(Object value, DataType dataType) {
-    Object sparkValue = value;
-    if (value instanceof Number) {
-      Number number = (Number) value;
-      if (dataType == DataTypes.ByteType) {
-        sparkValue = number.byteValue();
-      } else if (dataType == DataTypes.ShortType) {
-        sparkValue = number.shortValue();
-      } else if (dataType == DataTypes.IntegerType || dataType == DataTypes.DateType) {
-        sparkValue = number.intValue();
-      } else if (dataType == DataTypes.LongType || dataType == DataTypes.TimestampType) {
-        sparkValue = number.longValue();
-      } else if (dataType == DataTypes.FloatType) {
-        sparkValue = number.floatValue();
-      } else if (dataType == DataTypes.DoubleType) {
-        sparkValue = number.doubleValue();
-      }
-    } else if (value instanceof String && dataType == DataTypes.StringType) {
-      sparkValue = UTF8String.fromString((String) value);
-    }
-    return sparkValue;
   }
 
   public static String columnName(ShardingField field, LanceSchema schema) {
@@ -291,7 +296,11 @@ public final class SparkLanceShardingUtils {
 
   /** The key all of one fragment's zones resolve to, if they resolve to exactly one. */
   private static Optional<Object> fragmentKeyFromZones(
-      ShardingField field, LanceSchema schema, DataType columnType, List<ZoneStats> fragmentZones) {
+      ShardingField field,
+      LanceSchema schema,
+      DataType columnType,
+      List<ZoneStats> fragmentZones,
+      boolean hashBuckets) {
     Comparable<?> value = null;
     for (ZoneStats zone : fragmentZones) {
       Comparable<?> min = zone.getMin();
@@ -310,8 +319,10 @@ public final class SparkLanceShardingUtils {
     }
     if ("bucket".equals(field.transform().orElse(null))) {
       return Optional.of(
-          BucketHashUtil.computeBucketIdFromValue(
-              toSparkValue(value, columnType), numBuckets(field)));
+          hashBuckets
+              ? BucketHashUtil.computeBucketIdFromValue(
+                  ZoneValues.toSpark(value, columnType), numBuckets(field))
+              : value);
     }
     if ("identity".equals(field.transform().orElse(null))) {
       return Optional.of(value);

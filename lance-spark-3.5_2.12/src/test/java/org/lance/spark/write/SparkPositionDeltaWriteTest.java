@@ -567,10 +567,7 @@ public class SparkPositionDeltaWriteTest {
       LanceBatchWrite append =
           new LanceBatchWrite(
               LanceArrowUtils.fromArrowSchema(ARROW_SCHEMA),
-              LanceSparkWriteOptions.builder()
-                  .datasetUri(uri)
-                  .enableStableRowIds(stableRowIds)
-                  .build(),
+              LanceSparkWriteOptions.builder().datasetUri(uri).build(),
               false,
               null,
               null,
