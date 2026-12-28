@@ -32,7 +32,8 @@ public class LanceNamespaceSparkCatalog extends BaseLanceNamespaceSparkCatalog {
       boolean managedVersioning,
       String fileFormatVersion,
       Map<String, String> tableProperties,
-      ClusteringDefinition clusteringDefinition) {
+      ClusteringDefinition clusteringDefinition,
+      boolean hasStableRowIds) {
     return new LancePositionDeltaDataset(
         readOptions,
         sparkSchema,
@@ -42,7 +43,8 @@ public class LanceNamespaceSparkCatalog extends BaseLanceNamespaceSparkCatalog {
         managedVersioning,
         fileFormatVersion,
         tableProperties,
-        clusteringDefinition);
+        clusteringDefinition,
+        hasStableRowIds);
   }
 
   @Override

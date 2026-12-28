@@ -157,7 +157,6 @@ public class SparkWriteTest {
             .useQueuedWriteBuffer(true)
             .queueDepth(3)
             .batchSize(256)
-            .enableStableRowIds(true)
             .useLargeVarTypes(true)
             .maxBatchBytes(4096L)
             .blobPackFileSizeThreshold(8192L)
@@ -190,7 +189,6 @@ public class SparkWriteTest {
     assertTrue(truncatedOptions.isUseQueuedWriteBuffer());
     assertEquals(3, truncatedOptions.getQueueDepth());
     assertEquals(256, truncatedOptions.getBatchSize());
-    assertTrue(truncatedOptions.getEnableStableRowIds());
     assertTrue(
         truncatedOptions.isUseLargeVarTypes(),
         "useLargeVarTypes should be preserved after truncate()");

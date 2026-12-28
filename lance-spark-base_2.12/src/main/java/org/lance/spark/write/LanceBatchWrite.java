@@ -200,17 +200,11 @@ public class LanceBatchWrite implements BatchWrite {
       return;
     }
 
-    // Boxed: null means unset (inherit in lance-core); see LanceSparkWriteOptions.
-    final Boolean enableStableRowIds = writeOptions.getEnableStableRowIds();
-
     if (stagedCommit != null) {
       // For staged tables, update the eagerly-created StagedCommit with fragments and schema.
       // commitStagedChanges() will perform the actual commit.
       stagedCommit.setFragments(fragments);
       stagedCommit.setSchema(arrowSchema);
-      if (enableStableRowIds != null) {
-        stagedCommit.setEnableStableRowIds(enableStableRowIds);
-      }
       String explicitFileFormatVersion = writeOptions.getExplicitFileFormatVersion();
       if (explicitFileFormatVersion != null) {
         stagedCommit.setFileFormatVersion(explicitFileFormatVersion);
@@ -245,13 +239,8 @@ public class LanceBatchWrite implements BatchWrite {
         if (explicitFileFormatVersion != null) {
           commitBuilder.storageFormat(explicitFileFormatVersion);
         }
-        // When enableStableRowIds is null (user didn't pass the option),
-        // lance-core auto-inherits the flag from the existing manifest.
-        // Appending to a table with stable row IDs works without
-        // re-specifying the option.
-        if (enableStableRowIds != null) {
-          commitBuilder.useStableRowIds(enableStableRowIds);
-        }
+        // Existing tables always inherit enable_stable_row_ids from the Lance manifest in
+        // lance-core; do not override it from write options or table properties.
         if (managedVersioning) {
           LanceNamespace namespace =
               LanceRuntime.getOrCreateNamespace(namespaceImpl, namespaceProperties);
@@ -317,7 +306,6 @@ public class LanceBatchWrite implements BatchWrite {
         writeOptions.toBuilder()
             .writeMode(
                 isOverwrite() ? WriteParams.WriteMode.OVERWRITE : WriteParams.WriteMode.APPEND)
-            .enableStableRowIds(false)
             .fileFormatVersion(effectiveFileFormatVersion())
             .build();
     return new FragmentWriteSpec(fragmentWriteOptions, initialStorageOptions);

@@ -22,6 +22,7 @@ import org.lance.namespace.model.DeregisterTableRequest;
 import org.lance.operation.Operation;
 import org.lance.operation.Overwrite;
 import org.lance.spark.LanceRuntime;
+import org.lance.spark.LanceSparkCatalogConfig;
 import org.lance.spark.TransactionProperties;
 import org.lance.spark.clustering.ClusteringDefinition;
 import org.lance.spark.clustering.ClusteringSchemes;
@@ -108,7 +109,8 @@ public class StagedCommit {
     this.storageOptions.keySet().removeIf(TransactionProperties::isOption);
     this.tableProperties = options.getTableProperties();
     this.isNewTable = datasetUri != null;
-    this.enableStableRowIds = options.isEnableStableRowIds();
+    this.enableStableRowIds =
+        dataset.map(Dataset::hasStableRowIds).orElseGet(options::isEnableStableRowIds);
     this.fileFormatVersion = options.getFileFormatVersion();
     this.existingDatasetFileFormatVersion =
         dataset.map(Dataset::getLanceFileFormatVersion).orElse(null);
@@ -125,8 +127,29 @@ public class StagedCommit {
     this.schema = schema;
   }
 
+  public boolean isEnableStableRowIds() {
+    return enableStableRowIds;
+  }
+
+  public boolean isNewTable() {
+    return isNewTable;
+  }
+
   public void setEnableStableRowIds(boolean enableStableRowIds) {
+    validateEnableStableRowIds(enableStableRowIds);
     this.enableStableRowIds = enableStableRowIds;
+  }
+
+  public void validateEnableStableRowIds(boolean requested) {
+    if (!isNewTable) {
+      LanceSparkCatalogConfig.validateStableRowIdsMatch(
+          this.enableStableRowIds,
+          requested,
+          "when replacing an existing table",
+          "Omit "
+              + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+              + " or match the existing table's setting.");
+    }
   }
 
   public void setFileFormatVersion(String fileFormatVersion) {

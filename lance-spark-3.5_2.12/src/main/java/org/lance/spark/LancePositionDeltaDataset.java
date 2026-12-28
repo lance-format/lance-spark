@@ -34,6 +34,30 @@ public class LancePositionDeltaDataset extends LanceDataset implements SupportsR
       String fileFormatVersion,
       Map<String, String> tableProperties,
       ClusteringDefinition clusteringDefinition) {
+    this(
+        readOptions,
+        sparkSchema,
+        initialStorageOptions,
+        namespaceImpl,
+        namespaceProperties,
+        managedVersioning,
+        fileFormatVersion,
+        tableProperties,
+        clusteringDefinition,
+        null);
+  }
+
+  public LancePositionDeltaDataset(
+      LanceSparkReadOptions readOptions,
+      StructType sparkSchema,
+      Map<String, String> initialStorageOptions,
+      String namespaceImpl,
+      Map<String, String> namespaceProperties,
+      boolean managedVersioning,
+      String fileFormatVersion,
+      Map<String, String> tableProperties,
+      ClusteringDefinition clusteringDefinition,
+      Boolean hasStableRowIds) {
     super(
         readOptions,
         sparkSchema,
@@ -44,7 +68,8 @@ public class LancePositionDeltaDataset extends LanceDataset implements SupportsR
         null,
         fileFormatVersion,
         tableProperties,
-        clusteringDefinition);
+        clusteringDefinition,
+        hasStableRowIds);
   }
 
   public LancePositionDeltaDataset(
