@@ -42,7 +42,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * <p>Blob references (compact ~100 byte descriptors containing the source dataset URI and row
  * address) are serialized through Spark's shuffle instead of the actual blob bytes. On the write
  * side, the blob references are resolved by opening the source dataset and fetching the actual blob
- * content via {@code Dataset.takeBlobs()}.
+ * content via {@code Dataset.takeBlobsByAddresses()}.
  *
  * <p>These tables pin {@code file_format_version = '2.1'} to keep their blob columns on the legacy
  * (v1) encoding.

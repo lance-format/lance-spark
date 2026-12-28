@@ -16,6 +16,7 @@ package org.lance.spark;
 import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -297,6 +298,88 @@ public abstract class BaseBlobV2RowLevelCopyTest extends AbstractBlobV2CopyTest 
       assertEquals("m", rows.get(2).getString(1));
       assertTargetBlobBytes(
           datasetUriOf(tgt), rowAddressesOf(fqTgt), new byte[][] {blob1, blob2Updated, blob3});
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + fqSrc);
+      spark.sql("DROP TABLE IF EXISTS " + fqTgt);
+    }
+  }
+
+  @Test
+  public void testUpdateOnMultiFragmentStableRowIdTablePreservesCarriedForwardBlobs()
+      throws Exception {
+    String tgt = "v2_rl_srid_upd_tgt_" + System.currentTimeMillis();
+    String fqTgt = fq(tgt);
+    byte[] blobA = deterministicBlob(210, 32);
+    byte[] blobB = deterministicBlob(211, 64);
+    createV2BlobTagTarget(fqTgt, "'enable_stable_row_ids' = 'true'");
+    try {
+      // Each insert creates a separate fragment so id=2 has _rowid != _rowaddr.
+      insertTagRow(fqTgt, 1, blobA, "a");
+      insertTagRow(fqTgt, 2, blobB, "b");
+      assertRowIdDiffersFromAddress(fqTgt, 2);
+
+      spark.sql("UPDATE " + fqTgt + " SET tag = 'z' WHERE id = 2");
+
+      List<Row> rows = spark.sql("SELECT id, tag FROM " + fqTgt + " ORDER BY id").collectAsList();
+      assertEquals(2, rows.size());
+      assertEquals("a", rows.get(0).getString(1));
+      assertEquals("z", rows.get(1).getString(1));
+      assertTargetBlobBytes(datasetUriOf(tgt), rowAddressesOf(fqTgt), new byte[][] {blobA, blobB});
+    } finally {
+      spark.sql("DROP TABLE IF EXISTS " + fqTgt);
+    }
+  }
+
+  @Test
+  public void testMergeFromMultiFragmentStableRowIdSourceCopiesBlobs() throws Exception {
+    String src = "v2_rl_srid_merge_src_" + System.currentTimeMillis();
+    String tgt = "v2_rl_srid_merge_tgt_" + System.currentTimeMillis();
+    String fqSrc = fq(src);
+    String fqTgt = fq(tgt);
+    byte[] unusedBlob = deterministicBlob(220, 16);
+    byte[] keptBlob = deterministicBlob(221, 32);
+    byte[] oldBlob = deterministicBlob(222, 32);
+    byte[] updatedBlob = deterministicBlob(223, 64);
+    byte[] insertedBlob = deterministicBlob(224, 96);
+    createV2BlobTable(fqSrc, "'enable_stable_row_ids' = 'true'");
+    createV2BlobTagTarget(fqTgt, "'enable_stable_row_ids' = 'true'");
+    try {
+      // Put updated/inserted source rows in fragment 1 so _rowid != _rowaddr.
+      spark
+          .createDataFrame(Collections.singletonList(row(0, unusedBlob)), idDataBinarySchema())
+          .coalesce(1)
+          .writeTo(fqSrc)
+          .append();
+      spark
+          .createDataFrame(
+              Arrays.asList(row(2, updatedBlob), row(3, insertedBlob)), idDataBinarySchema())
+          .coalesce(1)
+          .writeTo(fqSrc)
+          .append();
+      assertRowIdDiffersFromAddress(fqSrc, 2, 3);
+
+      insertTagRow(fqTgt, 1, keptBlob, "a");
+      insertTagRow(fqTgt, 2, oldBlob, "b");
+      assertRowIdDiffersFromAddress(fqTgt, 2);
+
+      spark.sql(
+          "MERGE INTO "
+              + fqTgt
+              + " t USING "
+              + fqSrc
+              + " s ON t.id = s.id"
+              + " WHEN MATCHED THEN UPDATE SET t.data = s.data, t.tag = 'u'"
+              + " WHEN NOT MATCHED AND s.id = 3 THEN INSERT (id, data, tag) VALUES (s.id, s.data, 'n')");
+
+      List<Row> rows = spark.sql("SELECT id, tag FROM " + fqTgt + " ORDER BY id").collectAsList();
+      assertEquals(3, rows.size());
+      assertEquals("a", rows.get(0).getString(1));
+      assertEquals("u", rows.get(1).getString(1));
+      assertEquals("n", rows.get(2).getString(1));
+      assertTargetBlobBytes(
+          datasetUriOf(tgt),
+          rowAddressesOf(fqTgt),
+          new byte[][] {keptBlob, updatedBlob, insertedBlob});
     } finally {
       spark.sql("DROP TABLE IF EXISTS " + fqSrc);
       spark.sql("DROP TABLE IF EXISTS " + fqTgt);

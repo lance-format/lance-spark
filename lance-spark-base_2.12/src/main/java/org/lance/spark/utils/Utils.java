@@ -239,6 +239,7 @@ public class Utils {
             .namespaceClient(namespace)
             .tableId(tableId)
             .readOptions(readOptions)
+            .session(readOptions.getSession().orElse(null))
             .build();
       }
       if (runtimeNamespaceImpl != null) {
@@ -251,6 +252,7 @@ public class Utils {
               .namespaceClient(runtimeNamespace)
               .tableId(effectiveTableId)
               .readOptions(readOptions)
+              .session(readOptions.getSession().orElse(null))
               .build();
         }
       }

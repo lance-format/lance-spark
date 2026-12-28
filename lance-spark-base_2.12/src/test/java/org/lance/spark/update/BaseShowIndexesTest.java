@@ -21,6 +21,7 @@ import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.index.vector.VectorIndexParams;
+import org.lance.spark.LanceSparkCatalogConfig;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.utils.Utils;
 
@@ -89,7 +90,17 @@ public abstract class BaseShowIndexesTest {
   }
 
   private void prepareDataset() {
-    spark.sql(String.format("create table %s (id int, text string) using lance;", fullTable));
+    prepareDataset("");
+  }
+
+  private void prepareDataset(String tableProperties) {
+    String propsClause =
+        tableProperties == null || tableProperties.isEmpty()
+            ? ""
+            : " tblproperties (" + tableProperties + ")";
+    spark.sql(
+        String.format(
+            "create table %s (id int, text string) using lance%s;", fullTable, propsClause));
     // First insert to create initial fragments
     spark.sql(
         String.format(
@@ -277,8 +288,13 @@ public abstract class BaseShowIndexesTest {
   public void testShowIndexesPreservesMissingLegacyIndexBehavior() throws Exception {
     copyLegacyDataset();
     Files.move(Path.of(tableDir, "_indices"), Path.of(tableDir, "_hidden_indices"));
-    List<Row> rows = spark.sql(String.format("show indexes from %s", fullTable)).collectAsList();
-    Assertions.assertTrue(rows.isEmpty());
+    // Lance 16 lists the index, so reading its statistics fails on the missing files.
+    Exception error =
+        Assertions.assertThrows(
+            Exception.class,
+            () -> spark.sql(String.format("show indexes from %s", fullTable)).collectAsList());
+    Assertions.assertTrue(error.toString().contains("Not found"), error.toString());
+    Assertions.assertTrue(error.toString().contains("index.idx"), error.toString());
   }
 
   private void copyLegacyDataset() throws Exception {
@@ -425,7 +441,9 @@ public abstract class BaseShowIndexesTest {
 
   @Test
   public void testShowIndexesFiltersFragmentReuseIndex() {
-    prepareDataset();
+    // Fragment reuse indexes via defer_index_remap = true require non-stable row IDs in Lance 16.
+    prepareDataset(
+        String.format("'%s' = 'false'", LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
 
     // Use one index segment over all fragments so compaction rewrites indexed data. Distributed
     // CREATE INDEX produces per-task segments that the compaction planner keeps in separate bins.

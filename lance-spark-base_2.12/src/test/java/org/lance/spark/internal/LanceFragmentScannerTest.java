@@ -41,6 +41,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
@@ -272,6 +273,34 @@ public class LanceFragmentScannerTest {
 
     assertNull(partition.getReadOptions().getNamespace());
     assertEquals(1, RecordingNamespace.CLOSE_CALLS.get());
+  }
+
+  @Test
+  public void testTaskOwnedNamespacesHaveIndependentCacheIdentities() throws Exception {
+    RecordingNamespace.reset();
+    LanceInputPartition first =
+        namespacePartition(
+            TestUtils.TestTable1Config.datasetUri, Collections.singletonList(0), "first", true);
+    LanceInputPartition second =
+        namespacePartition(
+            TestUtils.TestTable1Config.datasetUri, Collections.singletonList(0), "second", true);
+
+    try (ExecutorNamespace firstOwner = ExecutorNamespace.acquire(first);
+        ExecutorNamespace secondOwner = ExecutorNamespace.acquire(second)) {
+      LanceNamespace firstNamespace = first.getReadOptions().getNamespace();
+      LanceNamespace secondNamespace = second.getReadOptions().getNamespace();
+      assertNotEquals(firstNamespace.namespaceId(), secondNamespace.namespaceId());
+      assertEquals(firstNamespace.namespaceId(), firstNamespace.namespaceId());
+      firstOwner.close();
+      assertEquals(1, RecordingNamespace.CLOSE_CALLS.get());
+      assertEquals(
+          TestUtils.TestTable1Config.datasetUri,
+          secondNamespace.describeTable(new DescribeTableRequest()).getLocation());
+      assertNotNull(second.getReadOptions().getNamespace());
+    }
+    assertEquals(2, RecordingNamespace.CLOSE_CALLS.get());
+    assertNull(first.getReadOptions().getNamespace());
+    assertNull(second.getReadOptions().getNamespace());
   }
 
   private LanceInputPartition namespacePartition(

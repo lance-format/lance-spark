@@ -16,6 +16,24 @@ Over time, as data is appended to Lance tables, the number of fragments (data fi
     OPTIMIZE lance.db.users;
     ```
 
+## Execution and Storage Credentials
+
+The driver plans compaction and commits the results; Spark executors rewrite the fragments.
+For namespace-backed tables, executors reconstruct the namespace client so Lance can obtain
+fresh storage credentials during compaction. Executors need the namespace implementation,
+any credentials it requires, and access to the backing storage.
+Dataset opens retain the catalog's runtime session and configured cache backends.
+Namespaces should return `expires_at_millis` with temporary storage credentials so Lance
+knows when to refresh them.
+Keep the bundled Lance SDK: 15.0.0 includes the registry ownership fix that releases
+closed task-owned namespace clients while catalog sessions remain open.
+
+The catalog option `spark.sql.catalog.{name}.executor_credential_refresh` defaults to `true`.
+Set it to `false` before initializing the catalog to use only the storage options obtained
+by the driver. Temporary credentials must then remain valid for the task's duration unless
+the storage backend renews them independently. Namespace implementations that disable worker
+connections continue to use driver-supplied storage options.
+
 ## Options
 
 Save defaults such as `lance.compaction.batch_size` and `lance.compaction.max_bytes_per_file`
@@ -33,7 +51,7 @@ The `OPTIMIZE` command supports several options to control compaction behavior:
 | `materialize_deletions_threshold` | Float | Threshold ratio for materializing deletions |
 | `num_threads` | Long | Number of threads for compaction |
 | `batch_size` | Long | Batch size for processing |
-| `defer_index_remap` | Boolean | Whether to defer index remapping |
+| `defer_index_remap` | Boolean | Whether to defer index remapping. Not supported on tables with stable row IDs (`enable_stable_row_ids = true`) |
 | `compaction_mode` | String | How data is rewritten: `'reencode'` (default) decodes and re-encodes; `'try_binary_copy'` copies encoded pages of compatible fragments as-is and falls back to `'reencode'` otherwise; `'force_binary_copy'` fails if fragments are not compatible |
 | `binary_copy_read_batch_bytes` | Long | Read batch size in bytes used by binary-copy compaction |
 | `max_source_fragments` | Long | Maximum number of source fragments to compact in a single run (see [Incremental Compaction](#incremental-compaction)) |
@@ -41,6 +59,9 @@ The `OPTIMIZE` command supports several options to control compaction behavior:
 | `max_source_bytes` | Long | Maximum number of source bytes (data and overlay files) to compact in a single run (see [Incremental Compaction](#incremental-compaction)) |
 | `excluded_fragment_ids` | String | Comma-separated fragment IDs to leave untouched, e.g. `'1,2,3'`. Excluded fragments act as boundaries: fragments on either side are never merged together |
 | `data_storage_version` | String | Data file format version of the rewritten files, e.g. `'stable'`, `'next'` or an exact version. Accepted values and what `'stable'` and `'next'` resolve to are defined by the Lance release in use. The table's default write version is unchanged. Defaults to `lance.compaction.data_storage_version` when configured, otherwise the table's version |
+
+!!! note "Stable Row IDs and `defer_index_remap`"
+    `defer_index_remap = true` (including via the `lance.compaction.defer_index_remap` table property) is not supported on tables with stable row IDs (`enable_stable_row_ids = true`). Run `OPTIMIZE` without `defer_index_remap` (or with `defer_index_remap = false`) to remap indexes eagerly during compaction.
 
 ### Incremental Compaction
 

@@ -15,6 +15,8 @@ Test organization follows the Lance documentation structure:
 import json
 import os
 import time
+import urllib.error
+import urllib.request
 import pytest
 from packaging.version import Version
 from pyspark.sql.types import StructType, StructField, IntegerType, StringType, DoubleType, BinaryType
@@ -1327,6 +1329,67 @@ class TestDDLIndex:
 
 class TestDDLOptimize:
     """Test DDL OPTIMIZE operations for compacting table fragments."""
+
+    @pytest.mark.parametrize("credential_refresh", [True, False])
+    def test_optimize_rotates_expired_credentials(
+        self, spark, test_table, rotating_azure_namespace, credential_refresh,
+    ):
+        state = rotating_azure_namespace
+        spark.sql(f"CREATE TABLE {test_table} (id INT)")
+        for value in range(4):
+            spark.sql(f"INSERT INTO {test_table} VALUES ({value})")
+        spark.sql(f"ALTER TABLE {test_table} CREATE INDEX refresh_idx USING btree (id)")
+        location = _table_location(spark, test_table)
+        state["location"] = location
+        probe_url = state["blob_url"] + "?restype=container&comp=list&"
+        with pytest.raises(urllib.error.HTTPError) as expired:
+            urllib.request.urlopen(probe_url + state["expired_token"], timeout=10)
+        assert expired.value.code == 403
+
+        jvm = spark._jvm
+        catalog = "refresh_enabled" if credential_refresh else "refresh_disabled"
+        prefix = f"spark.sql.catalog.{catalog}"
+        spark.conf.set(prefix, "org.lance.spark.LanceNamespaceSparkCatalog")
+        spark.conf.set(prefix + ".impl", "rest")
+        spark.conf.set(prefix + ".uri", state["uri"])
+        spark.conf.set(prefix + ".executor_credential_refresh", str(credential_refresh).lower())
+        driver_options = (
+            jvm.org.lance.spark.LanceSparkReadOptions.builder()
+            .datasetUri(location)
+            .catalogName(LANCE_CATALOG)
+            .storageOptions(_java_hash_map(spark, _lance_storage_options(spark)))
+            .build()
+        )
+        dataset = jvm.org.lance.spark.utils.Utils.openDatasetBuilder(driver_options).build()
+        try:
+            original_version = dataset.version()
+            command = f"OPTIMIZE {catalog}.{test_table}"
+            if not credential_refresh:
+                from py4j.protocol import Py4JJavaError
+                with pytest.raises(Py4JJavaError) as failure:
+                    spark.sql(command).collect()
+                assert "403" in str(failure.value)
+                assert state["old_reads"] == 0
+                assert state["new_writes"] == 0
+                assert not state["errors"]
+                assert dataset.latestVersion() == original_version
+                return
+
+            result = spark.sql(command).collect()[0]
+            assert result.fragments_removed > 0
+            assert result.fragments_added > 0
+            assert state["old_reads"] > 0
+            assert state["new_writes"] > 0
+            assert state["renewals"] > 1
+            assert not state["errors"]
+            with pytest.raises(urllib.error.HTTPError) as retired:
+                urllib.request.urlopen(probe_url + state["retired_token"], timeout=10)
+            assert retired.value.code == 403
+        finally:
+            dataset.close()
+
+        assert [row.id for row in spark.table(test_table).orderBy("id").collect()] == list(range(4))
+        assert spark.sql(f"SELECT * FROM {test_table} WHERE id = 2").collect()[0].id == 2
 
     def test_optimize_without_args(self, spark):
         """Test OPTIMIZE without options."""

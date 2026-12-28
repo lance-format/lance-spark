@@ -25,6 +25,7 @@ import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{CsvSource, ValueSource}
 import org.lance.{Dataset => LanceTable, Fragment}
+import org.lance.spark.clustering.TableContext
 import org.lance.spark.utils.{BlobReference, BlobUtils, Utils}
 import org.lance.spark.write.{LanceBatchWrite, StagedCommit, StagedCommitOptions}
 
@@ -316,7 +317,7 @@ abstract class BaseBlobV1In22FilesTest extends BlobV1In22FilesFixtureTest {
           assertEquals(before, version(uri), "Batch commit must wait for the staged commit")
           assertPayloads(uri, fixtureRows("top_level"))
         }
-        stage.commit()
+        stage.commit(new TableContext(LanceSparkReadOptions.from(uri), null, null, null, false))
       }
     } finally if (stage != null) stage.close()
     assertTrue(version(uri) > before)
@@ -421,7 +422,7 @@ abstract class BlobV1In22FilesFixtureTest {
     }
     val addresses = rows.map(row => Long.box(row.getLong(1))).toList.asJava
     withDataset(uri) { dataset =>
-      val blobs = dataset.takeBlobs(addresses, column).asScala
+      val blobs = dataset.takeBlobsByAddresses(addresses, column).asScala
       try {
         assertEquals(expected.size, blobs.size)
         blobs.zip(expected).foreach { case (blob, (id, data)) =>

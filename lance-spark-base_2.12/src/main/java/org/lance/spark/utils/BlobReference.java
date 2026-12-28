@@ -27,8 +27,8 @@ import java.util.Arrays;
  * <p>When a blob column is read from a Lance table and flows through Spark's shuffle (e.g. during a
  * JOIN + INSERT INTO), the actual blob bytes are NOT materialized. Instead, a small BlobReference
  * (~200 bytes) is serialized as the binary value. The write side detects these references, opens
- * the source dataset, fetches the actual blob bytes via {@code Dataset.takeBlobs()}, and writes
- * them to the target table.
+ * the source dataset, fetches the actual blob bytes via {@code Dataset.takeBlobsByAddresses()}, and
+ * writes them to the target table.
  *
  * <p>The trailing {@code size} is the resolved blob's byte length, read straight from the source
  * blob descriptor's size vector. It carries no addressing information — resolution only needs the

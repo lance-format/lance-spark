@@ -144,6 +144,7 @@ and namespace-specific options:
 | `spark.sql.catalog.{name}.single_level_ns`  | Boolean | ✗       | Enable single-level mode with virtual "default" namespace. Default: `false`. See [Note on Namespace Levels](#note-on-namespace-levels). |
 | `spark.sql.catalog.{name}.parent`           | String | ✗        | Parent prefix for multi-level namespaces. See [Note on Namespace Levels](#note-on-namespace-levels).                             |
 | `spark.sql.catalog.{name}.parent_delimiter` | String | ✗        | Delimiter for parent prefix (default: `.`). See [Note on Namespace Levels](#note-on-namespace-levels).                           |
+| `spark.sql.catalog.{name}.executor_credential_refresh` | Boolean | ✗ | Reconstruct namespace clients on executors for scans and [OPTIMIZE](operations/ddl/optimize.md#execution-and-storage-credentials), subject to the namespace implementation's worker policy. Default: `true`. |
 
 ## Distributed Search
 

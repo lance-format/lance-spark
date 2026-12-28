@@ -18,9 +18,11 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, GenericInternalRow}
 import org.apache.spark.sql.catalyst.plans.logical.{LanceNamedArgument, OptimizeOutputType}
 import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
 import org.apache.spark.sql.util.LanceSerializeUtil.{decode, encode}
+import org.apache.spark.util.Utils.tryWithSafeFinally
 import org.lance.{Dataset, DataStorageVersion}
 import org.lance.compaction.{Compaction, CompactionMode, CompactionOptions, CompactionTask, RewriteResult}
 import org.lance.spark.{BaseLanceNamespaceSparkCatalog, LanceDataset, LanceSparkReadOptions}
+import org.lance.spark.internal.ExecutorNamespace
 import org.lance.spark.utils.{FileFormatVersionResolver, Utils}
 
 import java.util.Locale
@@ -235,15 +237,23 @@ case class OptimizeTaskExecutor(
     val readOptions = decode[LanceSparkReadOptions](lanceConf)
     val compactionTask = decode[CompactionTask](task)
 
-    val dataset = Utils.openDatasetBuilder(readOptions)
-      .initialStorageOptions(initialStorageOptions.map(_.asJava).orNull)
-      .build()
+    val executorNamespace = ExecutorNamespace.acquire(
+      readOptions,
+      if (readOptions.getTableId == null) null else namespaceImpl.orNull,
+      namespaceProperties.map(_.asJava).orNull)
 
-    try {
-      val res = compactionTask.execute(dataset)
-      encode(res)
-    } finally {
-      dataset.close()
+    tryWithSafeFinally {
+      val dataset = Utils.openDatasetBuilder(readOptions)
+        .initialStorageOptions(initialStorageOptions.map(_.asJava).orNull)
+        .build()
+
+      tryWithSafeFinally {
+        encode(compactionTask.execute(dataset))
+      } {
+        dataset.close()
+      }
+    } {
+      executorNamespace.close()
     }
   }
 }
