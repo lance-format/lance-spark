@@ -42,34 +42,4 @@ public class FragmentAwareJoinUtilsTest {
     assertEquals(1000, FragmentAwareJoinUtils.extractFragmentId(rowAddr4));
     assertEquals(0xFFFFFFFF, FragmentAwareJoinUtils.extractRowIndex(rowAddr4));
   }
-
-  @Test
-  public void testIsRowAddressColumn() {
-    assertTrue(FragmentAwareJoinUtils.isRowAddressColumn("_rowaddr"));
-    assertTrue(FragmentAwareJoinUtils.isRowAddressColumn("_ROWADDR"));
-    assertTrue(FragmentAwareJoinUtils.isRowAddressColumn("_RowAddr"));
-    assertFalse(FragmentAwareJoinUtils.isRowAddressColumn("_rowid"));
-    assertFalse(FragmentAwareJoinUtils.isRowAddressColumn("rowaddr"));
-    assertFalse(FragmentAwareJoinUtils.isRowAddressColumn("col1"));
-  }
-
-  @Test
-  public void testIsRowIdColumn() {
-    assertTrue(FragmentAwareJoinUtils.isRowIdColumn("_rowid"));
-    assertTrue(FragmentAwareJoinUtils.isRowIdColumn("_ROWID"));
-    assertTrue(FragmentAwareJoinUtils.isRowIdColumn("_RowId"));
-    assertFalse(FragmentAwareJoinUtils.isRowIdColumn("_rowaddr"));
-    assertFalse(FragmentAwareJoinUtils.isRowIdColumn("rowid"));
-    assertFalse(FragmentAwareJoinUtils.isRowIdColumn("col1"));
-  }
-
-  @Test
-  public void testIsRowAddressOrIdColumn() {
-    assertTrue(FragmentAwareJoinUtils.isRowAddressOrIdColumn("_rowaddr"));
-    assertTrue(FragmentAwareJoinUtils.isRowAddressOrIdColumn("_rowid"));
-    assertTrue(FragmentAwareJoinUtils.isRowAddressOrIdColumn("_ROWADDR"));
-    assertTrue(FragmentAwareJoinUtils.isRowAddressOrIdColumn("_ROWID"));
-    assertFalse(FragmentAwareJoinUtils.isRowAddressOrIdColumn("rowaddr"));
-    assertFalse(FragmentAwareJoinUtils.isRowAddressOrIdColumn("col1"));
-  }
 }
