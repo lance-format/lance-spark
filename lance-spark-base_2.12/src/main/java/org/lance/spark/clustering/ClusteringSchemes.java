@@ -85,9 +85,9 @@ public final class ClusteringSchemes {
   }
 
   /**
-   * Returns how an existing table is organized: by its {@link #registrant} when that is installed
-   * and returns a scheme for it, else by the built-in provider (a table with a MemWAL sharding
-   * spec), else as a plain table. No other provider is asked.
+   * Returns how an existing table is organized: by its own provider when that is installed and
+   * returns a scheme for it, else by the built-in provider (a table with a MemWAL sharding spec),
+   * else as a plain table. No other provider is asked.
    */
   public static Resolved resolve(TableContext table, Dataset snapshot) {
     String registrant = registrant(snapshot);
@@ -106,10 +106,7 @@ public final class ClusteringSchemes {
         .orElse(new Resolved(null, ClusteringScheme.NONE));
   }
 
-  /**
-   * The name of the provider that registered the newest clustering definition of a table, installed
-   * or not; null when the table has no definition.
-   */
+  /** The name of a table's own provider, installed or not; null when it has none. */
   public static String registrant(Dataset snapshot) {
     return snapshot.getClusteringDefinitions().stream()
         .max(Comparator.comparingLong(org.lance.ClusteringDefinition::getId))
@@ -118,9 +115,8 @@ public final class ClusteringSchemes {
   }
 
   /**
-   * Removes the clustering definitions of a replaced table, with the table metadata their providers
-   * keep under keys starting with their name and a dot. Replacing a table keeps both, but the new
-   * table must not be loaded as organized the way the old one was.
+   * Removes what providers kept on a replaced table: the new table must not be loaded as organized
+   * the way the old one was.
    */
   public static Dataset clearDefinitions(TableContext table, Dataset replaced) {
     List<org.lance.ClusteringDefinition> definitions = replaced.getClusteringDefinitions();

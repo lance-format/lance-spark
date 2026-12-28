@@ -25,19 +25,14 @@ import java.util.Optional;
  * A way of organizing the data of Lance tables by their keys. Providers other than the built-in one
  * are found through {@link java.util.ServiceLoader} and selected by {@link #name()}.
  *
- * <p>An existing table belongs to the provider named by the newest {@link
- * org.lance.ClusteringDefinition} it holds. What else a provider keeps on a table belongs in the
- * table metadata, under keys that start with its name and a dot. Replacing the table removes both.
- * A provider must be installed in every session that writes to its tables: a session without it
- * takes them for plain tables, and gives a table replacing one of them keys only when the statement
- * names a provider.
+ * <p>An existing table is loaded by its own provider only. What a provider keeps on a table goes
+ * under its name, so that replacing the table removes it. A provider must be installed in every
+ * session that writes to its tables: a session without it takes them for plain tables, and gives a
+ * table replacing one of them keys only when the statement names a provider.
  */
 public interface ClusteringSchemeProvider {
 
-  /**
-   * Unique name a statement, catalog or session selects this provider by, and the provider name of
-   * the clustering definitions it registers.
-   */
+  /** Unique name a statement, catalog or session selects this provider by, as do its tables. */
   String name();
 
   /**

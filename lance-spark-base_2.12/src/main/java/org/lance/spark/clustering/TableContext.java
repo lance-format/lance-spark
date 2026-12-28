@@ -89,8 +89,8 @@ public final class TableContext implements Serializable {
   }
 
   /**
-   * Like {@link #commit(Dataset, Operation)}, and in the same commit makes {@code definitions} the
-   * complete list of the table's clustering definitions; an empty list removes them all.
+   * Like {@link #commit(Dataset, Operation)}, with the complete list of definitions the table is to
+   * hold; an empty list removes them all.
    */
   public Dataset commit(
       Dataset base, UpdateConfig operation, List<org.lance.ClusteringDefinition> definitions) {

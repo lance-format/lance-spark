@@ -83,9 +83,8 @@ public class ClusteringSchemesTest {
   }
 
   /**
-   * Registered in the test {@code META-INF/services}. It lays out writes by its first key, and
-   * registers a clustering definition on the tables it creates, with that key's column in their
-   * table metadata.
+   * Registered in the test {@code META-INF/services}. It lays out writes by its first key, in the
+   * tables it creates and in later writes to them.
    */
   public static class TestProvider implements ClusteringSchemeProvider {
     public static final String NAME = "org.lance.spark.clustering.test";
