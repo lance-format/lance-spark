@@ -40,6 +40,7 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -478,8 +479,6 @@ public class LanceScanTest {
             Collections.emptyMap(),
             false,
             Collections.emptyMap(),
-            null,
-            true,
             null) {
           @Override
           List<Long> resolveRowIds(List<Long> rowIds) {
@@ -492,8 +491,8 @@ public class LanceScanTest {
           }
         };
 
-    // Static resolution was already attempted (staticRowAddrPruningComputed=true, cached=null),
-    // so repeated planInputPartitions() calls must not retry static resolution.
+    // Static stable _rowid pruning is pre-computed in LanceScanBuilder into survivingFragmentIds,
+    // so repeated planInputPartitions() calls must not invoke resolveRowIds for static predicates.
     assertEquals(3, scan.planInputPartitions().length);
     assertEquals(3, scan.planInputPartitions().length);
     assertEquals(0, resolveCalls.get());
@@ -511,5 +510,56 @@ public class LanceScanTest {
     assertEquals(2, resolveCalls.get());
     assertEquals(0, scan.planInputPartitions().length);
     assertEquals(2, resolveCalls.get());
+  }
+
+  @Test
+  public void testRuntimeRowIdIOExceptionFallsBackToUnprunedScanAndMemoizes() {
+    StructType schemaWithRowId =
+        new StructType().add("x", DataTypes.LongType).add("_rowid", DataTypes.LongType);
+    List<LanceSplit> splits =
+        Arrays.asList(
+            new LanceSplit(Collections.singletonList(0)),
+            new LanceSplit(Collections.singletonList(1)),
+            new LanceSplit(Collections.singletonList(2)));
+    AtomicInteger resolveCalls = new AtomicInteger();
+    LanceScan scan =
+        new LanceScan(
+            schemaWithRowId,
+            TestUtils.TestTable1Config.readOptions,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            new Predicate[0],
+            new LanceStatistics(3L, 24L),
+            null,
+            Collections.emptyMap(),
+            Collections.emptyMap(),
+            new NamedReference[] {FieldReference.column("_rowid")},
+            splits,
+            Collections.emptyMap(),
+            null,
+            null,
+            null,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap(),
+            false,
+            Collections.emptyMap(),
+            null) {
+          @Override
+          List<Long> resolveRowIds(List<Long> rowIds) throws Exception {
+            resolveCalls.incrementAndGet();
+            throw new IOException("simulated I/O error on runtime path");
+          }
+        };
+
+    scan.filter(new Predicate[] {TestPredicates.in("_rowid", 42L)});
+    assertEquals(3, scan.planInputPartitions().length);
+    assertEquals(1, resolveCalls.get());
+    // Subsequent planInputPartitions() with the same runtime filter reuses the cached fallback.
+    assertEquals(3, scan.planInputPartitions().length);
+    assertEquals(1, resolveCalls.get());
   }
 }

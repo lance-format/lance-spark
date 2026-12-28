@@ -73,7 +73,7 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
   @TempDir Path tempDir;
 
   protected SparkSession spark;
-  private String defaultCatalog;
+  protected String defaultCatalog;
 
   @BeforeEach
   public void setup() {
@@ -999,6 +999,48 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
             .collectAsList());
   }
 
+  @Test
+  public void testRowIdPruningShrinksEstimatedStatistics() {
+    for (boolean stableRowIds : new boolean[] {false, true}) {
+      String fact = createFact(defaultCatalog, false, false, stableRowIds);
+      long targetRowId =
+          spark.sql("SELECT _rowid FROM " + fact + " WHERE id = 30").first().getLong(0);
+
+      Dataset<Row> unfiltered = spark.sql("SELECT id, payload FROM " + fact);
+      unfiltered.collectAsList();
+      LanceScan unfilteredScan = LanceScanTestHelper.extractLanceScan(unfiltered);
+      assertNotNull(unfilteredScan);
+
+      Dataset<Row> filtered =
+          spark.sql("SELECT id, payload FROM " + fact + " WHERE _rowid = " + targetRowId);
+      filtered.collectAsList();
+      LanceScan filteredScan = LanceScanTestHelper.extractLanceScan(filtered);
+      assertNotNull(filteredScan);
+
+      long fullRows = unfilteredScan.estimateStatistics().numRows().getAsLong();
+      long prunedRows = filteredScan.estimateStatistics().numRows().getAsLong();
+      long fullBytes = unfilteredScan.estimateStatistics().sizeInBytes().getAsLong();
+      long prunedBytes = filteredScan.estimateStatistics().sizeInBytes().getAsLong();
+
+      assertTrue(
+          prunedRows < fullRows,
+          "Expected _rowid pruning to lower estimated rows (stableRowIds="
+              + stableRowIds
+              + "): full="
+              + fullRows
+              + ", pruned="
+              + prunedRows);
+      assertTrue(
+          prunedBytes < fullBytes,
+          "Expected _rowid pruning to lower estimated bytes (stableRowIds="
+              + stableRowIds
+              + "): full="
+              + fullBytes
+              + ", pruned="
+              + prunedBytes);
+    }
+  }
+
   private Dataset<Row> joinOnCapturedRowIds(String fact) {
     return joinOnCapturedRowIds(fact, false);
   }
@@ -1024,11 +1066,11 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
             + " f JOIN captured_rowids c ON f._rowid = c.rid WHERE c.k = 3");
   }
 
-  private String createFact(String catalog, boolean indexed, boolean partitioned) {
+  protected String createFact(String catalog, boolean indexed, boolean partitioned) {
     return createFact(catalog, indexed, partitioned, null);
   }
 
-  private String createFact(
+  protected String createFact(
       String catalog, boolean indexed, boolean partitioned, Boolean stableRowIds) {
     String table = catalog + ".default.fact_" + suffix();
     String stableRowIdsProp =
@@ -1101,7 +1143,7 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
     }
   }
 
-  private void assertRuntimePruned(Dataset<Row> dataset) {
+  protected void assertRuntimePruned(Dataset<Row> dataset) {
     assertTrue(
         LanceScanTestHelper.hasLanceRuntimeFilters(dataset),
         dataset.queryExecution().executedPlan().toString());
@@ -1112,7 +1154,7 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
             < Integer.parseInt(metadata.get("originalFragmentCount")));
   }
 
-  private Map<String, String> runtimeMetadata(Dataset<Row> dataset) {
+  protected Map<String, String> runtimeMetadata(Dataset<Row> dataset) {
     Map<String, String> metadata =
         LanceScanTestHelper.extractRuntimeFilteredLanceScanMetadata(dataset);
     assertNotNull(metadata, dataset.queryExecution().executedPlan().toString());
@@ -1129,7 +1171,7 @@ public abstract class BaseLanceRuntimeFilteringIntegrationTest {
     }
   }
 
-  private static String suffix() {
+  protected static String suffix() {
     return UUID.randomUUID().toString().replace("-", "");
   }
 

@@ -36,7 +36,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Function;
 
 /**
  * Analyzes pushed Spark predicates to extract target fragment IDs from {@code _rowaddr} and {@code
@@ -66,6 +65,16 @@ public final class RowAddressFilterAnalyzer {
           new HashSet<>(Arrays.asList(LanceConstant.ROW_ADDRESS, LanceConstant.ROW_ID)));
 
   private RowAddressFilterAnalyzer() {}
+
+  /**
+   * Batch resolver mapping logical {@code _rowid} values to physical row addresses (aligned
+   * positionally, with {@code null} for missing or deleted rows). May throw checked exceptions such
+   * as {@link java.io.IOException} (for example, when reading row-ID metadata from storage).
+   */
+  @FunctionalInterface
+  public interface RowIdResolver {
+    List<Long> resolve(List<Long> rowIds) throws Exception;
+  }
 
   /**
    * Extracts the set of fragment IDs that could match the given pushed predicates based on {@code
@@ -109,9 +118,7 @@ public final class RowAddressFilterAnalyzer {
    *     if no pruning can be applied
    */
   public static Optional<Set<Integer>> extractTargetFragmentIds(
-      Predicate[] predicates,
-      boolean rowIdIsRowAddress,
-      Function<List<Long>, List<Long>> rowIdResolver) {
+      Predicate[] predicates, boolean rowIdIsRowAddress, RowIdResolver rowIdResolver) {
     if (predicates == null || predicates.length == 0) {
       return Optional.empty();
     }
@@ -134,32 +141,42 @@ public final class RowAddressFilterAnalyzer {
     }
 
     // Pass 2: collect all distinct logical _rowid literals from pruning-contributing nodes and
-    // resolve them in a single batched call. On resolution failure, leave rowIdToFragmentId null
-    // so only RowIdConstraint nodes become unconstrained while FragmentConstraint (_rowaddr)
-    // pruning is preserved.
+    // resolve them in a single batched call. On resolution failure (including IOException thrown
+    // from JNI), leave rowIdToFragmentId null so only RowIdConstraint nodes become unconstrained
+    // while FragmentConstraint (_rowaddr) pruning is preserved.
     Set<Long> uniqueRowIds = new LinkedHashSet<>();
     root.collectRowIds(uniqueRowIds);
 
     Map<Long, Integer> rowIdToFragmentId = Collections.emptyMap();
     if (!uniqueRowIds.isEmpty()) {
       List<Long> rowIdList = new ArrayList<>(uniqueRowIds);
-      List<Long> addresses = rowIdResolver.apply(rowIdList);
-      if (addresses == null) {
-        // The caller's resolver already logged the failure; degrade only _rowid constraints.
-        rowIdToFragmentId = null;
-      } else if (addresses.size() != rowIdList.size()) {
+      List<Long> addresses;
+      try {
+        addresses = rowIdResolver.resolve(rowIdList);
+      } catch (Exception e) {
         LOG.warn(
-            "Row ID resolution returned {} addresses for {} row IDs; skipping _rowid pruning",
-            addresses.size(),
-            rowIdList.size());
+            "Failed to resolve {} stable _rowid value(s) to row addresses for fragment pruning;"
+                + " falling back to unpruned scan",
+            rowIdList.size(),
+            e);
+        addresses = null;
         rowIdToFragmentId = null;
-      } else {
-        rowIdToFragmentId = new HashMap<>(addresses.size());
-        for (int i = 0; i < rowIdList.size(); i++) {
-          Long address = addresses.get(i);
-          if (address != null) {
-            rowIdToFragmentId.put(
-                rowIdList.get(i), FragmentAwareJoinUtils.extractFragmentId(address));
+      }
+      if (rowIdToFragmentId != null) {
+        if (addresses == null || addresses.size() != rowIdList.size()) {
+          LOG.warn(
+              "Row ID resolution returned {} addresses for {} row IDs; skipping _rowid pruning",
+              addresses == null ? "null" : addresses.size(),
+              rowIdList.size());
+          rowIdToFragmentId = null;
+        } else {
+          rowIdToFragmentId = new HashMap<>(addresses.size());
+          for (int i = 0; i < rowIdList.size(); i++) {
+            Long address = addresses.get(i);
+            if (address != null) {
+              rowIdToFragmentId.put(
+                  rowIdList.get(i), FragmentAwareJoinUtils.extractFragmentId(address));
+            }
           }
         }
       }
@@ -233,28 +250,9 @@ public final class RowAddressFilterAnalyzer {
     if (!isDirectAddress && !isStableRowId) {
       return null;
     }
-    if (isDirectAddress) {
-      Set<Integer> fragmentIds = new HashSet<>();
-      // Empty values list (or all-null values) -> empty fragment set means "no fragment can match"
-      // (IN([]) and IN(NULL) are unsatisfiable in a WHERE clause).
-      for (int i = 1; i < children.length; i++) {
-        if (!(children[i] instanceof Literal)) {
-          return null;
-        }
-        Object value = ((Literal<?>) children[i]).value();
-        if (value == null) {
-          continue;
-        }
-        Optional<Long> rowAddr = toLong(value, column);
-        if (!rowAddr.isPresent()) {
-          return null;
-        }
-        fragmentIds.add(FragmentAwareJoinUtils.extractFragmentId(rowAddr.get()));
-      }
-      return new FragmentConstraint(fragmentIds);
-    }
-
-    Set<Long> rowIds = new LinkedHashSet<>();
+    Set<Long> values = new LinkedHashSet<>();
+    // Empty values list (or all-null values) -> empty fragment set means "no fragment can match"
+    // (IN([]) and IN(NULL) are unsatisfiable in a WHERE clause).
     for (int i = 1; i < children.length; i++) {
       if (!(children[i] instanceof Literal)) {
         return null;
@@ -263,17 +261,24 @@ public final class RowAddressFilterAnalyzer {
       if (value == null) {
         continue;
       }
-      Optional<Long> rowId = toLong(value, column);
-      if (!rowId.isPresent()) {
+      Optional<Long> parsed = toLong(value, column);
+      if (!parsed.isPresent()) {
         return null;
       }
-      rowIds.add(rowId.get());
+      values.add(parsed.get());
+    }
+    if (isDirectAddress) {
+      Set<Integer> fragmentIds = new HashSet<>();
+      for (Long rowAddr : values) {
+        fragmentIds.add(FragmentAwareJoinUtils.extractFragmentId(rowAddr));
+      }
+      return new FragmentConstraint(fragmentIds);
     }
     // Empty or all-null IN list cannot match any row; no need to call rowIdResolver.
-    if (rowIds.isEmpty()) {
+    if (values.isEmpty()) {
       return new FragmentConstraint(Collections.emptySet());
     }
-    return new RowIdConstraint(rowIds);
+    return new RowIdConstraint(values);
   }
 
   private static Constraint analyzeAnd(

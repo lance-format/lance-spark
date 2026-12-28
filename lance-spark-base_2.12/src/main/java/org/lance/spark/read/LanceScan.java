@@ -78,7 +78,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -124,26 +123,11 @@ public class LanceScan
   private transient Set<Integer> cachedRuntimeRowAddrFragmentIds;
 
   /**
-   * Pre-computed surviving fragment IDs from zonemap pruning in LanceScanBuilder. When non-null,
-   * {@link #pruneByZonemapStats} skips re-computing and uses these directly.
+   * Pre-computed surviving fragment IDs from static zonemap and {@code _rowaddr}/{@code _rowid}
+   * pruning in {@link LanceScanBuilder#build()}. When non-null, {@link #pruneByZonemapStats} skips
+   * re-computing and uses these directly.
    */
   private final Set<Integer> cachedSurvivingFragmentIds;
-
-  /**
-   * Whether static {@code _rowaddr}/{@code _rowid} pruning has already been computed (in {@link
-   * LanceScanBuilder#build()}). Distinguishes "computed with no prunable result or failed
-   * resolution" ({@code true} with {@code cachedRowAddrFragmentIds == null}) from scans constructed
-   * directly without builder pre-computation ({@code false}), preventing repeated retries of a
-   * failed static resolution during {@link #planInputPartitions()}.
-   */
-  private final boolean staticRowAddrPruningComputed;
-
-  /**
-   * Pre-computed surviving fragment IDs from static {@code _rowaddr} / {@code _rowid} pruning in
-   * {@link LanceScanBuilder#build()}. When non-null, avoids re-opening the dataset for static
-   * stable {@code _rowid} resolution during {@link #planInputPartitions()}.
-   */
-  private final Set<Integer> cachedRowAddrFragmentIds;
 
   /**
    * Splits pre-computed on the driver during {@link LanceScanBuilder#build()}. Each entry is one
@@ -324,70 +308,6 @@ public class LanceScan
       boolean rowIdIsRowAddress,
       Map<String, Long> unsignedRuntimeKeyMax,
       ArrowBatchAdapter.Plan arrowBatchPlan) {
-    this(
-        schema,
-        readOptions,
-        whereConditions,
-        limit,
-        offset,
-        topNSortOrders,
-        pushedAggregation,
-        pushedPredicates,
-        statistics,
-        survivingFragmentIds,
-        zonemapStats,
-        uncoveredFragmentsByColumn,
-        runtimeFilterAttributes,
-        precomputedSplits,
-        precomputedFragmentRowCounts,
-        activeShardingExpression,
-        activeShardingColumn,
-        fragmentShardingKeys,
-        initialStorageOptions,
-        namespaceImpl,
-        namespaceProperties,
-        rowIdIsRowAddress,
-        unsignedRuntimeKeyMax,
-        arrowBatchPlan,
-        false,
-        null);
-  }
-
-  /**
-   * @param arrowBatchPlan the Arrow batches the scan can emit (see {@link #arrowBatchSchema()}), or
-   *     null if it has none
-   * @param staticRowAddrPruningComputed true when static {@code _rowaddr}/{@code _rowid} pruning
-   *     was already evaluated by {@link LanceScanBuilder#build()}
-   * @param cachedRowAddrFragmentIds pre-computed static {@code _rowaddr}/{@code _rowid} surviving
-   *     fragment IDs from {@link LanceScanBuilder#build()}, or null if none
-   */
-  public LanceScan(
-      StructType schema,
-      LanceSparkReadOptions readOptions,
-      Optional<String> whereConditions,
-      Optional<Integer> limit,
-      Optional<Integer> offset,
-      Optional<List<ColumnOrdering>> topNSortOrders,
-      Optional<Aggregation> pushedAggregation,
-      Predicate[] pushedPredicates,
-      LanceStatistics statistics,
-      Set<Integer> survivingFragmentIds,
-      Map<String, List<ZoneStats>> zonemapStats,
-      Map<String, Set<Integer>> uncoveredFragmentsByColumn,
-      NamedReference[] runtimeFilterAttributes,
-      List<LanceSplit> precomputedSplits,
-      Map<Integer, Long> precomputedFragmentRowCounts,
-      Expression activeShardingExpression,
-      String activeShardingColumn,
-      Map<Integer, Object> fragmentShardingKeys,
-      Map<String, String> initialStorageOptions,
-      String namespaceImpl,
-      Map<String, String> namespaceProperties,
-      boolean rowIdIsRowAddress,
-      Map<String, Long> unsignedRuntimeKeyMax,
-      ArrowBatchAdapter.Plan arrowBatchPlan,
-      boolean staticRowAddrPruningComputed,
-      Set<Integer> cachedRowAddrFragmentIds) {
     this.schema = schema;
     this.arrowBatchPlan =
         arrowBatchPlan != null
@@ -417,11 +337,6 @@ public class LanceScan
             : new Predicate[0];
     this.statistics = statistics;
     this.cachedSurvivingFragmentIds = survivingFragmentIds;
-    this.staticRowAddrPruningComputed = staticRowAddrPruningComputed;
-    this.cachedRowAddrFragmentIds =
-        cachedRowAddrFragmentIds != null
-            ? Collections.unmodifiableSet(new HashSet<>(cachedRowAddrFragmentIds))
-            : null;
     this.zonemapStats = zonemapStats != null ? zonemapStats : Collections.emptyMap();
     this.uncoveredFragmentsByColumn =
         uncoveredFragmentsByColumn != null ? uncoveredFragmentsByColumn : Collections.emptyMap();
@@ -515,9 +430,7 @@ public class LanceScan
             namespaceProperties,
             rowIdIsRowAddress,
             unsignedRuntimeKeyMax,
-            arrowBatchPlan,
-            staticRowAddrPruningComputed,
-            cachedRowAddrFragmentIds);
+            arrowBatchPlan);
     synchronized (runtimeFilterLock) {
       copy.runtimePredicates.addAll(runtimePredicates);
       copy.runtimePredicateFingerprints.addAll(runtimePredicateFingerprints);
@@ -569,10 +482,7 @@ public class LanceScan
             pushedPredicates,
             effectivePredicates,
             cachedSurvivingFragmentIds,
-            staticRowAddrPruningComputed,
-            cachedRowAddrFragmentIds,
             rowIdIsRowAddress,
-            this::resolveRowIds,
             activeShardingExpression,
             activeShardingColumn,
             fragmentShardingKeys);
@@ -672,10 +582,8 @@ public class LanceScan
    * Shared with {@link LanceScanBuilder#build()} so planning can tell, before the scan exists,
    * whether pruning leaves anything to read. An empty result means no fragment can match.
    *
-   * @param survivingFragmentIds fragment IDs kept by zonemap pruning, or null when the builder did
-   *     not prune
-   * @param rowAddrSurvivingFragmentIds fragment IDs kept by static {@code _rowaddr}/{@code _rowid}
-   *     pruning, or null when the builder did not prune
+   * @param survivingFragmentIds fragment IDs kept by static zonemap and {@code _rowaddr}/{@code
+   *     _rowid} pruning, or null when the builder did not prune
    * @param fragmentShardingKeys each fragment's sharding key, or null when no sharding field was
    *     detected
    */
@@ -683,8 +591,6 @@ public class LanceScan
       List<LanceSplit> allSplits,
       Predicate[] pushedPredicates,
       Set<Integer> survivingFragmentIds,
-      boolean staticRowAddrPruningComputed,
-      Set<Integer> rowAddrSurvivingFragmentIds,
       boolean rowIdIsRowAddress,
       Expression shardingExpression,
       String shardingColumn,
@@ -694,10 +600,7 @@ public class LanceScan
         pushedPredicates,
         pushedPredicates,
         survivingFragmentIds,
-        staticRowAddrPruningComputed,
-        rowAddrSurvivingFragmentIds,
         rowIdIsRowAddress,
-        null,
         shardingExpression,
         shardingColumn,
         fragmentShardingKeys);
@@ -708,22 +611,11 @@ public class LanceScan
       Predicate[] staticPredicates,
       Predicate[] shardingPredicates,
       Set<Integer> survivingFragmentIds,
-      boolean staticRowAddrPruningComputed,
-      Set<Integer> rowAddrSurvivingFragmentIds,
       boolean rowIdIsRowAddress,
-      Function<List<Long>, List<Long>> rowIdResolver,
       Expression shardingExpression,
       String shardingColumn,
       Map<Integer, Object> fragmentShardingKeys) {
-    List<LanceSplit> splits;
-    if (staticRowAddrPruningComputed) {
-      splits =
-          rowAddrSurvivingFragmentIds != null
-              ? filterSplitsByFragmentIds(allSplits, rowAddrSurvivingFragmentIds)
-              : allSplits;
-    } else {
-      splits = pruneByRowAddrFilters(allSplits, staticPredicates, rowIdIsRowAddress, rowIdResolver);
-    }
+    List<LanceSplit> splits = pruneByRowAddrFilters(allSplits, staticPredicates, rowIdIsRowAddress);
     return pruneByShardingFilters(
         pruneByZonemapStats(splits, survivingFragmentIds),
         shardingPredicates,
@@ -733,8 +625,10 @@ public class LanceScan
   }
 
   /**
-   * Prunes splits based on {@code _rowaddr} and {@code _rowid} filters — skipping fragment opens,
-   * scan setup, and task scheduling for fragments that provably cannot match the query predicate.
+   * Prunes splits based on {@code _rowaddr} and non-stable {@code _rowid} filters — skipping
+   * fragment opens, scan setup, and task scheduling for fragments that provably cannot match the
+   * query predicate. Static stable {@code _rowid} pruning is resolved once in {@link
+   * LanceScanBuilder#build()} and folded into {@link #cachedSurvivingFragmentIds}.
    *
    * <p>CONTRACT: {@link LanceSplit#getFragments()} returns Lance fragment IDs as Integer values
    * that match {@code (int)(rowAddr >>> 32)} — the same encoding used by {@link
@@ -746,13 +640,9 @@ public class LanceScan
    * missing/deleted) and no fragments can match, resulting in zero rows returned.
    */
   private static List<LanceSplit> pruneByRowAddrFilters(
-      List<LanceSplit> allSplits,
-      Predicate[] effectivePredicates,
-      boolean rowIdIsRowAddress,
-      Function<List<Long>, List<Long>> rowIdResolver) {
+      List<LanceSplit> allSplits, Predicate[] effectivePredicates, boolean rowIdIsRowAddress) {
     java.util.Optional<Set<Integer>> targetFragmentIds =
-        RowAddressFilterAnalyzer.extractTargetFragmentIds(
-            effectivePredicates, rowIdIsRowAddress, rowIdResolver);
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(effectivePredicates, rowIdIsRowAddress);
     if (!targetFragmentIds.isPresent()) {
       return allSplits;
     }
@@ -794,23 +684,16 @@ public class LanceScan
 
   /**
    * Resolves logical {@code _rowid} values to physical row addresses on the pinned snapshot. Called
-   * lazily only when stable {@code _rowid} predicates actually contribute to fragment pruning.
-   * Package-private for testing.
+   * lazily only when runtime stable {@code _rowid} predicates actually contribute to fragment
+   * pruning. Package-private for testing.
    */
-  List<Long> resolveRowIds(List<Long> rowIds) {
+  List<Long> resolveRowIds(List<Long> rowIds) throws Exception {
     try (Dataset dataset =
         Utils.openDatasetBuilder(readOptions)
             .initialStorageOptions(initialStorageOptions)
             .runtimeNamespace(namespaceImpl, namespaceProperties, readOptions.getTableId())
             .build()) {
       return dataset.getRowAddresses(rowIds);
-    } catch (RuntimeException e) {
-      LOG.warn(
-          "Failed to resolve {} stable _rowid value(s) to row addresses for fragment pruning;"
-              + " falling back to unpruned scan",
-          rowIds.size(),
-          e);
-      return null;
     }
   }
 

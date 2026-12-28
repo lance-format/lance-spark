@@ -16,6 +16,7 @@ package org.lance.spark.read;
 import org.apache.spark.sql.connector.expressions.filter.Predicate;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -24,7 +25,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -366,7 +366,7 @@ public class RowAddressFilterAnalyzerTest {
   public void testStableRowIdEqualToResolvesFragment() {
     Map<Long, Long> addresses = Map.of(42L, (3L << 32) | 7L);
     AtomicInteger calls = new AtomicInteger();
-    Function<List<Long>, List<Long>> resolver =
+    RowAddressFilterAnalyzer.RowIdResolver resolver =
         ids -> {
           calls.incrementAndGet();
           List<Long> out = new ArrayList<>(ids.size());
@@ -390,7 +390,7 @@ public class RowAddressFilterAnalyzerTest {
     addresses.put(20L, (4L << 32) | 5L);
     // 99L is missing/deleted (maps to null)
     List<List<Long>> capturedCalls = new ArrayList<>();
-    Function<List<Long>, List<Long>> resolver =
+    RowAddressFilterAnalyzer.RowIdResolver resolver =
         ids -> {
           capturedCalls.add(new ArrayList<>(ids));
           List<Long> out = new ArrayList<>(ids.size());
@@ -410,7 +410,7 @@ public class RowAddressFilterAnalyzerTest {
 
   @Test
   public void testStableRowIdAllMissingPrunesToEmptySet() {
-    Function<List<Long>, List<Long>> resolver = ids -> Collections.nCopies(ids.size(), null);
+    RowAddressFilterAnalyzer.RowIdResolver resolver = ids -> Collections.nCopies(ids.size(), null);
 
     Optional<Set<Integer>> eqResult =
         RowAddressFilterAnalyzer.extractTargetFragmentIds(
@@ -425,7 +425,7 @@ public class RowAddressFilterAnalyzerTest {
 
   @Test
   public void testStableRowIdEmptyAndNullOnlyInSkipResolver() {
-    Function<List<Long>, List<Long>> failIfCalled =
+    RowAddressFilterAnalyzer.RowIdResolver failIfCalled =
         ids -> {
           throw new AssertionError("Resolver should not be called for empty or all-null IN");
         };
@@ -442,7 +442,7 @@ public class RowAddressFilterAnalyzerTest {
 
   @Test
   public void testStableRowIdUnconstrainedOrAndNotSkipResolver() {
-    Function<List<Long>, List<Long>> failIfCalled =
+    RowAddressFilterAnalyzer.RowIdResolver failIfCalled =
         ids -> {
           throw new AssertionError("Resolver should not be called when pruning is impossible");
         };
@@ -476,7 +476,7 @@ public class RowAddressFilterAnalyzerTest {
   public void testStableRowIdAndOrAndMixedRowAddrUseSingleBatchedCall() {
     Map<Long, Long> addresses = Map.of(10L, (1L << 32) | 0L, 20L, (2L << 32) | 0L);
     AtomicInteger calls = new AtomicInteger();
-    Function<List<Long>, List<Long>> resolver =
+    RowAddressFilterAnalyzer.RowIdResolver resolver =
         ids -> {
           calls.incrementAndGet();
           List<Long> out = new ArrayList<>(ids.size());
@@ -543,5 +543,26 @@ public class RowAddressFilterAnalyzerTest {
     assertFalse(
         RowAddressFilterAnalyzer.extractTargetFragmentIds(orFilters, false, ids -> null)
             .isPresent());
+  }
+
+  @Test
+  public void testStableRowIdResolverThrowingIOExceptionFallsBackAndPreservesRowAddr() {
+    RowAddressFilterAnalyzer.RowIdResolver failingResolver =
+        ids -> {
+          throw new IOException("simulated I/O error reading row ID metadata");
+        };
+
+    // Standalone _rowid filter falls back to unpruned scan when IOException is thrown.
+    Predicate[] rowIdOnly = new Predicate[] {TestPredicates.eq("_rowid", 42L)};
+    assertFalse(
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(rowIdOnly, false, failingResolver)
+            .isPresent());
+
+    // _rowaddr = frag 1 AND _rowid = 42 preserves _rowaddr pruning despite IOException.
+    Predicate[] mixedAnd =
+        new Predicate[] {TestPredicates.eq("_rowaddr", 1L << 32), TestPredicates.eq("_rowid", 42L)};
+    assertEquals(
+        Optional.of(Set.of(1)),
+        RowAddressFilterAnalyzer.extractTargetFragmentIds(mixedAnd, false, failingResolver));
   }
 }
