@@ -13,26 +13,36 @@
  */
 package org.lance.spark;
 
+import org.lance.spark.utils.BlobReference;
 import org.lance.spark.utils.BlobReferenceResolver;
+import org.lance.spark.utils.BlobUtils;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.Metadata;
+import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 
+import static org.apache.spark.sql.functions.lit;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -45,7 +55,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * content via {@code Dataset.takeBlobsByAddresses()}.
  *
  * <p>These tables pin {@code file_format_version = '2.1'} to keep their blob columns on the legacy
- * (v1) encoding.
+ * (v1) encoding. The tests for blob fields nested in structs also run on {@code 2.2} (blob v2).
  */
 public abstract class BaseBlobJoinTest {
   private SparkSession spark;
@@ -537,5 +547,219 @@ public abstract class BaseBlobJoinTest {
     spark.sql("DROP TABLE IF EXISTS " + fqA);
     spark.sql("DROP TABLE IF EXISTS " + fqB);
     spark.sql("DROP TABLE IF EXISTS " + fqTarget);
+  }
+
+  /** Blob fields nested in structs read back as references that resolve to the stored bytes. */
+  @ParameterizedTest
+  @ValueSource(strings = {"2.1", "2.2"})
+  public void testNestedBlobInStructReadsBackAsBlobReferences(String fileFormatVersion)
+      throws Exception {
+    String table = catalogName + ".default.nested_blob_read_" + fileFormatVersion.replace('.', '_');
+    nestedBlobDataFrame(fileFormatVersion)
+        .writeTo(table)
+        .using("lance")
+        .tableProperty("file_format_version", fileFormatVersion)
+        .create();
+
+    List<Row> rows =
+        spark
+            .sql(
+                "SELECT id, _rowaddr, wrapper.label, wrapper.payload, wrapper.inner.payload"
+                    + " FROM "
+                    + table
+                    + " ORDER BY id")
+            .collectAsList();
+    assertEquals(4, rows.size());
+
+    Row first = rows.get(0);
+    assertEquals("a", first.getString(2));
+    assertBlobReference(first.get(3), "wrapper.payload", first.getLong(1), "outer one");
+    assertBlobReference(first.get(4), "wrapper.inner.payload", first.getLong(1), "inner one");
+
+    Row second = rows.get(1);
+    assertEquals("b", second.getString(2));
+    assertBlobReference(second.get(3), "wrapper.payload", second.getLong(1), "outer two");
+    assertNull(second.get(4), "a null inner struct must read back as null");
+
+    Row third = rows.get(2);
+    assertTrue(third.isNullAt(2) && third.isNullAt(3) && third.isNullAt(4));
+
+    Row fourth = rows.get(3);
+    assertEquals("d", fourth.getString(2));
+    assertNull(fourth.get(3), "a null nested blob must read back as null");
+    assertNull(fourth.get(4), "a null blob in a non-null nested struct must read back as null");
+
+    // Projecting the whole struct takes the same path as projecting the nested field.
+    Row wrapper = spark.sql("SELECT wrapper FROM " + table + " WHERE id = 1").first().getStruct(0);
+    BlobReference reference = BlobReference.deserialize(wrapper.getAs("payload"));
+    assertEquals("wrapper.payload", reference.getColumnName());
+
+    spark.sql("DROP TABLE IF EXISTS " + table);
+  }
+
+  /** Copying a table with struct-nested blobs keeps their bytes instead of writing empty blobs. */
+  @ParameterizedTest
+  @ValueSource(strings = {"2.1", "2.2"})
+  public void testNestedBlobInStructSurvivesCopy(String fileFormatVersion) throws Exception {
+    String suffix = fileFormatVersion.replace('.', '_');
+    String source = catalogName + ".default.nested_blob_src_" + suffix;
+    String copy = catalogName + ".default.nested_blob_copy_" + suffix;
+    nestedBlobDataFrame(fileFormatVersion)
+        .writeTo(source)
+        .using("lance")
+        .tableProperty("file_format_version", fileFormatVersion)
+        .create();
+    spark.sql(
+        "CREATE TABLE "
+            + copy
+            + " USING lance TBLPROPERTIES ('file_format_version' = '"
+            + fileFormatVersion
+            + "') AS SELECT * FROM "
+            + source);
+    spark.sql("DROP TABLE " + source);
+
+    List<Row> rows =
+        spark
+            .sql(
+                "SELECT id, _rowaddr, wrapper.payload, wrapper.inner.payload FROM "
+                    + copy
+                    + " ORDER BY id")
+            .collectAsList();
+    assertEquals(4, rows.size());
+    assertBlobReference(rows.get(0).get(2), "wrapper.payload", rows.get(0).getLong(1), "outer one");
+    assertBlobReference(
+        rows.get(0).get(3), "wrapper.inner.payload", rows.get(0).getLong(1), "inner one");
+    assertBlobReference(rows.get(1).get(2), "wrapper.payload", rows.get(1).getLong(1), "outer two");
+    assertNull(rows.get(3).get(2), "a null nested blob must stay null in the copy");
+
+    spark.sql("DROP TABLE IF EXISTS " + copy);
+  }
+
+  /**
+   * A time-travel {@code INSERT ... SELECT} from a table whose only blobs are nested in structs
+   * resolves them at the read version, not at the latest one.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"2.1", "2.2"})
+  public void testNestedBlobInStructTimeTravelCopyReadsPinnedVersion(String fileFormatVersion)
+      throws Exception {
+    String suffix = fileFormatVersion.replace('.', '_');
+    String sourceName = "nested_blob_tt_src_" + suffix;
+    String source = catalogName + ".default." + sourceName;
+    String copy = catalogName + ".default.nested_blob_tt_copy_" + suffix;
+    nestedBlobDataFrame(fileFormatVersion)
+        .coalesce(1)
+        .writeTo(source)
+        .using("lance")
+        .tableProperty("file_format_version", fileFormatVersion)
+        .create();
+    long oldVersion = datasetVersion(sourceName);
+    nestedBlobDataFrame(fileFormatVersion, "outer new 1", "inner new 1", "outer new 2")
+        .coalesce(1)
+        .writeTo(source)
+        .overwrite(lit(true));
+
+    nestedBlobDataFrame(fileFormatVersion)
+        .where("false")
+        .writeTo(copy)
+        .using("lance")
+        .tableProperty("file_format_version", fileFormatVersion)
+        .create();
+    spark.sql("INSERT INTO " + copy + " SELECT * FROM " + source + " VERSION AS OF " + oldVersion);
+
+    List<Row> rows =
+        spark
+            .sql(
+                "SELECT id, _rowaddr, wrapper.payload, wrapper.inner.payload FROM "
+                    + copy
+                    + " ORDER BY id")
+            .collectAsList();
+    assertEquals(4, rows.size());
+    assertBlobReference(rows.get(0).get(2), "wrapper.payload", rows.get(0).getLong(1), "outer one");
+    assertBlobReference(
+        rows.get(0).get(3), "wrapper.inner.payload", rows.get(0).getLong(1), "inner one");
+    assertBlobReference(rows.get(1).get(2), "wrapper.payload", rows.get(1).getLong(1), "outer two");
+
+    spark.sql("DROP TABLE IF EXISTS " + source);
+    spark.sql("DROP TABLE IF EXISTS " + copy);
+  }
+
+  private long datasetVersion(String tableName) throws Exception {
+    TableCatalog catalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);
+    String uri =
+        ((LanceDataset) catalog.loadTable(Identifier.of(new String[] {"default"}, tableName)))
+            .readOptions()
+            .getDatasetUri();
+    try (org.lance.Dataset dataset =
+        org.lance.Dataset.open().allocator(LanceRuntime.allocator()).uri(uri).build()) {
+      return dataset.version();
+    }
+  }
+
+  /**
+   * Rows: a struct with a blob and a nested struct holding another blob, a struct whose nested
+   * struct is null, a null struct, and a struct whose blobs are null. Blob fields carry the v1
+   * marker below 2.2 and v2 above.
+   */
+  private Dataset<Row> nestedBlobDataFrame(String fileFormatVersion) {
+    return nestedBlobDataFrame(fileFormatVersion, "outer one", "inner one", "outer two");
+  }
+
+  private Dataset<Row> nestedBlobDataFrame(
+      String fileFormatVersion, String outerOne, String innerOne, String outerTwo) {
+    Metadata blob =
+        BlobUtils.fileFormatSupportsBlobV2(fileFormatVersion)
+            ? new MetadataBuilder()
+                .putString(BlobUtils.ARROW_EXTENSION_NAME_KEY, BlobUtils.ARROW_EXTENSION_BLOB_V2)
+                .build()
+            : new MetadataBuilder()
+                .putString(BlobUtils.LANCE_ENCODING_BLOB_KEY, BlobUtils.LANCE_ENCODING_BLOB_VALUE)
+                .build();
+    StructType inner =
+        new StructType(
+            new StructField[] {new StructField("payload", DataTypes.BinaryType, true, blob)});
+    StructType wrapper =
+        new StructType(
+            new StructField[] {
+              DataTypes.createStructField("label", DataTypes.StringType, true),
+              new StructField("payload", DataTypes.BinaryType, true, blob),
+              DataTypes.createStructField("inner", inner, true)
+            });
+    StructType schema =
+        new StructType(
+            new StructField[] {
+              DataTypes.createStructField("id", DataTypes.IntegerType, false),
+              DataTypes.createStructField("wrapper", wrapper, true)
+            });
+    List<Row> rows =
+        Arrays.asList(
+            RowFactory.create(
+                1,
+                RowFactory.create("a", utf8(outerOne), RowFactory.create((Object) utf8(innerOne)))),
+            RowFactory.create(2, RowFactory.create("b", utf8(outerTwo), null)),
+            RowFactory.create(3, null),
+            RowFactory.create(4, RowFactory.create("d", null, RowFactory.create((Object) null))));
+    return spark.createDataFrame(rows, schema);
+  }
+
+  private static void assertBlobReference(
+      Object value, String columnName, long rowAddress, String expected) throws Exception {
+    assertTrue(value instanceof byte[], "expected a blob reference, got " + value);
+    byte[] bytes = (byte[]) value;
+    assertTrue(
+        BlobReference.isBlobReference(bytes),
+        columnName + " should read back as a blob reference, got " + bytes.length + " bytes");
+    BlobReference reference = BlobReference.deserialize(bytes);
+    assertEquals(columnName, reference.getColumnName());
+    assertEquals(rowAddress, reference.getRowAddress());
+    assertEquals(utf8(expected).length, reference.getSize());
+    try (BlobReferenceResolver resolver = new BlobReferenceResolver()) {
+      assertArrayEquals(utf8(expected), resolver.resolve(reference));
+    }
+  }
+
+  private static byte[] utf8(String value) {
+    return value.getBytes(StandardCharsets.UTF_8);
   }
 }

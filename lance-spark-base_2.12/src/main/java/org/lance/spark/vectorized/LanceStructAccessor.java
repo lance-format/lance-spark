@@ -13,6 +13,9 @@
  */
 package org.lance.spark.vectorized;
 
+import org.lance.spark.utils.BlobUtils;
+
+import org.apache.arrow.vector.ValueVector;
 import org.apache.arrow.vector.complex.StructVector;
 import org.apache.spark.sql.vectorized.ColumnVector;
 
@@ -33,7 +36,11 @@ public class LanceStructAccessor {
     int numChildren = vector.size();
     this.childColumns = new LanceArrowColumnVector[numChildren];
     for (int i = 0; i < numChildren; i++) {
-      childColumns[i] = new LanceArrowColumnVector(vector.getChildByOrdinal(i));
+      ValueVector child = vector.getChildByOrdinal(i);
+      childColumns[i] =
+          child instanceof StructVector && BlobUtils.isLanceBlobArrowField(child.getField())
+              ? LanceArrowColumnVector.nestedBlob((StructVector) child)
+              : new LanceArrowColumnVector(child);
     }
   }
 
@@ -53,6 +60,17 @@ public class LanceStructAccessor {
    */
   public ColumnVector getChild(int ordinal) {
     return childColumns[ordinal];
+  }
+
+  /**
+   * Sets the blob reference context on the blob fields nested in this struct, naming each by its
+   * dot-separated path under {@code structPath}.
+   */
+  void setBlobReferenceContext(String datasetUri, String structPath, long[] rowAddresses) {
+    for (int i = 0; i < childColumns.length; i++) {
+      String childPath = structPath + "." + accessor.getChildByOrdinal(i).getField().getName();
+      childColumns[i].setBlobReferenceContext(datasetUri, childPath, rowAddresses);
+    }
   }
 
   public void close() {

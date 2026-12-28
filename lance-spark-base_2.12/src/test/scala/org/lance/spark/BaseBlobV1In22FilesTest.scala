@@ -401,23 +401,21 @@ abstract class BlobV1In22FilesFixtureTest {
       column: String = "data"): Unit = {
     val rows = spark.sql(s"SELECT id, _rowaddr FROM ${tableAt(uri)} ORDER BY id").collect()
     assertEquals(expected.map(_._1), rows.map(_.getInt(0)).toVector)
-    if (column == "data") {
-      val projected = spark.sql(s"SELECT id, _rowaddr, data FROM ${tableAt(uri)} ORDER BY id")
-      val blobField = projected.schema("data")
-      val blobRows = projected.collect()
-      assertEquals(expected.map(_._1), blobRows.map(_.getInt(0)).toVector)
-      blobRows.zip(expected).foreach { case (row, (id, data)) =>
-        assertFalse(row.isNullAt(2), s"Spark blob for id=$id")
-        if (blobField.dataType == BinaryType) {
-          val reference = BlobReference.deserialize(row.getAs[Array[Byte]](2))
-          assertEquals(uri, reference.getDatasetUri)
-          assertEquals(column, reference.getColumnName)
-          assertEquals(row.getLong(1), reference.getRowAddress)
-          assertEquals(data.length.toLong, reference.getSize)
-        } else {
-          assertEquals(BlobUtils.BLOB_DESCRIPTOR_STRUCT, blobField.dataType)
-          assertEquals(data.length.toLong, row.getStruct(2).getAs[Long]("size"))
-        }
+    val projected = spark.sql(s"SELECT id, _rowaddr, $column FROM ${tableAt(uri)} ORDER BY id")
+    val blobField = projected.schema.fields(2)
+    val blobRows = projected.collect()
+    assertEquals(expected.map(_._1), blobRows.map(_.getInt(0)).toVector)
+    blobRows.zip(expected).foreach { case (row, (id, data)) =>
+      assertFalse(row.isNullAt(2), s"Spark blob for id=$id")
+      if (blobField.dataType == BinaryType) {
+        val reference = BlobReference.deserialize(row.getAs[Array[Byte]](2))
+        assertEquals(uri, reference.getDatasetUri)
+        assertEquals(column, reference.getColumnName)
+        assertEquals(row.getLong(1), reference.getRowAddress)
+        assertEquals(data.length.toLong, reference.getSize)
+      } else {
+        assertEquals(BlobUtils.BLOB_DESCRIPTOR_STRUCT, blobField.dataType)
+        assertEquals(data.length.toLong, row.getStruct(2).getAs[Long]("size"))
       }
     }
     val addresses = rows.map(row => Long.box(row.getLong(1))).toList.asJava

@@ -249,6 +249,27 @@ public class BlobUtils {
     return isBlobSparkField(field) || isBlobV2SparkField(field);
   }
 
+  /**
+   * True when {@code field} is a blob column, or a struct holding a blob field directly or through
+   * nested structs. Reads return blob references for both. Blob fields under arrays or maps are not
+   * counted: a blob reference addresses a row, not an element.
+   */
+  public static boolean isBlobReadColumnOrStructWithBlob(StructField field) {
+    return isBlobReadColumn(field) || containsStructNestedBlob(field.dataType());
+  }
+
+  private static boolean containsStructNestedBlob(DataType dataType) {
+    if (!(dataType instanceof StructType)) {
+      return false;
+    }
+    for (StructField child : ((StructType) dataType).fields()) {
+      if (isBlobReadColumnOrStructWithBlob(child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Rewrites blob v2 columns to the descriptor struct returned by Lance. */
   public static StructType applyBlobV2DescriptorSchema(StructType schema) {
     StructField[] fields = new StructField[schema.fields().length];

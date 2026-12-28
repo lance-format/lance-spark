@@ -152,7 +152,7 @@ object LanceBlobSourceContextRule extends Logging {
   }
 
   private def hasBlobColumns(ds: LanceDataset): Boolean =
-    ds.schema().fields.exists(f => BlobUtils.isBlobReadColumn(f))
+    ds.schema().fields.exists(f => BlobUtils.isBlobReadColumnOrStructWithBlob(f))
 
   private def encodeContexts(
       sources: java.util.LinkedHashMap[String, (LanceDataset, Option[LanceSparkReadOptions])])
