@@ -89,7 +89,7 @@ to update or remove them. See [OPTIMIZE](optimize.md) for the compaction setting
 unspecified ones. `enable_stable_row_ids` is stored in the Lance manifest rather than table
 config: replacing an existing table preserves its manifest state and rejects a contradicting
 `enable_stable_row_ids` property. Registering an existing dataset with `LOCATION` leaves its
-config unchanged.
+config unchanged and also rejects a contradicting `enable_stable_row_ids` property.
 
 CREATE, REPLACE, and ALTER SET do not persist `storage.*`, `transaction_properties`, or
 `transaction_properties.*`, including their `option.*` aliases.

@@ -1210,12 +1210,25 @@ public abstract class SparkLanceNamespaceTestBase {
             .sql("SHOW TBLPROPERTIES " + fullName + " ('enable_stable_row_ids')")
             .first()
             .getString(1));
+    LanceDataset reloaded = (LanceDataset) catalog.loadTable(ident);
+    assertTrue(reloaded.hasStableRowIds());
     assertEquals(
-        "true",
-        catalog
-            .loadTable(ident)
-            .properties()
-            .get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+        "true", reloaded.properties().get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+    // Even with stale enable_stable_row_ids=false in dataset config, write-option validation trusts
+    // the typed manifest field and rejects contradicting false while accepting true.
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            spark
+                .sql("SELECT 1L AS id")
+                .writeTo(fullName)
+                .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "false")
+                .append());
+    spark
+        .sql("SELECT 1L AS id")
+        .writeTo(fullName)
+        .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, " true ")
+        .append();
 
     // Dataset created outside Spark with stable row IDs also reports true via SHOW TBLPROPERTIES.
     String externalPath = tempDir.resolve(generateTableName("ext_srid") + ".lance").toString();
@@ -1376,9 +1389,14 @@ public abstract class SparkLanceNamespaceTestBase {
                     .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "true")
                     .append());
     assertTrue(
-        badAppend.getMessage().contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+        badAppend
+            .getMessage()
+            .contains(
+                "Remove the "
+                    + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+                    + " write option"));
     df.writeTo(existingTable)
-        .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "false")
+        .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, " false ")
         .append();
     assertEquals(2L, spark.table(existingTable).count());
   }

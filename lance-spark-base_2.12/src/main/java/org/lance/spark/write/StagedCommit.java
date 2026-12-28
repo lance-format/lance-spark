@@ -141,17 +141,14 @@ public class StagedCommit {
   }
 
   public void validateEnableStableRowIds(boolean requested) {
-    if (!isNewTable && this.enableStableRowIds != requested) {
-      throw new UnsupportedOperationException(
-          "Cannot change "
+    if (!isNewTable) {
+      LanceSparkCatalogConfig.validateStableRowIdsMatch(
+          this.enableStableRowIds,
+          requested,
+          "when replacing an existing table",
+          "Omit "
               + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
-              + " from "
-              + this.enableStableRowIds
-              + " to "
-              + requested
-              + " when replacing an existing table. "
-              + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
-              + " is immutable on existing tables.");
+              + " or match the existing table's setting.");
     }
   }
 
