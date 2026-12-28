@@ -14,6 +14,8 @@
 package org.lance.spark;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 import java.util.Collections;
 import java.util.HashMap;
@@ -28,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Tests for {@link LanceSparkCatalogConfig}. */
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 public class LanceSparkCatalogConfigTest {
 
   @Test
@@ -208,13 +211,24 @@ public class LanceSparkCatalogConfigTest {
 
   @Test
   public void testDefaultStableRowIdsTestPropertyEnablesDefault() {
+    LanceSparkCatalogConfig[] captured = new LanceSparkCatalogConfig[1];
     TestUtils.withDefaultStableRowIdsProperty(
         "true",
         () -> {
           LanceSparkCatalogConfig config = LanceSparkCatalogConfig.from(Collections.emptyMap());
+          captured[0] = config;
 
           assertTrue(config.isEnableStableRowIds());
           assertTrue(config.isEnableStableRowIds(Collections.emptyMap()));
+        });
+
+    // Captured at construction time so mutating the system property later does not flip an
+    // existing catalog config instance.
+    TestUtils.withDefaultStableRowIdsProperty(
+        null,
+        () -> {
+          assertTrue(captured[0].isEnableStableRowIds());
+          assertTrue(captured[0].isEnableStableRowIds(Collections.emptyMap()));
         });
   }
 

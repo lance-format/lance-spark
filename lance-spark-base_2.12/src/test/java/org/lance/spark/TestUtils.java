@@ -56,6 +56,11 @@ public class TestUtils {
     }
   }
 
+  /**
+   * Temporarily sets or clears {@link LanceSparkCatalogConfig#TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY}
+   * for {@code action}. Callers should annotate their test class or method with
+   * {@code @ResourceLock(Resources.SYSTEM_PROPERTIES)}.
+   */
   public static void withDefaultStableRowIdsProperty(String value, Runnable action) {
     String previous =
         System.getProperty(LanceSparkCatalogConfig.TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY);

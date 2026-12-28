@@ -46,6 +46,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 import java.io.File;
 import java.nio.file.Path;
@@ -63,6 +65,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static org.apache.spark.sql.functions.col;
@@ -1224,23 +1227,122 @@ public abstract class BaseSparkConnectorWriteTest {
   }
 
   @Test
+  @ResourceLock(Resources.SYSTEM_PROPERTIES)
   public void testDefaultStableRowIdsSystemProperty(TestInfo testInfo) {
     String prefix = testInfo.getTestMethod().get().getName();
     Path dirRoot = dbPath.resolve(prefix + "_ns");
     String defaultCatalog = "lance_srid_default";
     String disabledCatalog = "lance_srid_disabled";
-    spark
+    List<Row> rows = testData.collectAsList();
+    StructType schema = testData.schema();
+
+    TestUtils.withDefaultStableRowIdsProperty(
+        "true",
+        () ->
+            withIsolatedSession(
+                session -> {
+                  configureStableRowIdTestCatalogs(
+                      session, dirRoot, defaultCatalog, disabledCatalog);
+                  session.sql("CREATE NAMESPACE IF NOT EXISTS " + defaultCatalog + ".default");
+                  Dataset<Row> isolatedData = session.createDataFrame(rows, schema);
+
+                  // Catalog-created table defaults to stable row IDs when test switch is enabled
+                  String catTable = defaultCatalog + ".default." + prefix + "_cat_default";
+                  session.sql("CREATE TABLE " + catTable + " (id INT, name STRING) USING lance");
+                  assertTrue(
+                      TestUtils.hasStableRowIds(
+                          LanceSparkReadOptions.from(tableLocation(session, catTable))));
+
+                  // DataFrame/path-based write defaults to stable row IDs when test switch is
+                  // enabled
+                  String dfPath =
+                      TestUtils.getDatasetUri(dbPath.toString(), prefix + "_df_default");
+                  isolatedData.write().format(LanceDataSource.name).save(dfPath);
+                  assertTrue(TestUtils.hasStableRowIds(LanceSparkReadOptions.from(dfPath)));
+
+                  // Explicit TBLPROPERTIES ('enable_stable_row_ids' = 'false') takes precedence
+                  String tblDisabled = defaultCatalog + ".default." + prefix + "_tbl_disabled";
+                  session.sql(
+                      "CREATE TABLE "
+                          + tblDisabled
+                          + " (id INT, name STRING) USING lance"
+                          + " TBLPROPERTIES ('enable_stable_row_ids' = 'false')");
+                  assertFalse(
+                      TestUtils.hasStableRowIds(
+                          LanceSparkReadOptions.from(tableLocation(session, tblDisabled))));
+
+                  // Explicit DataFrame write option ('enable_stable_row_ids' = 'false') takes
+                  // precedence
+                  String dfDisabledPath =
+                      TestUtils.getDatasetUri(dbPath.toString(), prefix + "_df_disabled");
+                  isolatedData
+                      .write()
+                      .format(LanceDataSource.name)
+                      .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "false")
+                      .save(dfDisabledPath);
+                  assertFalse(
+                      TestUtils.hasStableRowIds(LanceSparkReadOptions.from(dfDisabledPath)));
+
+                  // Explicit catalog config enable_stable_row_ids=false takes precedence
+                  String catDisabledTable =
+                      disabledCatalog + ".default." + prefix + "_cat_disabled";
+                  session.sql(
+                      "CREATE TABLE " + catDisabledTable + " (id INT, name STRING) USING lance");
+                  assertFalse(
+                      TestUtils.hasStableRowIds(
+                          LanceSparkReadOptions.from(tableLocation(session, catDisabledTable))));
+                }));
+
+    TestUtils.withDefaultStableRowIdsProperty(
+        null,
+        () ->
+            withIsolatedSession(
+                session -> {
+                  configureStableRowIdTestCatalogs(
+                      session, dirRoot, defaultCatalog, disabledCatalog);
+                  session.sql("CREATE NAMESPACE IF NOT EXISTS " + defaultCatalog + ".default");
+                  Dataset<Row> isolatedData = session.createDataFrame(rows, schema);
+
+                  // Without the test switch, production default remains false for both catalog and
+                  // DataFrame writes
+                  String catProdTable = defaultCatalog + ".default." + prefix + "_cat_prod";
+                  session.sql(
+                      "CREATE TABLE " + catProdTable + " (id INT, name STRING) USING lance");
+                  assertFalse(
+                      TestUtils.hasStableRowIds(
+                          LanceSparkReadOptions.from(tableLocation(session, catProdTable))));
+
+                  String dfProdPath =
+                      TestUtils.getDatasetUri(dbPath.toString(), prefix + "_df_prod");
+                  isolatedData.write().format(LanceDataSource.name).save(dfProdPath);
+                  assertFalse(TestUtils.hasStableRowIds(LanceSparkReadOptions.from(dfProdPath)));
+                }));
+  }
+
+  private static void withIsolatedSession(Consumer<SparkSession> action) {
+    SparkSession isolated = spark.newSession();
+    SparkSession.setActiveSession(isolated);
+    try {
+      action.accept(isolated);
+    } finally {
+      SparkSession.setActiveSession(spark);
+    }
+  }
+
+  private static void configureStableRowIdTestCatalogs(
+      SparkSession session, Path dirRoot, String defaultCatalog, String disabledCatalog) {
+    session
         .conf()
         .set("spark.sql.catalog." + defaultCatalog, "org.lance.spark.LanceNamespaceSparkCatalog");
-    spark.conf().set("spark.sql.catalog." + defaultCatalog + ".impl", "dir");
-    spark.conf().set("spark.sql.catalog." + defaultCatalog + ".root", dirRoot.toString());
+    session.conf().set("spark.sql.catalog." + defaultCatalog + ".impl", "dir");
+    session.conf().set("spark.sql.catalog." + defaultCatalog + ".root", dirRoot.toString());
 
-    spark
+    session
         .conf()
         .set("spark.sql.catalog." + disabledCatalog, "org.lance.spark.LanceNamespaceSparkCatalog");
-    spark.conf().set("spark.sql.catalog." + disabledCatalog + ".impl", "dir");
-    spark.conf().set("spark.sql.catalog." + disabledCatalog + ".root", dirRoot.toString());
-    spark
+    session.conf().set("spark.sql.catalog." + disabledCatalog + ".impl", "dir");
+    session.conf().set("spark.sql.catalog." + disabledCatalog + ".root", dirRoot.toString());
+    session
         .conf()
         .set(
             "spark.sql.catalog."
@@ -1248,70 +1350,11 @@ public abstract class BaseSparkConnectorWriteTest {
                 + "."
                 + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS,
             "false");
-
-    spark.sql("CREATE NAMESPACE IF NOT EXISTS " + defaultCatalog + ".default");
-
-    TestUtils.withDefaultStableRowIdsProperty(
-        "true",
-        () -> {
-          // Catalog-created table defaults to stable row IDs when test switch is enabled
-          String catTable = defaultCatalog + ".default." + prefix + "_cat_default";
-          spark.sql("CREATE TABLE " + catTable + " (id INT, name STRING) USING lance");
-          assertTrue(
-              TestUtils.hasStableRowIds(LanceSparkReadOptions.from(tableLocation(catTable))));
-
-          // DataFrame/path-based write defaults to stable row IDs when test switch is enabled
-          String dfPath = TestUtils.getDatasetUri(dbPath.toString(), prefix + "_df_default");
-          testData.write().format(LanceDataSource.name).save(dfPath);
-          assertTrue(TestUtils.hasStableRowIds(LanceSparkReadOptions.from(dfPath)));
-
-          // Explicit TBLPROPERTIES ('enable_stable_row_ids' = 'false') takes precedence
-          String tblDisabled = defaultCatalog + ".default." + prefix + "_tbl_disabled";
-          spark.sql(
-              "CREATE TABLE "
-                  + tblDisabled
-                  + " (id INT, name STRING) USING lance"
-                  + " TBLPROPERTIES ('enable_stable_row_ids' = 'false')");
-          assertFalse(
-              TestUtils.hasStableRowIds(LanceSparkReadOptions.from(tableLocation(tblDisabled))));
-
-          // Explicit DataFrame write option ('enable_stable_row_ids' = 'false') takes precedence
-          String dfDisabledPath =
-              TestUtils.getDatasetUri(dbPath.toString(), prefix + "_df_disabled");
-          testData
-              .write()
-              .format(LanceDataSource.name)
-              .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "false")
-              .save(dfDisabledPath);
-          assertFalse(TestUtils.hasStableRowIds(LanceSparkReadOptions.from(dfDisabledPath)));
-
-          // Explicit catalog config enable_stable_row_ids=false takes precedence
-          String catDisabledTable = disabledCatalog + ".default." + prefix + "_cat_disabled";
-          spark.sql("CREATE TABLE " + catDisabledTable + " (id INT, name STRING) USING lance");
-          assertFalse(
-              TestUtils.hasStableRowIds(
-                  LanceSparkReadOptions.from(tableLocation(catDisabledTable))));
-        });
-
-    TestUtils.withDefaultStableRowIdsProperty(
-        null,
-        () -> {
-          // Without the test switch, production default remains false for both catalog and
-          // DataFrame writes
-          String catProdTable = defaultCatalog + ".default." + prefix + "_cat_prod";
-          spark.sql("CREATE TABLE " + catProdTable + " (id INT, name STRING) USING lance");
-          assertFalse(
-              TestUtils.hasStableRowIds(LanceSparkReadOptions.from(tableLocation(catProdTable))));
-
-          String dfProdPath = TestUtils.getDatasetUri(dbPath.toString(), prefix + "_df_prod");
-          testData.write().format(LanceDataSource.name).save(dfProdPath);
-          assertFalse(TestUtils.hasStableRowIds(LanceSparkReadOptions.from(dfProdPath)));
-        });
   }
 
-  private static String tableLocation(String fullTableName) {
+  private static String tableLocation(SparkSession session, String fullTableName) {
     List<Row> rows =
-        spark
+        session
             .sql("DESCRIBE EXTENDED " + fullTableName)
             .filter("col_name = 'Location'")
             .collectAsList();
