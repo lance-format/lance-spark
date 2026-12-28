@@ -54,7 +54,7 @@ case class AddColumnsBackfillExec(
       query
     }
 
-    val tableProperties = originalTable.properties()
+    val tableProperties = originalTable.configProperties()
     val backfillSchema = SchemaConverter.processSchemaWithProperties(
       actualQuery.schema,
       tableProperties,
