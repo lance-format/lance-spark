@@ -14,7 +14,7 @@
 package org.lance.spark.read;
 
 import org.lance.spark.LanceConstant;
-import org.lance.spark.join.FragmentAwareJoinUtils;
+import org.lance.spark.utils.RowAddressUtils;
 
 import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.Literal;
@@ -145,7 +145,7 @@ public final class RowAddressFilterAnalyzer {
     if (!rowAddr.isPresent()) {
       return Optional.empty();
     }
-    int fragmentId = FragmentAwareJoinUtils.extractFragmentId(rowAddr.get());
+    int fragmentId = RowAddressUtils.extractFragmentId(rowAddr.get());
     Set<Integer> result = new HashSet<>();
     result.add(fragmentId);
     return Optional.of(result);
@@ -171,7 +171,7 @@ public final class RowAddressFilterAnalyzer {
       if (!rowAddr.isPresent()) {
         return Optional.empty();
       }
-      fragmentIds.add(FragmentAwareJoinUtils.extractFragmentId(rowAddr.get()));
+      fragmentIds.add(RowAddressUtils.extractFragmentId(rowAddr.get()));
     }
     return Optional.of(fragmentIds);
   }

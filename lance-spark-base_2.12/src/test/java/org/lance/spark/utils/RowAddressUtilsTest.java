@@ -11,35 +11,35 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.lance.spark.join;
+package org.lance.spark.utils;
 
 import org.junit.jupiter.api.Test;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
-/** Tests for FragmentAwareJoinUtils. */
-public class FragmentAwareJoinUtilsTest {
+/** Tests for {@link RowAddressUtils}. */
+public class RowAddressUtilsTest {
 
   @Test
   public void testExtractFragmentId() {
     // Fragment ID 0, Row Index 0
     long rowAddr1 = 0L;
-    assertEquals(0, FragmentAwareJoinUtils.extractFragmentId(rowAddr1));
-    assertEquals(0, FragmentAwareJoinUtils.extractRowIndex(rowAddr1));
+    assertEquals(0, RowAddressUtils.extractFragmentId(rowAddr1));
+    assertEquals(0, RowAddressUtils.extractRowIndex(rowAddr1));
 
     // Fragment ID 1, Row Index 100
     long rowAddr2 = (1L << 32) | 100L;
-    assertEquals(1, FragmentAwareJoinUtils.extractFragmentId(rowAddr2));
-    assertEquals(100, FragmentAwareJoinUtils.extractRowIndex(rowAddr2));
+    assertEquals(1, RowAddressUtils.extractFragmentId(rowAddr2));
+    assertEquals(100, RowAddressUtils.extractRowIndex(rowAddr2));
 
     // Fragment ID 5, Row Index 999
     long rowAddr3 = (5L << 32) | 999L;
-    assertEquals(5, FragmentAwareJoinUtils.extractFragmentId(rowAddr3));
-    assertEquals(999, FragmentAwareJoinUtils.extractRowIndex(rowAddr3));
+    assertEquals(5, RowAddressUtils.extractFragmentId(rowAddr3));
+    assertEquals(999, RowAddressUtils.extractRowIndex(rowAddr3));
 
     // Large fragment ID and row index
     long rowAddr4 = (1000L << 32) | 0xFFFFFFFFL;
-    assertEquals(1000, FragmentAwareJoinUtils.extractFragmentId(rowAddr4));
-    assertEquals(0xFFFFFFFF, FragmentAwareJoinUtils.extractRowIndex(rowAddr4));
+    assertEquals(1000, RowAddressUtils.extractFragmentId(rowAddr4));
+    assertEquals(0xFFFFFFFF, RowAddressUtils.extractRowIndex(rowAddr4));
   }
 }

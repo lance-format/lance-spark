@@ -16,6 +16,7 @@ package org.lance.spark.read;
 import org.lance.spark.LanceDataSource;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.TestUtils;
+import org.lance.spark.utils.RowAddressUtils;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
@@ -29,6 +30,7 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 public abstract class BaseSparkConnectorReadWithRowAddressTest {
   private static SparkSession spark;
@@ -129,5 +131,33 @@ public abstract class BaseSparkConnectorReadWithRowAddressTest {
                             4))) // "y" is at index 1, "b" is at index 2, "_rowaddr" is at index 4
             .filter(row -> row.get(2) > 3)
             .collect(Collectors.toList()));
+  }
+
+  @Test
+  public void testFragmentIdMatchesRowAddress() {
+    List<Row> results =
+        data.selectExpr(
+                "_rowaddr", "_fragid", "shiftrightunsigned(_rowaddr, 32) as extracted_frag_id")
+            .collectAsList();
+    assertFalse(results.isEmpty(), "Should have results");
+
+    for (Row row : results) {
+      long rowAddr = row.getLong(0);
+      int nativeFragId = row.getInt(1);
+      long extractedFragId = row.getLong(2);
+
+      assertEquals(
+          nativeFragId,
+          extractedFragId,
+          String.format(
+              "Extracted fragment ID (%d) should match native _fragid (%d) for rowaddr %d",
+              extractedFragId, nativeFragId, rowAddr));
+      assertEquals(
+          nativeFragId,
+          RowAddressUtils.extractFragmentId(rowAddr),
+          String.format(
+              "RowAddressUtils.extractFragmentId should match native _fragid (%d) for rowaddr %d",
+              nativeFragId, rowAddr));
+    }
   }
 }

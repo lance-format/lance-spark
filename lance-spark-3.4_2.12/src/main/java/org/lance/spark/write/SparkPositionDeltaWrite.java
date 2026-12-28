@@ -66,7 +66,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.stream.Collectors;
 
-import static org.lance.spark.join.FragmentAwareJoinUtils.*;
+import static org.lance.spark.utils.RowAddressUtils.*;
 
 public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistributionAndOrdering {
   private static final Logger logger = LoggerFactory.getLogger(SparkPositionDeltaWrite.class);

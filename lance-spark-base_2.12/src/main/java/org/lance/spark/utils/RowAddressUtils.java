@@ -11,9 +11,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.lance.spark.join;
-
-import java.io.Serializable;
+package org.lance.spark.utils;
 
 /**
  * Utilities for decoding Lance row addresses.
@@ -21,8 +19,9 @@ import java.io.Serializable;
  * <p>Lance stores data in fragments, and row addresses encode the fragment ID in the upper 32 bits:
  * {@code row_address = (fragment_id << 32) | row_index}
  */
-public class FragmentAwareJoinUtils implements Serializable {
-  private static final long serialVersionUID = 1L;
+public final class RowAddressUtils {
+
+  private RowAddressUtils() {}
 
   /**
    * Extract fragment ID from a row address. Fragment ID is stored in the upper 32 bits of the row
