@@ -13,6 +13,9 @@
  */
 package org.lance.spark;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -35,17 +38,27 @@ import java.util.Optional;
  * <p>Known table option keys:
  *
  * <ul>
- *   <li>{@code enable_stable_row_ids} - Enable stable row IDs and CDF support (default: false)
+ *   <li>{@code enable_stable_row_ids} - Enable stable row IDs and CDF support (default: false; may
+ *       be overridden to {@code true} for tests via {@link #TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY})
  *   <li>{@code file_format_version} - File format version for new tables
  *   <li>{@code clustering_scheme} - Clustering scheme provider of new tables that are given keys
  * </ul>
  */
 public class LanceSparkCatalogConfig {
 
+  private static final Logger LOG = LoggerFactory.getLogger(LanceSparkCatalogConfig.class);
+
   public static final String STORAGE_PREFIX = "storage.";
 
   /** Known table option keys. */
   public static final String TABLE_OPT_ENABLE_STABLE_ROW_IDS = "enable_stable_row_ids";
+
+  /**
+   * System property used by tests and CI to default {@code enable_stable_row_ids} to {@code true}
+   * for newly created tables. Explicit catalog config, table properties, and write options always
+   * take precedence. Package-private to keep this test hook out of the public API.
+   */
+  static final String TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY = "lance.spark.test.defaultStableRowIds";
 
   public static final String TABLE_OPT_FILE_FORMAT_VERSION = "file_format_version";
 
@@ -62,12 +75,20 @@ public class LanceSparkCatalogConfig {
   private final Map<String, String> tableOptions;
   private final String indexCacheBackend;
   private final String metadataCacheBackend;
+  private final boolean defaultEnableStableRowIds;
 
   private LanceSparkCatalogConfig(Builder builder) {
     this.storageOptions = Collections.unmodifiableMap(new HashMap<>(builder.storageOptions));
     this.tableOptions = Collections.unmodifiableMap(new HashMap<>(builder.tableOptions));
     this.indexCacheBackend = builder.indexCacheBackend;
     this.metadataCacheBackend = builder.metadataCacheBackend;
+    this.defaultEnableStableRowIds = defaultEnableStableRowIds();
+    if (this.defaultEnableStableRowIds && !requestedStableRowIds(this.tableOptions).isPresent()) {
+      LOG.warn(
+          "System property {} is enabled; newly created tables default to"
+              + " enable_stable_row_ids=true unless explicitly overridden.",
+          TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY);
+    }
   }
 
   /** Creates a new builder for LanceSparkCatalogConfig. */
@@ -162,6 +183,15 @@ public class LanceSparkCatalogConfig {
   }
 
   /**
+   * Returns the default value for {@code enable_stable_row_ids} when not explicitly configured.
+   * Always {@code false} unless {@link #TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY} is set to {@code
+   * true}. Package-private to keep this test hook out of the public API.
+   */
+  static boolean defaultEnableStableRowIds() {
+    return Boolean.getBoolean(TEST_DEFAULT_STABLE_ROW_IDS_PROPERTY);
+  }
+
+  /**
    * Extracts an explicit {@code enable_stable_row_ids} value from a property or option map,
    * matching the key case-insensitively and trimming surrounding whitespace.
    *
@@ -222,7 +252,7 @@ public class LanceSparkCatalogConfig {
    * @return true if stable row IDs are enabled by default
    */
   public boolean isEnableStableRowIds() {
-    return requestedStableRowIds(tableOptions).orElse(false);
+    return requestedStableRowIds(tableOptions).orElse(defaultEnableStableRowIds);
   }
 
   /**
@@ -254,7 +284,8 @@ public class LanceSparkCatalogConfig {
   public boolean equals(Object o) {
     if (o == null || getClass() != o.getClass()) return false;
     LanceSparkCatalogConfig that = (LanceSparkCatalogConfig) o;
-    return Objects.equals(storageOptions, that.storageOptions)
+    return defaultEnableStableRowIds == that.defaultEnableStableRowIds
+        && Objects.equals(storageOptions, that.storageOptions)
         && Objects.equals(tableOptions, that.tableOptions)
         && Objects.equals(indexCacheBackend, that.indexCacheBackend)
         && Objects.equals(metadataCacheBackend, that.metadataCacheBackend);
@@ -262,7 +293,12 @@ public class LanceSparkCatalogConfig {
 
   @Override
   public int hashCode() {
-    return Objects.hash(storageOptions, tableOptions, indexCacheBackend, metadataCacheBackend);
+    return Objects.hash(
+        storageOptions,
+        tableOptions,
+        indexCacheBackend,
+        metadataCacheBackend,
+        defaultEnableStableRowIds);
   }
 
   /** Builder for creating LanceSparkCatalogConfig instances. */

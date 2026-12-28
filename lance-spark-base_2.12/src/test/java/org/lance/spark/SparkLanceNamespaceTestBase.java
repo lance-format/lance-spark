@@ -1173,7 +1173,9 @@ public abstract class SparkLanceNamespaceTestBase {
               || LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equals(key),
           "Unexpected non-internal property on fresh table: " + key);
     }
-    assertEquals("false", props.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+    assertEquals(
+        Boolean.toString(LanceSparkCatalogConfig.defaultEnableStableRowIds()),
+        props.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
   }
 
   @Test
