@@ -14,7 +14,13 @@
 package org.lance.spark;
 
 import org.lance.Dataset;
-import org.lance.memwal.ShardingSpec;
+import org.lance.spark.clustering.ClusteringDefinition;
+import org.lance.spark.clustering.ClusteringKeys;
+import org.lance.spark.clustering.ClusteringScheme;
+import org.lance.spark.clustering.ClusteringSchemes;
+import org.lance.spark.clustering.TableContext;
+import org.lance.spark.clustering.WriteKind;
+import org.lance.spark.clustering.WriteLayout;
 import org.lance.spark.internal.TransactionPropertiesWriteTable;
 import org.lance.spark.read.LanceScanBuilder;
 import org.lance.spark.utils.BlobSourceContext;
@@ -35,6 +41,7 @@ import org.apache.spark.sql.connector.catalog.SupportsMetadataColumns;
 import org.apache.spark.sql.connector.catalog.SupportsRead;
 import org.apache.spark.sql.connector.catalog.Table;
 import org.apache.spark.sql.connector.catalog.TableCapability;
+import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.connector.read.ScanBuilder;
 import org.apache.spark.sql.connector.write.LogicalWriteInfo;
 import org.apache.spark.sql.connector.write.WriteBuilder;
@@ -53,6 +60,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -218,8 +226,21 @@ public class LanceDataset
   /** Table properties from the Lance dataset config, exposed via {@link #properties()}. */
   private final Map<String, String> tableProperties;
 
-  /** In-memory sharding spec for newly staged tables before MemWAL metadata can be read. */
-  private final ShardingSpec shardingSpec;
+  /**
+   * Manifest-backed stable row IDs state captured when loading or registering an existing table.
+   * Null when constructed without opening the dataset, or for staged tables (which delegate to
+   * {@link StagedCommit#isEnableStableRowIds()}).
+   */
+  private final Boolean hasStableRowIds;
+
+  /** The definition of a table this statement creates or replaces; null for any other table. */
+  private final ClusteringDefinition clusteringDefinition;
+
+  /** The table's scheme, loaded on first use; a plain table has {@link ClusteringScheme#NONE}. */
+  private ClusteringScheme clusteringScheme;
+
+  /** The name of the provider the scheme comes from; null for a plain table. */
+  private String clusteringSchemeProvider;
 
   /**
    * Creates a Lance dataset.
@@ -265,7 +286,7 @@ public class LanceDataset
    * @param stagedCommit the eagerly created staged commit, or null for non-staged tables
    * @param fileFormatVersion the file format version for writes, or null to use default
    * @param tableProperties table properties from Lance dataset config
-   * @param shardingSpec in-memory sharding spec for newly staged tables
+   * @param clusteringDefinition the definition of a table this statement creates or replaces
    */
   public LanceDataset(
       LanceSparkReadOptions readOptions,
@@ -277,7 +298,48 @@ public class LanceDataset
       StagedCommit stagedCommit,
       String fileFormatVersion,
       Map<String, String> tableProperties,
-      ShardingSpec shardingSpec) {
+      ClusteringDefinition clusteringDefinition) {
+    this(
+        readOptions,
+        sparkSchema,
+        initialStorageOptions,
+        namespaceImpl,
+        namespaceProperties,
+        managedVersioning,
+        stagedCommit,
+        fileFormatVersion,
+        tableProperties,
+        clusteringDefinition,
+        null);
+  }
+
+  /**
+   * Creates a Lance dataset with optional staging support and manifest-backed stable row IDs state.
+   *
+   * @param readOptions read options including dataset URI and settings
+   * @param sparkSchema spark struct type
+   * @param initialStorageOptions initial storage options fetched from namespace.describeTable()
+   * @param namespaceImpl namespace implementation type for credential refresh on workers
+   * @param namespaceProperties namespace connection properties for credential refresh on workers
+   * @param managedVersioning whether namespace manages versioning (commits go through namespace)
+   * @param stagedCommit the eagerly created staged commit, or null for non-staged tables
+   * @param fileFormatVersion the file format version for writes, or null to use default
+   * @param tableProperties table properties from Lance dataset config
+   * @param clusteringDefinition the definition of a table this statement creates or replaces
+   * @param hasStableRowIds manifest stable row IDs state, or null when not loaded from a manifest
+   */
+  public LanceDataset(
+      LanceSparkReadOptions readOptions,
+      StructType sparkSchema,
+      Map<String, String> initialStorageOptions,
+      String namespaceImpl,
+      Map<String, String> namespaceProperties,
+      boolean managedVersioning,
+      StagedCommit stagedCommit,
+      String fileFormatVersion,
+      Map<String, String> tableProperties,
+      ClusteringDefinition clusteringDefinition,
+      Boolean hasStableRowIds) {
     this.readOptions = readOptions;
     this.sparkSchema = sparkSchema;
     this.initialStorageOptions = initialStorageOptions;
@@ -287,7 +349,8 @@ public class LanceDataset
     this.stagedCommit = stagedCommit;
     this.fileFormatVersion = fileFormatVersion;
     this.tableProperties = Collections.unmodifiableMap(new HashMap<>(tableProperties));
-    this.shardingSpec = shardingSpec;
+    this.clusteringDefinition = clusteringDefinition;
+    this.hasStableRowIds = stagedCommit != null ? null : hasStableRowIds;
   }
 
   public LanceSparkReadOptions readOptions() {
@@ -314,6 +377,65 @@ public class LanceDataset
     return fileFormatVersion;
   }
 
+  /**
+   * Returns whether this table has stable row IDs according to the Lance manifest (or the staged
+   * commit for a table being created or replaced). If this {@code LanceDataset} was constructed
+   * without manifest metadata, opens the dataset to read {@link Dataset#hasStableRowIds()}.
+   */
+  public boolean hasStableRowIds() {
+    if (stagedCommit != null) {
+      return stagedCommit.isEnableStableRowIds();
+    }
+    if (hasStableRowIds != null) {
+      return hasStableRowIds;
+    }
+    try (Dataset ds =
+        Utils.openDatasetBuilder(readOptions)
+            .initialStorageOptions(initialStorageOptions)
+            .runtimeNamespace(namespaceImpl, namespaceProperties, readOptions.getTableId())
+            .build()) {
+      return ds.hasStableRowIds();
+    }
+  }
+
+  /** The scheme at the loaded version; NONE for a plain table or one being created or replaced. */
+  synchronized ClusteringScheme clusteringScheme() {
+    if (clusteringScheme == null) {
+      // Kept only once loaded: a failed load fails this call again, not later writes silently.
+      ClusteringScheme loaded = ClusteringScheme.NONE;
+      String provider = null;
+      if (stagedCommit == null) {
+        try (Dataset dataset =
+            Utils.openDatasetBuilder(readOptions)
+                .initialStorageOptions(initialStorageOptions)
+                .runtimeNamespace(namespaceImpl, namespaceProperties, readOptions.getTableId())
+                .build()) {
+          ClusteringSchemes.Resolved resolved = ClusteringSchemes.resolve(tableContext(), dataset);
+          loaded = resolved.scheme();
+          provider = resolved.providerName();
+        }
+      }
+      clusteringSchemeProvider = provider;
+      clusteringScheme = loaded;
+    }
+    return clusteringScheme;
+  }
+
+  /** Layout of an INSERT: by the definition of a new table, else by the table's scheme. */
+  private WriteLayout insertLayout(StructType writeSchema, Map<String, String> writeOptions) {
+    WriteLayout layout =
+        clusteringDefinition != null
+            ? clusteringDefinition.layoutForWrite(writeSchema, writeOptions)
+            : clusteringScheme().layoutForWrite(writeSchema, WriteKind.INSERT, writeOptions);
+    return layout != null ? layout : WriteLayout.defaultFor(WriteKind.INSERT);
+  }
+
+  /** This table, for the clustering scheme provider that organizes it. */
+  TableContext tableContext() {
+    return new TableContext(
+        readOptions, initialStorageOptions, namespaceImpl, namespaceProperties, managedVersioning);
+  }
+
   @Override
   public ScanBuilder newScanBuilder(CaseInsensitiveStringMap scanMap) {
     LanceSparkReadOptions scanOptions = mergeScanOptions(scanMap);
@@ -335,7 +457,7 @@ public class LanceDataset
         initialStorageOptions,
         namespaceImpl,
         namespaceProperties,
-        shardingSpec);
+        managedVersioning);
   }
 
   private LanceSparkReadOptions mergeScanOptions(CaseInsensitiveStringMap scanMap) {
@@ -397,13 +519,48 @@ public class LanceDataset
     return BlobUtils.applyBlobV2DescriptorSchema(sparkSchema);
   }
 
+  /**
+   * The table's properties, with the keys it is organized by as {@code clustering_scheme} and
+   * {@code partition_by}. These come from the table's clustering scheme; config entries of the same
+   * names are not shown.
+   */
   @Override
   public Map<String, String> properties() {
+    Map<String, String> props = configProperties();
+    props.remove(LanceSparkCatalogConfig.TABLE_OPT_CLUSTERING_SCHEME);
+    props.remove(ClusteringKeys.PARTITION_BY);
+    Transform[] partitionKeys;
+    try {
+      partitionKeys = clusteringScheme().partitionKeys();
+    } catch (RuntimeException e) {
+      // A key Spark cannot express, as another Lance client may write, is not shown.
+      LOG.warn("Cannot show the partition keys of {}", readOptions.getDatasetUri(), e);
+      partitionKeys = new Transform[0];
+    }
+    if (partitionKeys.length > 0) {
+      props.put(LanceSparkCatalogConfig.TABLE_OPT_CLUSTERING_SCHEME, clusteringSchemeProvider);
+      props.put(ClusteringKeys.PARTITION_BY, ClusteringKeys.render(partitionKeys));
+    }
+    return props;
+  }
+
+  /** The properties without the keys, which {@link #properties()} opens the table to add. */
+  public Map<String, String> configProperties() {
     // Spark's DescribeTableExec iterates TABLE_RESERVED_PROPERTIES and emits a capitalized row for
     // each key present here (e.g. "location" -> col_name "Location"). Without this entry the
     // physical URI is invisible to DESCRIBE EXTENDED and to any tooling that relies on it.
     Map<String, String> props = new HashMap<>(tableProperties);
     props.put("location", readOptions.getDatasetUri());
+    Boolean manifestStableRowIds =
+        stagedCommit != null ? stagedCommit.isEnableStableRowIds() : hasStableRowIds;
+    if (manifestStableRowIds != null) {
+      props
+          .keySet()
+          .removeIf(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS::equalsIgnoreCase);
+      props.put(
+          LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS,
+          Boolean.toString(manifestStableRowIds));
+    }
     // Schema dimensions take precedence over stored config.
     for (StructField field : sparkSchema.fields()) {
       if (VectorUtils.shouldBeFixedSizeList(field.dataType(), field.metadata())) {
@@ -451,6 +608,7 @@ public class LanceDataset
     }
     // Merge write-time options with the base options from read options
     CaseInsensitiveStringMap sparkWriteOptions = logicalWriteInfo.options();
+    validateWriteStableRowIdsOption(sparkWriteOptions);
     Map<String, BlobSourceContext> blobSourceContexts =
         BlobSourceContext.decodeFromWriteOptions(sparkWriteOptions);
     Map<String, String> mergedOptions = new HashMap<>(readOptions.getStorageOptions());
@@ -471,12 +629,6 @@ public class LanceDataset
     if (!mergedOptions.containsKey(LanceSparkWriteOptions.CONFIG_FILE_FORMAT_VERSION)
         && fileFormatVersion != null) {
       writeOptionsBuilder.fallbackFileFormatVersion(sparkSchema, fileFormatVersion);
-    }
-    if (!mergedOptions.containsKey(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS)
-        && tableProperties.containsKey(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)) {
-      writeOptionsBuilder.enableStableRowIds(
-          Boolean.parseBoolean(
-              tableProperties.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS)));
     }
     LanceSparkWriteOptions writeOptions = writeOptionsBuilder.build();
 
@@ -525,7 +677,7 @@ public class LanceDataset
             namespaceProperties,
             readOptions.getTableId(),
             managedVersioning,
-            shardingSpec,
+            insertLayout(sparkSchema, writeOptions.getStorageOptions()),
             blobSourceContexts);
 
     if (stagedCommit != null) {
@@ -536,6 +688,36 @@ public class LanceDataset
       builder.truncate();
     }
     return builder;
+  }
+
+  /**
+   * Handles any {@code enable_stable_row_ids} passed as a Spark write option without storing it on
+   * {@link LanceSparkWriteOptions}.
+   *
+   * <p>For new staged tables (including V1 {@code df.write.format("lance").option(
+   * "enable_stable_row_ids", "true").save(path)}, where Spark passes options only in {@link
+   * LogicalWriteInfo#options()} and not in {@code stageCreate}), applies the requested setting to
+   * {@link StagedCommit}. For existing tables (staged replace or non-staged writes), rejects any
+   * value contradicting the Lance manifest.
+   */
+  private void validateWriteStableRowIdsOption(CaseInsensitiveStringMap sparkWriteOptions) {
+    Optional<Boolean> requestedOpt =
+        LanceSparkCatalogConfig.requestedStableRowIds(sparkWriteOptions);
+    if (!requestedOpt.isPresent()) {
+      return;
+    }
+    boolean requested = requestedOpt.get();
+    if (stagedCommit != null) {
+      stagedCommit.setEnableStableRowIds(requested);
+      return;
+    }
+    LanceSparkCatalogConfig.validateStableRowIdsMatch(
+        hasStableRowIds(),
+        requested,
+        "on an existing table",
+        "Remove the "
+            + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+            + " write option to inherit the existing table's setting.");
   }
 
   @Override
@@ -601,7 +783,7 @@ public class LanceDataset
     }
 
     try {
-      stagedCommit.commit();
+      stagedCommit.commit(tableContext());
     } finally {
       stagedCommit.close();
     }

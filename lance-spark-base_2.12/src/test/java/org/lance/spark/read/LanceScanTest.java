@@ -332,7 +332,7 @@ public class LanceScanTest {
     LanceScan scan =
         (LanceScan)
             new LanceScanBuilder(
-                    TEST_SCHEMA, opts, Collections.emptyMap(), null, Collections.emptyMap(), null)
+                    TEST_SCHEMA, opts, Collections.emptyMap(), null, Collections.emptyMap())
                 .build();
     Map<String, String> meta = scala.collection.JavaConverters.mapAsJavaMap(scan.getMetaData());
     assertTrue(

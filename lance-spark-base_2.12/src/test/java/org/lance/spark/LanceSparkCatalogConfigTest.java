@@ -18,10 +18,13 @@ import org.junit.jupiter.api.Test;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Tests for {@link LanceSparkCatalogConfig}. */
@@ -49,12 +52,15 @@ public class LanceSparkCatalogConfigTest {
     Map<String, String> catalogOptions = new HashMap<>();
     catalogOptions.put("file_format_version", "2.0");
     catalogOptions.put("enable_stable_row_ids", "true");
+    catalogOptions.put("clustering_scheme", "catalog.scheme");
     catalogOptions.put("storage.region", "us-west-2");
 
     LanceSparkCatalogConfig config = LanceSparkCatalogConfig.from(catalogOptions);
 
     assertFalse(config.getStorageOptions().containsKey("file_format_version"));
     assertFalse(config.getStorageOptions().containsKey("enable_stable_row_ids"));
+    assertFalse(config.getStorageOptions().containsKey("clustering_scheme"));
+    assertEquals("catalog.scheme", config.getClusteringScheme());
     assertEquals("2.0", config.getFileFormatVersion());
     assertTrue(config.isEnableStableRowIds());
   }
@@ -235,5 +241,56 @@ public class LanceSparkCatalogConfigTest {
               Collections.singletonMap("enable_stable_row_ids", "false");
           assertFalse(defaultConfig.isEnableStableRowIds(disabledTable));
         });
+  }
+
+  @Test
+  public void testRequestedStableRowIdsParsing() {
+    assertEquals(Optional.empty(), LanceSparkCatalogConfig.requestedStableRowIds(null));
+    assertEquals(
+        Optional.empty(), LanceSparkCatalogConfig.requestedStableRowIds(Collections.emptyMap()));
+    assertEquals(
+        Optional.empty(),
+        LanceSparkCatalogConfig.requestedStableRowIds(Collections.singletonMap("other", "true")));
+    assertEquals(
+        Optional.empty(),
+        LanceSparkCatalogConfig.requestedStableRowIds(
+            Collections.singletonMap("enable_stable_row_ids", null)));
+
+    assertEquals(
+        Optional.of(true),
+        LanceSparkCatalogConfig.requestedStableRowIds(
+            Collections.singletonMap("enable_stable_row_ids", " true ")));
+    assertEquals(
+        Optional.of(false),
+        LanceSparkCatalogConfig.requestedStableRowIds(
+            Collections.singletonMap("ENABLE_STABLE_ROW_IDS", " FALSE ")));
+    assertEquals(
+        Optional.of(true),
+        LanceSparkCatalogConfig.requestedStableRowIds(
+            Collections.singletonMap("Enable_Stable_Row_Ids", "TRUE")));
+  }
+
+  @Test
+  public void testValidateStableRowIdsMatch() {
+    assertDoesNotThrow(
+        () ->
+            LanceSparkCatalogConfig.validateStableRowIdsMatch(
+                true, true, "on an existing table", "Remove the option."));
+    assertDoesNotThrow(
+        () ->
+            LanceSparkCatalogConfig.validateStableRowIdsMatch(
+                false, false, "on an existing table", "Remove the option."));
+
+    UnsupportedOperationException ex =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                LanceSparkCatalogConfig.validateStableRowIdsMatch(
+                    false,
+                    true,
+                    "on an existing table",
+                    "Remove the enable_stable_row_ids write option."));
+    assertTrue(ex.getMessage().contains("from false to true on an existing table"));
+    assertTrue(ex.getMessage().contains("Remove the enable_stable_row_ids write option."));
   }
 }

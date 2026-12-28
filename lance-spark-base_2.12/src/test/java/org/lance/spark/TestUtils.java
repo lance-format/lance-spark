@@ -158,7 +158,7 @@ public class TestUtils {
           .createDataFrame(rows, schema)
           .write()
           .format(LanceDataSource.name)
-          .option(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS, "true")
+          .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "true")
           .save(uri);
     }
   }
