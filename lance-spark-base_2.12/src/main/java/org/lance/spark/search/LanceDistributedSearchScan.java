@@ -156,10 +156,11 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
                       .withRef(Utils.pinOpenedRef(dataset, query.getReadOptions().getRef())))
               .build();
       boolean mixedPlan = !liveSegments.isEmpty() && !fallbackFragments.isEmpty();
-      // Indexed tasks search with the index's metric when none is given, while flat tasks would
-      // default to L2; the global merge needs both on the same metric.
+      // Flat tasks bypass the index, so send its default metric even when a full-table
+      // rewrite has left no covered fragments.
       if ((resolvedQuery.getDistanceType() == null || resolvedQuery.getDistanceType().isEmpty())
-          && mixedPlan) {
+          && vectorIndex.isPresent()
+          && !fallbackFragments.isEmpty()) {
         String indexMetric =
             vectorIndex
                 .get()
@@ -169,8 +170,7 @@ public class LanceDistributedSearchScan implements Scan, Batch, Serializable {
                         new IllegalArgumentException(
                             "Cannot determine the distance metric for vector index '"
                                 + vectorIndex.get().getIndexName()
-                                + "'; pass distance_type explicitly before mixing indexed and "
-                                + "unindexed fragments"));
+                                + "'; pass distance_type explicitly for unindexed fragments"));
         resolvedQuery = resolvedQuery.toBuilder().distanceType(indexMetric).build();
       }
       // A quantized index reports quantized distances while a flat unit reports exact ones, and
