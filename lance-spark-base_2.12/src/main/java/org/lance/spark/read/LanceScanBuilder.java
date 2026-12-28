@@ -314,6 +314,16 @@ public class LanceScanBuilder
                 .orElse(null);
       }
 
+      Set<Integer> rowAddrSurvivingFragmentIds = null;
+      if (pushedPredicates.length > 0) {
+        rowAddrSurvivingFragmentIds =
+            RowAddressFilterAnalyzer.extractTargetFragmentIds(
+                    pushedPredicates, rowIdIsRowAddress, dataset::getRowAddresses)
+                .orElse(null);
+      }
+      Set<Integer> combinedSurvivingFragmentIds =
+          intersectFragmentSets(survivingFragmentIds, rowAddrSurvivingFragmentIds);
+
       // Spark re-runs a partially pushed COUNT(*) as SUM over this scan's per-partition counts, so
       // a scan that plans no partition leaves SUM with zero rows and it yields NULL instead of 0.
       // Answering 0 is safe here: pruning never drops a fragment that could match. It is the
@@ -322,7 +332,7 @@ public class LanceScanBuilder
           && LanceScan.pruneForPlanning(
                   scanPlan.getSplits(),
                   pushedPredicates,
-                  survivingFragmentIds,
+                  combinedSurvivingFragmentIds,
                   rowIdIsRowAddress,
                   activeShardingExpression,
                   activeShardingColumn,
@@ -338,9 +348,9 @@ public class LanceScanBuilder
       // (when the projected schema is narrower than the full schema).
       long projectedRows = summary.getTotalRows();
       long projectedFullSize = summary.getTotalFilesSize();
-      if (survivingFragmentIds != null && !scanPlan.getFragmentRowCounts().isEmpty()) {
+      if (combinedSurvivingFragmentIds != null && !scanPlan.getFragmentRowCounts().isEmpty()) {
         long survivingRows =
-            survivingFragmentIds.stream()
+            combinedSurvivingFragmentIds.stream()
                 .mapToLong(
                     fragmentId -> scanPlan.getFragmentRowCounts().getOrDefault(fragmentId, 0L))
                 .sum();
@@ -352,11 +362,11 @@ public class LanceScanBuilder
       }
       LanceStatistics statistics =
           LanceStatistics.estimateProjected(projectedRows, projectedFullSize, fullSchema, schema);
-      if (survivingFragmentIds != null) {
+      if (combinedSurvivingFragmentIds != null) {
         LOG.debug(
             "Scan statistics after pruning: {} of {} fragments survive,"
                 + " estimatedSize={}, estimatedRows={} (full: size={}, rows={})",
-            survivingFragmentIds.size(),
+            combinedSurvivingFragmentIds.size(),
             summary.getTotalFragments(),
             statistics.sizeInBytes(),
             statistics.numRows(),
@@ -390,7 +400,7 @@ public class LanceScanBuilder
           pushedAggregation,
           pushedPredicates,
           statistics,
-          survivingFragmentIds,
+          combinedSurvivingFragmentIds,
           immutableZonemapStats(zonemapStats),
           immutableCoverage(zonemapLoad.uncoveredByColumn),
           runtimeFilterColumns.stream()
@@ -411,6 +421,18 @@ public class LanceScanBuilder
     } finally {
       closeLazyDataset();
     }
+  }
+
+  private static Set<Integer> intersectFragmentSets(Set<Integer> a, Set<Integer> b) {
+    if (a == null) {
+      return b;
+    }
+    if (b == null) {
+      return a;
+    }
+    Set<Integer> intersection = new HashSet<>(a);
+    intersection.retainAll(b);
+    return intersection;
   }
 
   private static ExactLookupColumn exactLookupColumn(
