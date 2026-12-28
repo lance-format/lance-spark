@@ -150,14 +150,6 @@ public class LancePositionDeltaOperation
         && fileFormatVersion != null) {
       writeOptionsBuilder.fallbackFileFormatVersion(sparkSchema, fileFormatVersion);
     }
-    if (tableProperties != null
-        && !mergedOptions.containsKey(LanceSparkWriteOptions.CONFIG_ENABLE_STABLE_ROW_IDS)) {
-      String stableRowIds =
-          tableProperties.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS);
-      if (stableRowIds != null) {
-        writeOptionsBuilder.enableStableRowIds(Boolean.parseBoolean(stableRowIds));
-      }
-    }
     if (!transactionProperties.isEmpty()) {
       writeOptionsBuilder.transactionProperties(transactionProperties);
     }

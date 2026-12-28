@@ -390,7 +390,7 @@ JOIN iceberg.db.observations o ON i._rowid = o.lance_row_id
 WHERE o.ingestion_date = '2026-05-01';
 ```
 
-Without stable row IDs, `_rowid` equals `_rowaddr`, so Lance prunes fragments. With `enable_stable_row_ids`, a row ID does not identify its fragment, so every fragment is scanned and the native scanner filters the matching rows.
+Without stable row IDs, `_rowid` equals `_rowaddr`, so Lance extracts fragment IDs directly to prune fragments. With `enable_stable_row_ids`, Lance resolves the requested `_rowid` values to physical row addresses on the driver and prunes the scan to only the fragments containing matching rows (for both static `_rowid` `=` / `IN` filters and runtime join filters). If none of the requested row IDs exist in the snapshot, all fragments are pruned and the scan plans zero partitions.
 
 ## User-Defined Types
 

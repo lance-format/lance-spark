@@ -13,7 +13,7 @@
  */
 package org.lance.spark;
 
-import org.lance.memwal.ShardingSpec;
+import org.lance.spark.clustering.ClusteringDefinition;
 import org.lance.spark.write.StagedCommit;
 
 import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException;
@@ -42,8 +42,7 @@ public class LanceNamespaceSparkCatalog extends BaseLanceNamespaceSparkCatalog {
   @Override
   public void initialize(String name, CaseInsensitiveStringMap options) {
     super.initialize(name, options);
-    if ("true"
-        .equalsIgnoreCase(options.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS))) {
+    if (LanceSparkCatalogConfig.requestedStableRowIds(options).orElse(false)) {
       logger.warn(CDF_UNSUPPORTED_WARNING);
     }
   }
@@ -52,10 +51,7 @@ public class LanceNamespaceSparkCatalog extends BaseLanceNamespaceSparkCatalog {
   public Table createTable(
       Identifier ident, StructType schema, Transform[] partitions, Map<String, String> properties)
       throws TableAlreadyExistsException, NoSuchNamespaceException {
-    if (properties != null
-        && "true"
-            .equalsIgnoreCase(
-                properties.get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS))) {
+    if (LanceSparkCatalogConfig.requestedStableRowIds(properties).orElse(false)) {
       logger.warn(CDF_UNSUPPORTED_WARNING);
     }
     return super.createTable(ident, schema, partitions, properties);
@@ -87,7 +83,8 @@ public class LanceNamespaceSparkCatalog extends BaseLanceNamespaceSparkCatalog {
       boolean managedVersioning,
       String fileFormatVersion,
       Map<String, String> tableProperties,
-      ShardingSpec shardingSpec) {
+      ClusteringDefinition clusteringDefinition,
+      boolean hasStableRowIds) {
     return new LancePositionDeltaDataset(
         readOptions,
         sparkSchema,
@@ -97,7 +94,8 @@ public class LanceNamespaceSparkCatalog extends BaseLanceNamespaceSparkCatalog {
         managedVersioning,
         fileFormatVersion,
         tableProperties,
-        shardingSpec);
+        clusteringDefinition,
+        hasStableRowIds);
   }
 
   @Override
@@ -111,7 +109,7 @@ public class LanceNamespaceSparkCatalog extends BaseLanceNamespaceSparkCatalog {
       StagedCommit stagedCommit,
       String fileFormatVersion,
       Map<String, String> tableProperties,
-      ShardingSpec shardingSpec) {
+      ClusteringDefinition clusteringDefinition) {
     return new LancePositionDeltaDataset(
         readOptions,
         sparkSchema,
@@ -122,6 +120,6 @@ public class LanceNamespaceSparkCatalog extends BaseLanceNamespaceSparkCatalog {
         stagedCommit,
         fileFormatVersion,
         tableProperties,
-        shardingSpec);
+        clusteringDefinition);
   }
 }

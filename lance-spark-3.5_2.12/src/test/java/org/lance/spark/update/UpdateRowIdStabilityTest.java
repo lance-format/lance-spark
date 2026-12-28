@@ -286,7 +286,11 @@ public class UpdateRowIdStabilityTest {
 
   @Test
   public void testMigrateExistingMultiFragmentTableToStableRowIds() throws Exception {
-    spark.sql("CREATE TABLE " + fullTableName + " (id INT NOT NULL, name STRING, value INT)");
+    spark.sql(
+        "CREATE TABLE "
+            + fullTableName
+            + " (id INT NOT NULL, name STRING, value INT)"
+            + " TBLPROPERTIES ('enable_stable_row_ids' = 'false')");
     spark.sql("INSERT INTO " + fullTableName + " VALUES (1, 'Alice', 100), (2, 'Bob', 200)");
     spark.sql("INSERT INTO " + fullTableName + " VALUES (3, 'Charlie', 300), (4, 'Dave', 400)");
     spark.sql("INSERT INTO " + fullTableName + " VALUES (5, 'Eve', 500), (6, 'Frank', 600)");
@@ -326,7 +330,11 @@ public class UpdateRowIdStabilityTest {
 
   @Test
   public void testMigrateExistingTableRefusesSecondaryIndexes() throws Exception {
-    spark.sql("CREATE TABLE " + fullTableName + " (id INT NOT NULL, name STRING, value INT)");
+    spark.sql(
+        "CREATE TABLE "
+            + fullTableName
+            + " (id INT NOT NULL, name STRING, value INT)"
+            + " TBLPROPERTIES ('enable_stable_row_ids' = 'false')");
     spark.sql("INSERT INTO " + fullTableName + " VALUES (1, 'A', 10), (2, 'B', 20), (3, 'C', 30)");
     spark.sql("ALTER TABLE " + fullTableName + " CREATE INDEX id_btree_idx USING btree (id)");
 

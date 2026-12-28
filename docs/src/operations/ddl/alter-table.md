@@ -73,7 +73,10 @@ ALTER TABLE users SET TBLPROPERTIES ('enable_stable_row_ids' = 'true');
 
 Running this on a table that already has stable row IDs enabled is an idempotent no-op.
 Enabling stable row IDs is one-way: setting `'enable_stable_row_ids' = 'false'` and
-`UNSET TBLPROPERTIES ('enable_stable_row_ids')` are rejected.
+`UNSET TBLPROPERTIES ('enable_stable_row_ids')` are rejected. `REPLACE TABLE` and
+`CREATE OR REPLACE TABLE` preserve the existing table's `enable_stable_row_ids` state from the
+Lance manifest and reject a contradicting value. Reading the `_row_created_at_version` and
+`_row_last_updated_at_version` metadata columns requires stable row IDs.
 
 Before migrating an existing table:
 
