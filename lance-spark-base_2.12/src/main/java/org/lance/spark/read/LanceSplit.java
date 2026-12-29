@@ -14,7 +14,7 @@
 package org.lance.spark.read;
 
 import org.lance.Dataset;
-import org.lance.Fragment;
+import org.lance.FragmentStatistics;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.utils.Utils;
@@ -90,13 +90,14 @@ public class LanceSplit implements Serializable {
    * <p>The caller retains ownership of the dataset; this method does not close it.
    */
   public static ScanPlanResult planScan(Dataset dataset, LanceSparkReadOptions readOptions) {
-    List<Fragment> fragments = dataset.getFragments();
-    List<LanceSplit> splits = new ArrayList<>(fragments.size());
-    Map<Integer, Long> fragmentRowCounts = new HashMap<>(fragments.size());
-    for (Fragment fragment : fragments) {
-      int id = fragment.getId();
-      splits.add(new LanceSplit(Collections.singletonList(id)));
-      fragmentRowCounts.put(id, fragment.metadata().getNumRows());
+    FragmentStatistics stats = dataset.getFragmentStatistics();
+    int[] ids = stats.getIds();
+    long[] rowCounts = stats.getRowCounts();
+    List<LanceSplit> splits = new ArrayList<>(ids.length);
+    Map<Integer, Long> fragmentRowCounts = new HashMap<>(ids.length);
+    for (int i = 0; i < ids.length; i++) {
+      splits.add(new LanceSplit(Collections.singletonList(ids[i])));
+      fragmentRowCounts.put(ids[i], rowCounts[i]);
     }
 
     LanceRef ref = Utils.pinOpenedRef(dataset, readOptions.getRef());
