@@ -16,7 +16,6 @@ package org.lance.spark;
 import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.Transaction;
-import org.lance.index.Index;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.errors.ErrorCode;
 import org.lance.namespace.errors.LanceNamespaceException;
@@ -111,10 +110,6 @@ public abstract class BaseLanceNamespaceSparkCatalog
                   TableCatalog.PROP_LOCATION,
                   TableCatalog.PROP_OWNER,
                   TableCatalog.PROP_PROVIDER)));
-
-  private static final Set<String> SYSTEM_INDEX_NAMES =
-      Collections.unmodifiableSet(
-          new HashSet<>(Arrays.asList("__lance_frag_reuse", "__lance_mem_wal")));
 
   /** Properties that give a table its keys; never stored as table properties. */
   private static final Set<String> CLUSTERING_PROPERTIES =
@@ -1015,15 +1010,6 @@ public abstract class BaseLanceNamespaceSparkCatalog
                 + " to false; disabling stable row IDs is not supported.");
       }
       if (!dataset.hasStableRowIds()) {
-        List<String> existingIndexes = listUserIndexNames(dataset);
-        if (!existingIndexes.isEmpty()) {
-          throw new UnsupportedOperationException(
-              "Cannot enable stable row IDs on a table with existing secondary indexes: ["
-                  + String.join(", ", existingIndexes)
-                  + "]. Drop these indexes first, re-run ALTER TABLE ... SET TBLPROPERTIES ('"
-                  + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
-                  + "' = 'true'), and recreate them afterwards.");
-        }
         needsStableRowIdMigration = true;
       }
     }
@@ -1080,20 +1066,6 @@ public abstract class BaseLanceNamespaceSparkCatalog
     }
     throw new IllegalArgumentException(
         "Invalid value for " + property + ": '" + value + "'. Expected 'true' or 'false'.");
-  }
-
-  private static boolean isSystemIndex(String indexName) {
-    return indexName != null
-        && SYSTEM_INDEX_NAMES.stream().anyMatch(name -> name.equalsIgnoreCase(indexName));
-  }
-
-  private static List<String> listUserIndexNames(Dataset dataset) {
-    return dataset.getIndexes().stream()
-        .map(Index::name)
-        .filter(name -> name != null && !isSystemIndex(name))
-        .distinct()
-        .sorted()
-        .collect(Collectors.toList());
   }
 
   /** Allow future column properties for ADD COLUMNS, but reject changes to existing columns. */

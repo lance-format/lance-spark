@@ -340,15 +340,18 @@ public class UpdateRowIdStabilityTest {
     spark.sql("INSERT INTO " + fullTableName + " VALUES (1, 'A', 10), (2, 'B', 20), (3, 'C', 30)");
     spark.sql("ALTER TABLE " + fullTableName + " CREATE INDEX id_btree_idx USING btree (id)");
 
-    UnsupportedOperationException ex =
+    Exception ex =
         assertThrows(
-            UnsupportedOperationException.class,
+            Exception.class,
             () ->
                 spark.sql(
                     "ALTER TABLE "
                         + fullTableName
                         + " SET TBLPROPERTIES ('enable_stable_row_ids' = 'true')"));
-    assertTrue(ex.getMessage().contains("id_btree_idx"), ex.getMessage());
+    Throwable cause = ex instanceof IllegalArgumentException ? ex : ex.getCause();
+    assertTrue(
+        cause instanceof IllegalArgumentException && cause.getMessage().contains("id_btree_idx"),
+        "Expected IllegalArgumentException naming id_btree_idx, got: " + ex);
 
     try (Dataset dataset = openNativeDataset()) {
       assertFalse(dataset.hasStableRowIds());
