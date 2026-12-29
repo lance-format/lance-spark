@@ -64,9 +64,12 @@ Concurrent column additions can cause a commit conflict. Retry only if the colum
 the schema or encoding properties still do not exist; otherwise, SET is rejected.
 
 The `enable_stable_row_ids` property also can only be set at table creation;
-both SET and UNSET through `ALTER TABLE` are rejected. Reading the `_row_created_at_version`
-and `_row_last_updated_at_version` metadata columns requires stable row IDs, so set it when
-creating a table whose row versions you will read.
+both SET and UNSET through `ALTER TABLE` are rejected. `REPLACE TABLE` and
+`CREATE OR REPLACE TABLE` preserve the existing table's `enable_stable_row_ids`
+state from the Lance manifest and reject a contradicting value. Reading the
+`_row_created_at_version` and `_row_last_updated_at_version` metadata columns
+requires stable row IDs, so set it when creating a table whose row versions you
+will read.
 
 ```sql
 -- Correct: set at creation time

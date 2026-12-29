@@ -13,13 +13,28 @@
  */
 package org.lance.spark;
 
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
+import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -104,6 +119,81 @@ public abstract class BaseTestLocationSupport extends BaseTestSparkDirectoryName
         "original",
         spark.sql("SHOW TBLPROPERTIES " + srcFull + " ('app.owner')").first().getString(1));
     assertThrows(Exception.class, () -> spark.sql("SELECT * FROM " + regFull).collectAsList());
+  }
+
+  @ParameterizedTest(name = "initialStable={0}")
+  @ValueSource(booleans = {false, true})
+  public void testRegisterExistingDatasetStableRowIdsValidation(boolean initialStable)
+      throws Exception {
+    String externalPath = tempDir.resolve(generateTableName("reg_srid") + ".lance").toString();
+    Schema arrowSchema =
+        new Schema(
+            Collections.singletonList(
+                new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null)));
+    org.lance.Dataset.write()
+        .allocator(LanceRuntime.allocator())
+        .uri(externalPath)
+        .schema(arrowSchema)
+        .enableStableRowIds(initialStable)
+        .execute()
+        .close();
+
+    // Registering an existing dataset with a contradicting enable_stable_row_ids property must fail
+    // without leaving the table registered.
+    String badTable = generateTableName("reg_srid_bad");
+    String badFullName = catalogName + ".default." + badTable;
+    String contradicting = Boolean.toString(!initialStable);
+    UnsupportedOperationException ex =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                spark.sql(
+                    "CREATE TABLE "
+                        + badFullName
+                        + " (id INT) USING lance LOCATION '"
+                        + externalPath
+                        + "' TBLPROPERTIES ('enable_stable_row_ids' = '"
+                        + contradicting
+                        + "')"));
+    assertTrue(ex.getMessage().contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+    assertTrue(ex.getMessage().contains("registering an existing dataset"));
+    assertFalse(catalog.tableExists(Identifier.of(new String[] {"default"}, badTable)));
+
+    // Registering with a matching (including whitespace-padded) property succeeds and preserves the
+    // manifest setting on the returned LanceDataset. Use a file: URI to match what Spark SQL
+    // passes to TableCatalog.createTable for LOCATION clauses.
+    String externalUri = "file:" + externalPath;
+    StructType sparkSchema = new StructType().add("id", DataTypes.IntegerType);
+    Map<String, String> matchingProps = new HashMap<>();
+    matchingProps.put(TableCatalog.PROP_LOCATION, externalUri);
+    matchingProps.put(
+        LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, " " + initialStable + " ");
+    LanceDataset registered =
+        (LanceDataset)
+            catalog.createTable(
+                Identifier.of(new String[] {"default"}, generateTableName("reg_srid_match")),
+                sparkSchema,
+                new Transform[0],
+                matchingProps);
+    assertEquals(initialStable, registered.hasStableRowIds());
+    assertEquals(
+        Boolean.toString(initialStable),
+        registered.properties().get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+
+    // Registering without specifying enable_stable_row_ids inherits the existing manifest setting.
+    Map<String, String> omittedProps = new HashMap<>();
+    omittedProps.put(TableCatalog.PROP_LOCATION, externalUri);
+    LanceDataset inherited =
+        (LanceDataset)
+            catalog.createTable(
+                Identifier.of(new String[] {"default"}, generateTableName("reg_srid_omit")),
+                sparkSchema,
+                new Transform[0],
+                omittedProps);
+    assertEquals(initialStable, inherited.hasStableRowIds());
+    assertEquals(
+        Boolean.toString(initialStable),
+        inherited.properties().get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
   }
 
   /** Reads the on-disk location of an already-created table via DESCRIBE EXTENDED. */

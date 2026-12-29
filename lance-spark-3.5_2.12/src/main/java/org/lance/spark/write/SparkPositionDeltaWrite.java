@@ -24,7 +24,6 @@ import org.lance.operation.Update;
 import org.lance.spark.LanceConstant;
 import org.lance.spark.LanceRef;
 import org.lance.spark.LanceRuntime;
-import org.lance.spark.LanceSparkCatalogConfig;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.LanceSparkWriteOptions;
 import org.lance.spark.clustering.ClusteringSchemes;
@@ -33,6 +32,7 @@ import org.lance.spark.clustering.WriteKind;
 import org.lance.spark.clustering.WriteLayout;
 import org.lance.spark.internal.ExecutorNamespace;
 import org.lance.spark.utils.BlobSourceContext;
+import org.lance.spark.utils.FieldPathUtils;
 import org.lance.spark.utils.Utils;
 
 import com.google.common.collect.ImmutableList;
@@ -152,7 +152,7 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
     try (Dataset ds = Utils.openDatasetBuilder(writeOptions).build()) {
       this.sparkSchema = LanceArrowUtils.markUnsignedForWrite(sparkSchema, ds.getSchema());
       this.writeOptions = writeOptions.withRef(LanceRef.ofMain(ds.version()));
-      this.hasStableRowIds = hasStableRowIds(ds, writeOptions);
+      this.hasStableRowIds = ds.hasStableRowIds();
       // A DELETE writes no rows, so the table has no say in their layout.
       this.layout =
           deleteOnly ? WriteLayout.defaultFor(WriteKind.UPDATE_OR_MERGE) : tableLayout(ds);
@@ -309,6 +309,12 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
                 .removedFragmentIds(removedFragmentIds)
                 .updatedFragments(updatedFragments)
                 .newFragments(newFragments)
+                // Rewritten rows can change any column, so no index may claim the new fragments.
+                // Lance's merge_insert passes every field id for the same reason.
+                .fieldsForPreservingFragBitmap(
+                    useStableRowIds && !newFragments.isEmpty()
+                        ? FieldPathUtils.allFieldIds(dataset.getLanceSchema())
+                        : new long[0])
                 .updateMode(Optional.of(Update.UpdateMode.RewriteRows))
                 .build();
 
@@ -685,15 +691,6 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
   // ---------------------------------------------------------------------------
   // Row ID meta helpers
   // ---------------------------------------------------------------------------
-
-  private static boolean hasStableRowIds(Dataset dataset, LanceSparkWriteOptions writeOptions) {
-    if (dataset.hasStableRowIds() || Boolean.TRUE.equals(writeOptions.getEnableStableRowIds())) {
-      return true;
-    }
-    String configured =
-        dataset.getConfig().get(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS);
-    return Boolean.parseBoolean(configured);
-  }
 
   private static List<FragmentMetadata> attachRowIdMeta(
       List<FragmentMetadata> fragments, List<Long> rowIds) {
