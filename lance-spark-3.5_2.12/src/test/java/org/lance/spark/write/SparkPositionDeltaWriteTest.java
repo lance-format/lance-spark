@@ -551,6 +551,53 @@ public class SparkPositionDeltaWriteTest {
     assertEquals("insert close failure", closeError.getSuppressed()[0].getMessage());
   }
 
+  @Test
+  public void deltaWriterSharesSingleWriterWithoutStableRowIds() throws Exception {
+    AtomicInteger created = new AtomicInteger(0);
+    AtomicInteger rowsWritten = new AtomicInteger(0);
+    LanceDataWriter singleWriter =
+        new LanceDataWriter(null, null, null) {
+          @Override
+          public void write(InternalRow record) {
+            rowsWritten.incrementAndGet();
+          }
+
+          @Override
+          public WriterCommitMessage commit() {
+            return new LanceBatchWrite.TaskCommit(Collections.emptyList());
+          }
+
+          @Override
+          public void abort() {}
+
+          @Override
+          public void close() {}
+        };
+
+    SparkPositionDeltaWrite.LanceDeltaWriter writer =
+        new SparkPositionDeltaWrite.LanceDeltaWriter(
+            LanceSparkWriteOptions.from("file:///unused"),
+            () -> {
+              created.incrementAndGet();
+              return singleWriter;
+            },
+            Collections.emptyMap(),
+            false);
+    writer.update(
+        new GenericInternalRow(new Object[] {0}),
+        new GenericInternalRow(new Object[] {0L, 1L}),
+        new GenericInternalRow(new Object[] {1, 10}));
+    writer.insert(new GenericInternalRow(new Object[] {2, 20}));
+    writer.commit();
+    writer.close();
+
+    assertEquals(
+        1,
+        created.get(),
+        "without stable row IDs, update() and insert() should share one LanceDataWriter");
+    assertEquals(2, rowsWritten.get());
+  }
+
   private String createDataset(TestInfo testInfo, boolean stableRowIds) throws Exception {
     String name = testInfo.getTestMethod().get().getName() + "_" + stableRowIds;
     String uri = TestUtils.getDatasetUri(tempDir.toString(), name);

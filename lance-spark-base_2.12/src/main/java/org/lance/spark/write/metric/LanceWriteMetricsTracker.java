@@ -22,8 +22,8 @@ import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 import java.util.List;
 
 /**
- * Accumulates write-path metrics on the executor side. Thread-confined (one instance per {@code
- * LanceDataWriter}, single-threaded access).
+ * Accumulates write-path metrics on the executor side. Thread-confined (one instance per task
+ * writer, single-threaded access).
  *
  * <p>Values are absolute task totals, not deltas. Spark consumes them absolutely on both paths
  * ({@code SQLMetric.set} and {@code OutputMetrics.setBytesWritten}), so within one attempt the

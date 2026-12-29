@@ -34,6 +34,7 @@ import org.lance.spark.internal.ExecutorNamespace;
 import org.lance.spark.utils.BlobSourceContext;
 import org.lance.spark.utils.FieldPathUtils;
 import org.lance.spark.utils.Utils;
+import org.lance.spark.write.metric.LanceWriteMetricsTracker;
 
 import com.google.common.collect.ImmutableList;
 import org.apache.spark.SparkConf;
@@ -45,6 +46,7 @@ import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.Expressions;
 import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.expressions.SortOrder;
+import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 import org.apache.spark.sql.connector.write.DeltaBatchWrite;
 import org.apache.spark.sql.connector.write.DeltaWrite;
 import org.apache.spark.sql.connector.write.DeltaWriter;
@@ -59,6 +61,7 @@ import org.roaringbitmap.RoaringBitmap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.AbstractMap;
 import java.util.ArrayList;
@@ -503,9 +506,11 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
         return new LanceDeleteWriter(
             writeOptions, initialStorageOptions, namespaceImpl, namespaceProperties);
       }
+      LanceWriteMetricsTracker metricsTracker = new LanceWriteMetricsTracker();
       return new LanceDeltaWriter(
           writeOptions,
-          () -> dataWriters.createWriter(partitionId, taskId),
+          () -> dataWriters.createWriter(partitionId, taskId, metricsTracker),
+          metricsTracker,
           initialStorageOptions,
           hasStableRowIds);
     }
@@ -514,8 +519,10 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
   static class LanceDeltaWriter implements DeltaWriter<InternalRow> {
     private final LanceSparkWriteOptions writeOptions;
     private final Supplier<LanceDataWriter> writerSupplier;
-    // Updated rows keep their row IDs while inserted rows get newly assigned IDs, so they must
-    // be written to separate fragments.
+    private final LanceWriteMetricsTracker metricsTracker;
+    // Updated rows keep their row IDs while inserted rows get newly assigned IDs, so on
+    // stable-row-ID tables they must be written to separate fragments. Without stable row IDs,
+    // both update() and insert() share updateWriter to avoid extra fragments and write buffers.
     private LanceDataWriter updateWriter;
     private LanceDataWriter insertWriter;
 
@@ -539,8 +546,23 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
         Supplier<LanceDataWriter> writerSupplier,
         Map<String, String> initialStorageOptions,
         boolean hasStableRowIds) {
+      this(
+          writeOptions,
+          writerSupplier,
+          new LanceWriteMetricsTracker(),
+          initialStorageOptions,
+          hasStableRowIds);
+    }
+
+    LanceDeltaWriter(
+        LanceSparkWriteOptions writeOptions,
+        Supplier<LanceDataWriter> writerSupplier,
+        LanceWriteMetricsTracker metricsTracker,
+        Map<String, String> initialStorageOptions,
+        boolean hasStableRowIds) {
       this.writeOptions = writeOptions;
       this.writerSupplier = writerSupplier;
+      this.metricsTracker = Objects.requireNonNull(metricsTracker, "metricsTracker");
       this.initialStorageOptions = initialStorageOptions;
       this.capturedRowIds = new ArrayList<>();
       this.deletionMap = new HashMap<>();
@@ -568,10 +590,22 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
 
     @Override
     public void insert(InternalRow row) throws IOException {
+      if (!hasStableRowIds) {
+        if (updateWriter == null) {
+          updateWriter = writerSupplier.get();
+        }
+        updateWriter.write(row);
+        return;
+      }
       if (insertWriter == null) {
         insertWriter = writerSupplier.get();
       }
       insertWriter.write(row);
+    }
+
+    @Override
+    public CustomTaskMetric[] currentMetricsValues() {
+      return metricsTracker.currentMetricsValues();
     }
 
     @Override
@@ -608,41 +642,19 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
 
     @Override
     public void abort() throws IOException {
-      runOnBothWriters(LanceDataWriter::abort);
+      try (Closeable insert = insertWriter == null ? null : insertWriter::abort;
+          Closeable update = updateWriter == null ? null : updateWriter::abort) {
+        // Resources are closed in reverse order (update then insert) with null safety and
+        // suppressed exception chaining.
+      }
     }
 
     @Override
     public void close() throws IOException {
-      runOnBothWriters(LanceDataWriter::close);
-    }
-
-    @FunctionalInterface
-    private interface WriterAction {
-      void run(LanceDataWriter writer) throws IOException;
-    }
-
-    private void runOnBothWriters(WriterAction action) throws IOException {
-      Throwable failure = null;
-      for (LanceDataWriter writer : new LanceDataWriter[] {updateWriter, insertWriter}) {
-        if (writer == null) {
-          continue;
-        }
-        try {
-          action.run(writer);
-        } catch (Throwable t) {
-          if (failure == null) {
-            failure = t;
-          } else {
-            failure.addSuppressed(t);
-          }
-        }
-      }
-      if (failure instanceof IOException) {
-        throw (IOException) failure;
-      } else if (failure instanceof RuntimeException) {
-        throw (RuntimeException) failure;
-      } else if (failure instanceof Error) {
-        throw (Error) failure;
+      try (Closeable insert = insertWriter;
+          Closeable update = updateWriter) {
+        // Resources are closed in reverse order (update then insert) with null safety and
+        // suppressed exception chaining.
       }
     }
   }

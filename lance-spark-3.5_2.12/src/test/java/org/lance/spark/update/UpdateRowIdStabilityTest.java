@@ -16,6 +16,7 @@ package org.lance.spark.update;
 import org.lance.Transaction;
 import org.lance.operation.Update;
 import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.clustering.ClusteringSchemesTest.TestProvider;
 import org.lance.spark.utils.FieldPathUtils;
 import org.lance.spark.utils.Utils;
 
@@ -292,6 +293,86 @@ public class UpdateRowIdStabilityTest {
     }
 
     verifyDataValues(Map.of(1, 10, 2, 22, 3, 30, 4, 40, 5, 52, 6, 60));
+  }
+
+  /**
+   * Verifies that a single MERGE task updating rows across multiple clustering keys (rolling
+   * multiple fragments inside updateWriter via ShardingBatchKeyEvaluator) preserves each row's
+   * exact _rowid without reordering across fragments.
+   */
+  @Test
+  public void testMergeIntoClusteredTablePreservesRowIdsAcrossMultipleFragments() {
+    String prevShufflePartitions = spark.conf().get("spark.sql.shuffle.partitions");
+    spark.conf().set("spark.sql.shuffle.partitions", "1");
+    try {
+      spark.sql(
+          "CREATE TABLE "
+              + fullTableName
+              + " (id INT NOT NULL, region STRING, value INT)"
+              + " USING lance PARTITIONED BY (region)"
+              + " TBLPROPERTIES ('enable_stable_row_ids' = 'true',"
+              + " 'clustering_scheme' = '"
+              + TestProvider.NAME
+              + "')");
+
+      spark.sql(
+          "INSERT INTO "
+              + fullTableName
+              + " VALUES (1, 'east', 10), (2, 'west', 20), (3, 'east', 30),"
+              + " (4, 'west', 40), (5, 'east', 50)");
+
+      Map<Integer, Long> rowIdsBefore = readRowIds();
+      assertEquals(5, rowIdsBefore.size());
+
+      // Single shuffle partition updates rows under both 'east' and 'west' (forcing updateWriter to
+      // roll fragments at key boundaries) and inserts rows under both keys.
+      spark.sql(
+          "MERGE INTO "
+              + fullTableName
+              + " t USING ("
+              + "SELECT * FROM VALUES"
+              + " (1, 'east', 110), (2, 'west', 120), (3, 'east', 130), (4, 'west', 140),"
+              + " (6, 'east', 60), (7, 'west', 70)"
+              + " AS v(id, region, value)) s ON t.id = s.id"
+              + " WHEN MATCHED THEN UPDATE SET *"
+              + " WHEN NOT MATCHED THEN INSERT *");
+
+      Map<Integer, Long> rowIdsAfter = readRowIds();
+      assertEquals(7, rowIdsAfter.size());
+      for (Map.Entry<Integer, Long> entry : rowIdsBefore.entrySet()) {
+        assertEquals(
+            entry.getValue(),
+            rowIdsAfter.get(entry.getKey()),
+            "rowId changed for id=" + entry.getKey());
+      }
+      assertFalse(rowIdsBefore.containsValue(rowIdsAfter.get(6)));
+      assertFalse(rowIdsBefore.containsValue(rowIdsAfter.get(7)));
+      assertFalse(rowIdsAfter.get(6).equals(rowIdsAfter.get(7)));
+
+      verifyDataValues(Map.of(1, 110, 2, 120, 3, 130, 4, 140, 5, 50, 6, 60, 7, 70));
+
+      assertEquals(
+          0L,
+          spark
+              .sql(
+                  "SELECT _fragid FROM "
+                      + fullTableName
+                      + " GROUP BY _fragid HAVING count(DISTINCT region) > 1")
+              .count(),
+          "each fragment must contain a single clustering key");
+      long updatedFragments =
+          spark
+              .sql(
+                  "SELECT count(DISTINCT _fragid) FROM " + fullTableName + " WHERE id IN (1,2,3,4)")
+              .first()
+              .getLong(0);
+      assertTrue(
+          updatedFragments >= 2,
+          "expected updated rows across two keys to roll into at least 2 fragments, got "
+              + updatedFragments);
+    } finally {
+      spark.conf().set("spark.sql.shuffle.partitions", prevShufflePartitions);
+    }
   }
 
   @Test
