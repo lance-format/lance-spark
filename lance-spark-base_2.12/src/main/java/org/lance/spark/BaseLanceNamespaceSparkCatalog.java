@@ -964,7 +964,9 @@ public abstract class BaseLanceNamespaceSparkCatalog
       boolean managedVersioning,
       List<String> tableIdList) {
     for (String key : keysToRemove) {
-      if (isEnableStableRowIdsKey(key)) {
+      if (key != null
+          && LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(
+              stripOptionPrefix(key))) {
         throw new UnsupportedOperationException(
             "Cannot unset "
                 + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
@@ -1017,25 +1019,17 @@ public abstract class BaseLanceNamespaceSparkCatalog
     // Validate remaining property changes before committing the irreversible row-ID migration.
     rejectSchemaPropertiesForExistingColumns(dataset.getSchema(), remainingProps);
 
-    Set<String> effectiveKeysToRemove = new HashSet<>(keysToRemove);
     if (needsStableRowIdMigration) {
       dataset.migrateToStableRowIds();
-      // Remove any stale enable_stable_row_ids config entry (e.g. 'false' set at table creation)
-      // so subsequent writes rely on the manifest flag rather than a stale table property.
-      for (String existingKey : dataset.getConfig().keySet()) {
-        if (LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(existingKey)) {
-          effectiveKeysToRemove.add(existingKey);
-        }
-      }
     }
 
-    if (remainingProps.isEmpty() && effectiveKeysToRemove.isEmpty()) {
+    if (remainingProps.isEmpty() && keysToRemove.isEmpty()) {
       return;
     }
 
     Map<String, String> merged = new HashMap<>(dataset.getConfig());
     merged.putAll(remainingProps);
-    effectiveKeysToRemove.forEach(merged::remove);
+    keysToRemove.forEach(merged::remove);
     boolean protectSchema =
         remainingProps.keySet().stream()
             .anyMatch(key -> SchemaConverter.schemaPropertyColumn(key) != null);
@@ -1049,12 +1043,6 @@ public abstract class BaseLanceNamespaceSparkCatalog
       normalized = normalized.substring(TableCatalog.OPTION_PREFIX.length());
     }
     return normalized;
-  }
-
-  private static boolean isEnableStableRowIdsKey(String propertyName) {
-    return propertyName != null
-        && LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(
-            stripOptionPrefix(propertyName));
   }
 
   private static boolean parseStrictBoolean(String property, String value) {

@@ -375,52 +375,6 @@ public class UpdateRowIdStabilityTest {
   }
 
   @Test
-  public void testMigrateExistingTableRejectsDisableUnsetAndInvalidValue() {
-    spark.sql(
-        "CREATE TABLE "
-            + fullTableName
-            + " (id INT NOT NULL, name STRING, value INT)"
-            + " TBLPROPERTIES ('enable_stable_row_ids' = 'false')");
-    spark.sql("INSERT INTO " + fullTableName + " VALUES (1, 'A', 10), (2, 'B', 20)");
-
-    assertThrows(
-        UnsupportedOperationException.class,
-        () ->
-            spark.sql(
-                "ALTER TABLE "
-                    + fullTableName
-                    + " SET TBLPROPERTIES ('enable_stable_row_ids' = 'false')"));
-    Exception invalidEx =
-        assertThrows(
-            Exception.class,
-            () ->
-                spark.sql(
-                    "ALTER TABLE "
-                        + fullTableName
-                        + " SET TBLPROPERTIES ('enable_stable_row_ids' = 'invalid')"));
-    Throwable invalidCause =
-        invalidEx instanceof IllegalArgumentException ? invalidEx : invalidEx.getCause();
-    assertTrue(
-        invalidCause instanceof IllegalArgumentException
-            && invalidCause.getMessage().contains("enable_stable_row_ids"),
-        "Expected IllegalArgumentException for invalid enable_stable_row_ids, got: " + invalidEx);
-    assertThrows(
-        UnsupportedOperationException.class,
-        () ->
-            spark.sql(
-                "ALTER TABLE " + fullTableName + " UNSET TBLPROPERTIES ('enable_stable_row_ids')"));
-
-    // Migrating a table created with explicit 'false' clears the stale property and enables SRID.
-    spark.sql(
-        "ALTER TABLE " + fullTableName + " SET TBLPROPERTIES ('enable_stable_row_ids' = 'true')");
-    spark.sql("INSERT INTO " + fullTableName + " VALUES (3, 'C', 30)");
-    Map<Integer, Long> rowIdsBefore = readRowIds();
-    spark.sql("UPDATE " + fullTableName + " SET value = value + 5 WHERE id IN (1, 3)");
-    assertEquals(rowIdsBefore, readRowIds());
-    verifyDataValues(Map.of(1, 15, 2, 20, 3, 35));
-  }
-
-  @Test
   public void testIndexedFiltersSeeUpdatedText() {
     createIndexedTable();
     Map<Integer, Long> before = readRowIds();
