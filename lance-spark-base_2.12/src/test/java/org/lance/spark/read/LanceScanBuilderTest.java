@@ -453,6 +453,16 @@ public class LanceScanBuilderTest {
   }
 
   @Test
+  public void testPushTopNRejectsNestedField() {
+    LanceScanBuilder builder = createBuilder();
+    SortOrder column = new TestSortOrder("x", SortDirection.ASCENDING, NullOrdering.NULLS_FIRST);
+    SortOrder nested =
+        new TestSortOrder("city.zip", SortDirection.ASCENDING, NullOrdering.NULLS_FIRST);
+    assertFalse(builder.pushTopN(new SortOrder[] {nested}, 10));
+    assertFalse(builder.pushTopN(new SortOrder[] {column, nested}, 10));
+  }
+
+  @Test
   public void testPushTopNForScoreOnlySupportsNamespaceDescendingOrder() {
     int k = 10;
     SortOrder scoreDescending =
