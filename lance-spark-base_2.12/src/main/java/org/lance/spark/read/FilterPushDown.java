@@ -127,6 +127,11 @@ public class FilterPushDown {
       if (!(children[i] instanceof Literal)) {
         return false;
       }
+      if (((Literal<?>) children[i]).value() instanceof byte[]) {
+        // compileLiteral has no SQL form for binary values. Reject and let Spark evaluate the
+        // predicate post-scan.
+        return false;
+      }
       if (isTimeTypeLiteral((Literal<?>) children[i])) {
         // Lance's custom SQL planner (lance-datafusion/src/planner.rs) does not yet support
         // SQLDataType::Time in parse_type(), so TimeType literals can't be pushed down. Reject

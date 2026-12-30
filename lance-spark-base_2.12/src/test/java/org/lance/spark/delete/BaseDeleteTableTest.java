@@ -207,6 +207,19 @@ public abstract class BaseDeleteTableTest {
             Row.of(5, "Eve", 500)));
   }
 
+  /** Regression test for #1026: the condition compares a binary column with a literal. */
+  @Test
+  public void testDeleteByBinaryColumn() {
+    String table = catalogName + ".default.delete_binary";
+    spark.sql("CREATE TABLE " + table + " (id INT NOT NULL, data BINARY)");
+    spark.sql("INSERT INTO " + table + " VALUES (0, X'0102'), (1, X'03'), (2, NULL)");
+
+    spark.sql("DELETE FROM " + table + " WHERE data = X'0102'");
+
+    Assertions.assertEquals(2, spark.table(table).count());
+    Assertions.assertEquals(2, spark.table(table).filter("id IN (1, 2)").count());
+  }
+
   private static class TableOperator {
     private final SparkSession spark;
     private final String catalogName;

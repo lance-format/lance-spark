@@ -440,6 +440,33 @@ public abstract class BaseSparkDataTypeRoundtripTest {
     assertTrue(out.get(2).isNullAt(1));
   }
 
+  /** Regression test for #1026: a binary literal must be evaluated by Spark, not pushed down. */
+  @Test
+  public void testBinaryFilterEndToEnd() {
+    StructType schema =
+        new StructType()
+            .add("id", DataTypes.IntegerType, false)
+            .add("data", DataTypes.BinaryType, true);
+    List<Row> data =
+        Arrays.asList(
+            RowFactory.create(0, new byte[] {1, 2}),
+            RowFactory.create(1, new byte[] {3}),
+            RowFactory.create(2, null));
+    Dataset<Row> df = writeAndRead(schema, data, "bin_filter");
+
+    List<Row> eq = df.filter("data = X'0102'").collectAsList();
+    assertEquals(1, eq.size());
+    assertEquals(0, eq.get(0).getInt(0));
+
+    List<Row> notEq = df.filter("data <> X'0102'").collectAsList();
+    assertEquals(1, notEq.size());
+    assertEquals(1, notEq.get(0).getInt(0));
+
+    assertEquals(2, df.filter("data IN (X'0102', X'03')").count());
+    // Row 0 does not match, so a limit applied before the filter would return nothing.
+    assertEquals(1, df.filter("data > X'0102'").limit(1).collectAsList().size());
+  }
+
   // ---------------- UDT (UserDefinedType) ----------------
 
   /**
