@@ -34,3 +34,9 @@ SET tags = ARRAY('ios', 'mobile')
 WHERE event_id = 1001;
 ```
 
+!!! note "Stable Row IDs"
+    On tables with `enable_stable_row_ids = true`, `UPDATE` and `MERGE INTO` preserve `_rowid`
+    and `_row_created_at_version` for updated rows while advancing `_row_last_updated_at_version`
+    to the commit version. See [CREATE TABLE](../ddl/create-table.md#stable-row-ids) and
+    [ALTER TABLE](../ddl/alter-table.md#enable-stable-row-ids).
+

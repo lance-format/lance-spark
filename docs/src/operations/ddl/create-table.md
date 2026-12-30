@@ -97,6 +97,46 @@ CREATE, REPLACE, and ALTER SET do not persist `storage.*`, `transaction_properti
 With DataFrame V2, `.tableProperty(...)` persists configuration;
 `.option(...)` applies only to the current operation.
 
+## Stable Row IDs
+
+Enable stable row IDs so `_rowid` remains unchanged across `UPDATE`, `MERGE INTO`, and
+`OPTIMIZE` (and to enable the `_row_created_at_version` and `_row_last_updated_at_version`
+metadata columns):
+
+=== "SQL"
+    ```sql
+    CREATE TABLE users (
+        id BIGINT NOT NULL,
+        name STRING
+    ) USING lance
+    TBLPROPERTIES ('enable_stable_row_ids' = 'true');
+    ```
+
+=== "Python"
+    ```python
+    df.writeTo("users") \
+        .tableProperty("enable_stable_row_ids", "true") \
+        .create()
+    ```
+
+=== "Scala"
+    ```scala
+    df.writeTo("users")
+        .tableProperty("enable_stable_row_ids", "true")
+        .create()
+    ```
+
+=== "Java"
+    ```java
+    df.writeTo("users")
+        .tableProperty("enable_stable_row_ids", "true")
+        .create();
+    ```
+
+To enable stable row IDs by default for all new tables in a catalog, set
+`spark.sql.catalog.<name>.enable_stable_row_ids=true` (see [Configuration](../../config.md#basic-setup)).
+To enable stable row IDs on an existing table, see [ALTER TABLE](alter-table.md#enable-stable-row-ids).
+
 ## Complex Data Types
 
 === "SQL"

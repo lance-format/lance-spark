@@ -86,6 +86,30 @@ Column names containing backticks also remain in Spark.
     JOIN projects p ON u.id = p.user_id;
     ```
 
+## Metadata Columns
+
+Lance exposes hidden per-row metadata columns that can be selected explicitly:
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `_rowid` | `BIGINT` | Row identifier. Stays stable across `UPDATE`, `MERGE INTO`, and `OPTIMIZE` when `enable_stable_row_ids = true`; otherwise equals `_rowaddr`. |
+| `_rowaddr` | `BIGINT` | Physical row address (`(fragment_id << 32) \| row_offset`). Changes when rows are rewritten. |
+| `_fragid` | `INT` | Fragment ID containing the row. |
+| `_row_created_at_version` | `BIGINT` | Dataset version when the row was inserted. Requires `enable_stable_row_ids = true`. |
+| `_row_last_updated_at_version` | `BIGINT` | Dataset version when the row was last modified. Requires `enable_stable_row_ids = true`. |
+
+=== "SQL"
+    ```sql
+    -- Inspect row IDs and version metadata
+    SELECT id, name, _rowid, _row_created_at_version, _row_last_updated_at_version
+    FROM users;
+
+    -- Query rows added or modified since version 5
+    SELECT id, name, _rowid
+    FROM users
+    WHERE _row_last_updated_at_version > 5;
+    ```
+
 ## Querying Blob Columns
 
 When querying tables with blob columns, the blob data itself is not materialized by default. 
