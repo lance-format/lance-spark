@@ -18,11 +18,36 @@ import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.TestUtils;
 import org.lance.spark.utils.Utils;
 
+import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.File;
+import java.net.URI;
+import java.nio.file.Path;
+import java.util.Collections;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 public class LanceSplitTest {
+
+  @Test
+  public void testPlanScanPreservesFragmentIdsAndLogicalCountsAfterDelete(@TempDir Path dir)
+      throws Exception {
+    Path copy = dir.resolve("copy.lance");
+    FileUtils.copyDirectory(
+        new File(URI.create(TestUtils.TestTable1Config.datasetUri)), copy.toFile());
+    LanceSparkReadOptions options = LanceSparkReadOptions.from(copy.toString());
+    try (Dataset dataset = Utils.openDatasetBuilder(options).build()) {
+      // Drop fragment 0 and delete one of the two rows in fragment 1.
+      dataset.delete("x < 3");
+      LanceSplit.ScanPlanResult plan = LanceSplit.planScan(dataset, options);
+      assertEquals(1, plan.getSplits().size());
+      assertEquals(Collections.singletonList(1), plan.getSplits().get(0).getFragments());
+      assertEquals(Collections.singletonMap(1, 1L), plan.getFragmentRowCounts());
+      assertEquals(dataset.version(), plan.getRef().getVersionNumber().get().longValue());
+    }
+  }
 
   @Test
   public void testPlanScanReturnsNonEmptySplits() {
