@@ -13,7 +13,7 @@
  */
 package org.lance.spark;
 
-import org.lance.memwal.ShardingSpec;
+import org.lance.spark.clustering.ClusteringDefinition;
 import org.lance.spark.write.StagedCommit;
 
 import org.apache.spark.sql.connector.catalog.SupportsRowLevelOperations;
@@ -33,7 +33,31 @@ public class LancePositionDeltaDataset extends LanceDataset implements SupportsR
       boolean managedVersioning,
       String fileFormatVersion,
       Map<String, String> tableProperties,
-      ShardingSpec shardingSpec) {
+      ClusteringDefinition clusteringDefinition) {
+    this(
+        readOptions,
+        sparkSchema,
+        initialStorageOptions,
+        namespaceImpl,
+        namespaceProperties,
+        managedVersioning,
+        fileFormatVersion,
+        tableProperties,
+        clusteringDefinition,
+        null);
+  }
+
+  public LancePositionDeltaDataset(
+      LanceSparkReadOptions readOptions,
+      StructType sparkSchema,
+      Map<String, String> initialStorageOptions,
+      String namespaceImpl,
+      Map<String, String> namespaceProperties,
+      boolean managedVersioning,
+      String fileFormatVersion,
+      Map<String, String> tableProperties,
+      ClusteringDefinition clusteringDefinition,
+      Boolean hasStableRowIds) {
     super(
         readOptions,
         sparkSchema,
@@ -44,7 +68,8 @@ public class LancePositionDeltaDataset extends LanceDataset implements SupportsR
         null,
         fileFormatVersion,
         tableProperties,
-        shardingSpec);
+        clusteringDefinition,
+        hasStableRowIds);
   }
 
   public LancePositionDeltaDataset(
@@ -57,7 +82,7 @@ public class LancePositionDeltaDataset extends LanceDataset implements SupportsR
       StagedCommit stagedCommit,
       String fileFormatVersion,
       Map<String, String> tableProperties,
-      ShardingSpec shardingSpec) {
+      ClusteringDefinition clusteringDefinition) {
     super(
         readOptions,
         sparkSchema,
@@ -68,7 +93,7 @@ public class LancePositionDeltaDataset extends LanceDataset implements SupportsR
         stagedCommit,
         fileFormatVersion,
         tableProperties,
-        shardingSpec);
+        clusteringDefinition);
   }
 
   @Override
@@ -84,6 +109,6 @@ public class LancePositionDeltaDataset extends LanceDataset implements SupportsR
         getNamespaceProperties(),
         getManagedVersioning(),
         getFileFormatVersion(),
-        properties());
+        configProperties());
   }
 }

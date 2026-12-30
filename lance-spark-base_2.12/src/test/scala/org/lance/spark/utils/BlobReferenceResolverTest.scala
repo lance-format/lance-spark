@@ -20,7 +20,7 @@ import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
 import org.junit.jupiter.api.Assertions._
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import org.lance.{BlobFile, Dataset}
+import org.lance.{BlobFile, Dataset, WriteParams}
 import org.lance.spark.write.SingleBatchArrowReader
 
 import java.io.IOException
@@ -45,13 +45,14 @@ class BlobReferenceResolverTest {
     extends BlobReferenceResolver {
     var acquired: Seq[BlobFile] = Seq.empty
 
-    override def takeBlobs(
+    override def takeBlobsByAddresses(
         uri: String,
         addresses: JList[java.lang.Long],
         column: String): JList[BlobFile] = {
-      val blobs = super.takeBlobs(uri, addresses, column)
-      // Snapshot this call only: resolveBatch calls takeBlobs once per (datasetUri, columnName)
-      // group, and the handles of earlier groups are already released by the time we get here.
+      val blobs = super.takeBlobsByAddresses(uri, addresses, column)
+      // Snapshot this call only: resolveBatch calls takeBlobsByAddresses once per
+      // (datasetUri, columnName) group, and the handles of earlier groups are already released by
+      // the time we get here.
       val fresh = blobs.asScala.filter(_ != null).toVector
       assertTrue(fresh.nonEmpty)
       fresh.foreach(blob => assertNotEquals(0L, handle(blob)))
@@ -155,7 +156,7 @@ class BlobReferenceResolverTest {
         val error = assertThrows(
           classOf[IOException],
           () => resolver.resolveBatch(indices(refs), refs))
-        assertTrue(error.getMessage.contains("takeBlobs returned a null blob"))
+        assertTrue(error.getMessage.contains("takeBlobsByAddresses returned a null blob"))
         resolver.assertReleased()
       } finally resolver.close()
   }
@@ -167,7 +168,9 @@ class BlobReferenceResolverTest {
       val error = assertThrows(
         classOf[IOException],
         () => resolver.resolveBatch(indices(refs), refs))
-      assertTrue(error.getMessage.contains("takeBlobs returned 2 blobs for 3 requested addresses"))
+      assertTrue(
+        error.getMessage.contains(
+          "takeBlobsByAddresses returned 2 blobs for 3 requested addresses"))
       resolver.assertReleased()
     } finally resolver.close()
   }
@@ -193,11 +196,11 @@ class BlobReferenceResolverTest {
   @Test
   def batchClosesEachBlobBeforeTheNextRead(): Unit = withSource() { (_, refs) =>
     val resolver = new BlobReferenceResolver {
-      override def takeBlobs(
+      override def takeBlobsByAddresses(
           uri: String,
           addresses: JList[java.lang.Long],
           column: String): JList[BlobFile] = {
-        val blobs = super.takeBlobs(uri, addresses, column)
+        val blobs = super.takeBlobsByAddresses(uri, addresses, column)
         // Assert on the way in: a blob handed out earlier must already be closed, so the read
         // loop never holds more than one reader open for a group.
         new java.util.ArrayList[BlobFile](blobs) {
@@ -219,7 +222,9 @@ class BlobReferenceResolverTest {
     val resolver = new BlobReferenceResolver
     try {
       val error = assertThrows(classOf[IOException], () => resolver.resolve(refs.get(1)))
-      assertTrue(error.getMessage.contains("takeBlobs returned a null blob"), error.getMessage)
+      assertTrue(
+        error.getMessage.contains("takeBlobsByAddresses returned a null blob"),
+        error.getMessage)
       assertTrue(error.getMessage.contains("column=data"), error.getMessage)
     } finally resolver.close()
   }
@@ -242,6 +247,71 @@ class BlobReferenceResolverTest {
     try {
       val error = assertThrows(classOf[IOException], () => resolver.resolve(refs.get(0)))
       assertTrue(error.getMessage.contains("Not found"), error.getMessage)
+      resolver.assertReleased()
+    } finally resolver.close()
+  }
+
+  @Test
+  def resolvesMultiFragmentStableRowIdDataset(): Unit = {
+    val uri = tempDir.resolve("srid_multi_frag.lance").toString
+    val field = new Field(
+      "data",
+      new FieldType(
+        true,
+        ArrowType.Struct.INSTANCE,
+        null,
+        Collections.singletonMap(
+          BlobUtils.ARROW_EXTENSION_NAME_KEY,
+          BlobUtils.ARROW_EXTENSION_BLOB_V2)),
+      Arrays.asList(
+        Field.nullable("data", ArrowType.LargeBinary.INSTANCE),
+        Field.nullable("uri", ArrowType.Utf8.INSTANCE)))
+    val payload0 = Array[Byte](1, 2, 3)
+    val payload1 = Array[Byte](4, 5, 6, 7)
+
+    def writeFragment(payload: Array[Byte], mode: WriteParams.WriteMode): Dataset = {
+      val allocator = new RootAllocator()
+      val root = VectorSchemaRoot.create(new Schema(Collections.singletonList(field)), allocator)
+      val reader = new SingleBatchArrowReader(allocator, root)
+      try {
+        root.allocateNew()
+        val vector = root.getVector(0).asInstanceOf[StructVector]
+        val bytes = vector.getChild("data").asInstanceOf[LargeVarBinaryVector]
+        vector.setIndexDefined(0)
+        bytes.setSafe(0, payload)
+        root.setRowCount(1)
+        Dataset.write()
+          .allocator(allocator)
+          .reader(reader)
+          .uri(uri)
+          .mode(mode)
+          .enableStableRowIds(true)
+          .dataStorageVersion("2.2")
+          .execute()
+      } finally {
+        reader.close()
+        root.close()
+        allocator.close()
+      }
+    }
+
+    writeFragment(payload0, WriteParams.WriteMode.CREATE).close()
+    val dataset = writeFragment(payload1, WriteParams.WriteMode.APPEND)
+    val refs =
+      try {
+        assertEquals(2, dataset.getFragments.size())
+        dataset.getFragments.asScala.map { frag =>
+          new BlobReference(uri, "data", (frag.getId.toLong << 32) | 0L)
+        }.asJava
+      } finally dataset.close()
+
+    val resolver = new RecordingResolver(_ => ())
+    try {
+      assertArrayEquals(payload1, resolver.resolve(refs.get(1)))
+      val batch = resolver.resolveBatch(indices(refs), refs)
+      assertEquals(2, batch.size())
+      assertArrayEquals(payload0, batch.get(0))
+      assertArrayEquals(payload1, batch.get(1))
       resolver.assertReleased()
     } finally resolver.close()
   }

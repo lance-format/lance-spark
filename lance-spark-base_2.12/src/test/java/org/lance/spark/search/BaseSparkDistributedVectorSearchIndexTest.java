@@ -242,6 +242,33 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
   }
 
   @Test
+  void omittedMetricSurvivesFullStableRowIdRewrite() throws Exception {
+    String table = createAngularTable("idx_rewritten_cosine", true);
+    try (Dataset ds = openDataset(table)) {
+      ds.createIndex(
+          IndexOptions.builder(
+                  Collections.singletonList(VECTOR_COLUMN),
+                  IndexType.IVF_FLAT,
+                  indexParams(ds, DistanceType.Cosine))
+              .withIndexName(INDEX_NAME)
+              .replace(true)
+              .build());
+    }
+    spark.sql("REFRESH TABLE " + table);
+    spark.sql("UPDATE " + table + " SET id = id + 1000");
+
+    String sql =
+        "SELECT id, _distance FROM VECTOR_SEARCH(table => '"
+            + table
+            + "', query_vector => array(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), k => 1)";
+    List<Row> reference = collect(sql, false);
+    List<Row> distributed = collect(sql, true);
+    assertEquals(Collections.singletonList(1192), ids(reference));
+    assertEquals(ids(reference), ids(distributed));
+    assertEquals(reference.get(0).getFloat(1), distributed.get(0).getFloat(1), 1e-3f);
+  }
+
+  @Test
   void plannedPartitionsReadTheVersionTheyWerePlannedAgainst() throws Exception {
     String table = createTable("idx_snapshot", 2);
     long plannedVersion;
@@ -795,6 +822,10 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
   }
 
   private String createAngularTable(String name) {
+    return createAngularTable(name, false);
+  }
+
+  private String createAngularTable(String name, boolean stable) {
     String fullName = CATALOG_NAME + ".default." + name;
     spark.sql(
         "CREATE TABLE "
@@ -804,6 +835,8 @@ public abstract class BaseSparkDistributedVectorSearchIndexTest {
             + " ARRAY<FLOAT> NOT NULL) USING lance "
             + "TBLPROPERTIES ('vector.arrow.fixed-size-list.size' = '"
             + DIM
+            + "', 'enable_stable_row_ids' = '"
+            + stable
             + "')");
     for (int fragment = 0; fragment < 4; fragment++) {
       int start = fragment * ROWS_PER_INSERT;

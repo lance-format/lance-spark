@@ -26,6 +26,10 @@ make install SPARK_VERSION=3.4 SCALA_VERSION=2.13
 make test
 make test SPARK_VERSION=4.0 SCALA_VERSION=2.13
 
+# Run tests with stable row IDs enabled by default for newly created tables (CI test switch;
+# explicit catalog, table, and write overrides still take precedence)
+./mvnw test -pl lance-spark-3.5_2.13 -Dlance.spark.test.defaultStableRowIds=true
+
 # Build (lint + install) for a specific version
 make build
 

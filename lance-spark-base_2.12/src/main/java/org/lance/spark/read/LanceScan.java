@@ -13,6 +13,7 @@
  */
 package org.lance.spark.read;
 
+import org.lance.Dataset;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.ipc.ColumnOrdering;
 import org.lance.spark.LanceConstant;
@@ -20,14 +21,15 @@ import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.internal.ArrowBatchAdapter;
 import org.lance.spark.read.metric.LanceCustomMetrics;
-import org.lance.spark.sharding.SparkLanceShardingUtils;
 import org.lance.spark.utils.BucketHashUtil;
 import org.lance.spark.utils.FullTextQueryUtils;
 import org.lance.spark.utils.Optional;
+import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
 import org.apache.spark.sql.connector.expressions.BucketTransform;
 import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.FieldReference;
@@ -59,10 +61,8 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnarBatch;
-import org.apache.spark.unsafe.types.UTF8String;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import scala.collection.immutable.Map;
 
 import java.io.IOException;
 import java.io.ObjectInputStream;
@@ -74,6 +74,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -101,8 +102,8 @@ public class LanceScan
   private final Predicate[] pushedPredicates;
   private final LanceStatistics statistics;
   private final String scanId = UUID.randomUUID().toString();
-  private final java.util.Map<String, List<ZoneStats>> zonemapStats;
-  private final java.util.Map<String, Set<Integer>> uncoveredFragmentsByColumn;
+  private final Map<String, List<ZoneStats>> zonemapStats;
+  private final Map<String, Set<Integer>> uncoveredFragmentsByColumn;
   private final NamedReference[] runtimeFilterAttributes;
   private final List<Predicate> runtimePredicates = new ArrayList<>();
   private final Set<String> runtimePredicateFingerprints = new LinkedHashSet<>();
@@ -112,8 +113,19 @@ public class LanceScan
   private transient Object runtimeFilterLock = new Object();
 
   /**
-   * Pre-computed surviving fragment IDs from zonemap pruning in LanceScanBuilder. When non-null,
-   * {@link #pruneByZonemapStats} skips re-computing and uses these directly.
+   * Memoized runtime {@code _rowaddr}/{@code _rowid} pruning result keyed by the exact set of
+   * runtime predicate fingerprints active when it was computed. Avoids reopening the dataset and
+   * re-resolving stable row IDs across repeated {@link #planInputPartitions()} calls (e.g. AQE
+   * re-planning or {@link #withArrowBatches()} copies).
+   */
+  private transient Set<String> cachedRuntimeRowAddrFingerprints;
+
+  private transient Set<Integer> cachedRuntimeRowAddrFragmentIds;
+
+  /**
+   * Pre-computed surviving fragment IDs from static zonemap and {@code _rowaddr}/{@code _rowid}
+   * pruning in {@link LanceScanBuilder#build()}. When non-null, {@link #pruneByZonemapStats} skips
+   * re-computing and uses these directly.
    */
   private final Set<Integer> cachedSurvivingFragmentIds;
 
@@ -131,7 +143,7 @@ public class LanceScan
    * transient} because Java deserialization would skip the constructor and leave the field {@code
    * null}, which would NPE inside {@link #pruneByLimit}.
    */
-  private final java.util.Map<Integer, Long> precomputedFragmentRowCounts;
+  private final Map<Integer, Long> precomputedFragmentRowCounts;
 
   /** Number of partitions after pruning, set during {@link #planInputPartitions()}. */
   private transient int numPartitions = -1;
@@ -142,18 +154,18 @@ public class LanceScan
   private final String activeShardingColumn;
 
   /** Map from fragment ID to sharding key value. Null when no sharding is detected. */
-  private final java.util.Map<Integer, Object> fragmentShardingKeys;
+  private final Map<Integer, Object> fragmentShardingKeys;
 
   /**
    * Initial storage options fetched from namespace.describeTable() on the driver. These are passed
    * to workers so they can reuse the credentials without calling describeTable again.
    */
-  private final java.util.Map<String, String> initialStorageOptions;
+  private final Map<String, String> initialStorageOptions;
 
   /** Namespace configuration for credential refresh on workers. */
   private final String namespaceImpl;
 
-  private final java.util.Map<String, String> namespaceProperties;
+  private final Map<String, String> namespaceProperties;
 
   /** The Arrow batches the scan can emit; see {@link #arrowBatchSchema()}. */
   private final ArrowBatchAdapter.Plan arrowBatchPlan;
@@ -166,7 +178,7 @@ public class LanceScan
    * these columns as a wider signed type, so a join key can be negative or above this value. Such a
    * key matches no row, and Lance rejects it as a literal for the column.
    */
-  private final java.util.Map<String, Long> unsignedRuntimeKeyMax;
+  private final Map<String, Long> unsignedRuntimeKeyMax;
 
   /**
    * The constructor from before runtime filtering, kept so existing callers still compile. The scan
@@ -185,12 +197,12 @@ public class LanceScan
       LanceStatistics statistics,
       Set<Integer> survivingFragmentIds,
       List<LanceSplit> precomputedSplits,
-      java.util.Map<Integer, Long> precomputedFragmentRowCounts,
+      Map<Integer, Long> precomputedFragmentRowCounts,
       Expression activeShardingExpression,
-      java.util.Map<Integer, Object> fragmentShardingKeys,
-      java.util.Map<String, String> initialStorageOptions,
+      Map<Integer, Object> fragmentShardingKeys,
+      Map<String, String> initialStorageOptions,
       String namespaceImpl,
-      java.util.Map<String, String> namespaceProperties) {
+      Map<String, String> namespaceProperties) {
     this(
         schema,
         readOptions,
@@ -231,12 +243,12 @@ public class LanceScan
       LanceStatistics statistics,
       Set<Integer> survivingFragmentIds,
       List<LanceSplit> precomputedSplits,
-      java.util.Map<Integer, Long> precomputedFragmentRowCounts,
+      Map<Integer, Long> precomputedFragmentRowCounts,
       Expression activeShardingExpression,
-      java.util.Map<Integer, Object> fragmentShardingKeys,
-      java.util.Map<String, String> initialStorageOptions,
+      Map<Integer, Object> fragmentShardingKeys,
+      Map<String, String> initialStorageOptions,
       String namespaceImpl,
-      java.util.Map<String, String> namespaceProperties,
+      Map<String, String> namespaceProperties,
       ArrowBatchAdapter.Plan arrowBatchPlan) {
     this(
         schema,
@@ -282,19 +294,19 @@ public class LanceScan
       Predicate[] pushedPredicates,
       LanceStatistics statistics,
       Set<Integer> survivingFragmentIds,
-      java.util.Map<String, List<ZoneStats>> zonemapStats,
-      java.util.Map<String, Set<Integer>> uncoveredFragmentsByColumn,
+      Map<String, List<ZoneStats>> zonemapStats,
+      Map<String, Set<Integer>> uncoveredFragmentsByColumn,
       NamedReference[] runtimeFilterAttributes,
       List<LanceSplit> precomputedSplits,
-      java.util.Map<Integer, Long> precomputedFragmentRowCounts,
+      Map<Integer, Long> precomputedFragmentRowCounts,
       Expression activeShardingExpression,
       String activeShardingColumn,
-      java.util.Map<Integer, Object> fragmentShardingKeys,
-      java.util.Map<String, String> initialStorageOptions,
+      Map<Integer, Object> fragmentShardingKeys,
+      Map<String, String> initialStorageOptions,
       String namespaceImpl,
-      java.util.Map<String, String> namespaceProperties,
+      Map<String, String> namespaceProperties,
       boolean rowIdIsRowAddress,
-      java.util.Map<String, Long> unsignedRuntimeKeyMax,
+      Map<String, Long> unsignedRuntimeKeyMax,
       ArrowBatchAdapter.Plan arrowBatchPlan) {
     this.schema = schema;
     this.arrowBatchPlan =
@@ -425,6 +437,11 @@ public class LanceScan
       copy.runtimeFilterKeyCount = runtimeFilterKeyCount;
       copy.runtimeFilterEstimatedBytes = runtimeFilterEstimatedBytes;
       copy.rejectedRuntimeFilterCount = rejectedRuntimeFilterCount;
+      copy.cachedRuntimeRowAddrFingerprints =
+          cachedRuntimeRowAddrFingerprints != null
+              ? new LinkedHashSet<>(cachedRuntimeRowAddrFingerprints)
+              : null;
+      copy.cachedRuntimeRowAddrFragmentIds = cachedRuntimeRowAddrFragmentIds;
     }
     // Planned partitions are the same, so the copy reports the same partitioning.
     copy.numPartitions = numPartitions;
@@ -438,7 +455,18 @@ public class LanceScan
 
   @Override
   public InputPartition[] planInputPartitions() {
-    Predicate[] runtimePredicatesSnapshot = runtimePredicatesSnapshot();
+    Predicate[] runtimePredicatesSnapshot;
+    Set<String> runtimeFingerprintsSnapshot;
+    boolean runtimeRowAddrCacheHit;
+    Set<Integer> runtimeRowAddrFragmentIds;
+    synchronized (runtimeFilterLock) {
+      runtimePredicatesSnapshot = runtimePredicates.toArray(new Predicate[0]);
+      runtimeFingerprintsSnapshot = new LinkedHashSet<>(runtimePredicateFingerprints);
+      runtimeRowAddrCacheHit =
+          cachedRuntimeRowAddrFingerprints != null
+              && cachedRuntimeRowAddrFingerprints.equals(runtimeFingerprintsSnapshot);
+      runtimeRowAddrFragmentIds = cachedRuntimeRowAddrFragmentIds;
+    }
     if (containsEmptyRuntimeIn(runtimePredicatesSnapshot)) {
       this.numPartitions = 0;
       return new InputPartition[0];
@@ -451,13 +479,31 @@ public class LanceScan
     List<LanceSplit> prunedSplits =
         pruneForPlanning(
             precomputedSplits,
+            pushedPredicates,
             effectivePredicates,
             cachedSurvivingFragmentIds,
             rowIdIsRowAddress,
             activeShardingExpression,
             activeShardingColumn,
             fragmentShardingKeys);
-    prunedSplits = pruneByRuntimeZonemapStats(prunedSplits, runtimePredicatesSnapshot);
+    if (!prunedSplits.isEmpty() && runtimePredicatesSnapshot.length > 0) {
+      if (!runtimeRowAddrCacheHit) {
+        runtimeRowAddrFragmentIds =
+            RowAddressFilterAnalyzer.extractTargetFragmentIds(
+                    runtimePredicatesSnapshot, rowIdIsRowAddress, this::resolveRowIds)
+                .orElse(null);
+        synchronized (runtimeFilterLock) {
+          if (runtimePredicateFingerprints.equals(runtimeFingerprintsSnapshot)) {
+            cachedRuntimeRowAddrFingerprints = runtimeFingerprintsSnapshot;
+            cachedRuntimeRowAddrFragmentIds = runtimeRowAddrFragmentIds;
+          }
+        }
+      }
+      if (runtimeRowAddrFragmentIds != null) {
+        prunedSplits = filterSplitsByFragmentIds(prunedSplits, runtimeRowAddrFragmentIds);
+      }
+      prunedSplits = pruneByRuntimeZonemapStats(prunedSplits, runtimePredicatesSnapshot);
+    }
 
     // Limit-based split pruning: when a LIMIT is pushed down without filters or TopN sort,
     // use per-fragment row counts to plan only enough splits to satisfy the limit.
@@ -487,7 +533,9 @@ public class LanceScan
                     int fragId = split.getFragments().get(0);
                     Object key = fragmentShardingKeys.get(fragId);
                     if (key != null) {
-                      partKeyRow = SparkLanceShardingUtils.partitionKeyRow(key, partitionKeyType);
+                      partKeyRow =
+                          new GenericInternalRow(
+                              new Object[] {ZoneValues.toSpark(key, partitionKeyType)});
                     }
                   }
                   return new LanceInputPartition(
@@ -534,8 +582,8 @@ public class LanceScan
    * Shared with {@link LanceScanBuilder#build()} so planning can tell, before the scan exists,
    * whether pruning leaves anything to read. An empty result means no fragment can match.
    *
-   * @param survivingFragmentIds fragment IDs kept by zonemap pruning, or null when the builder did
-   *     not prune
+   * @param survivingFragmentIds fragment IDs kept by static zonemap and {@code _rowaddr}/{@code
+   *     _rowid} pruning, or null when the builder did not prune
    * @param fragmentShardingKeys each fragment's sharding key, or null when no sharding field was
    *     detected
    */
@@ -546,20 +594,41 @@ public class LanceScan
       boolean rowIdIsRowAddress,
       Expression shardingExpression,
       String shardingColumn,
-      java.util.Map<Integer, Object> fragmentShardingKeys) {
-    return pruneByShardingFilters(
-        pruneByZonemapStats(
-            pruneByRowAddrFilters(allSplits, pushedPredicates, rowIdIsRowAddress),
-            survivingFragmentIds),
+      Map<Integer, Object> fragmentShardingKeys) {
+    return pruneForPlanning(
+        allSplits,
         pushedPredicates,
+        pushedPredicates,
+        survivingFragmentIds,
+        rowIdIsRowAddress,
+        shardingExpression,
+        shardingColumn,
+        fragmentShardingKeys);
+  }
+
+  private static List<LanceSplit> pruneForPlanning(
+      List<LanceSplit> allSplits,
+      Predicate[] staticPredicates,
+      Predicate[] shardingPredicates,
+      Set<Integer> survivingFragmentIds,
+      boolean rowIdIsRowAddress,
+      Expression shardingExpression,
+      String shardingColumn,
+      Map<Integer, Object> fragmentShardingKeys) {
+    List<LanceSplit> splits = pruneByRowAddrFilters(allSplits, staticPredicates, rowIdIsRowAddress);
+    return pruneByShardingFilters(
+        pruneByZonemapStats(splits, survivingFragmentIds),
+        shardingPredicates,
         shardingExpression,
         shardingColumn,
         fragmentShardingKeys);
   }
 
   /**
-   * Prunes splits based on {@code _rowaddr} filters — skipping fragment opens, scan setup, and task
-   * scheduling for fragments that provably cannot match the query predicate.
+   * Prunes splits based on {@code _rowaddr} and non-stable {@code _rowid} filters — skipping
+   * fragment opens, scan setup, and task scheduling for fragments that provably cannot match the
+   * query predicate. Static stable {@code _rowid} pruning is resolved once in {@link
+   * LanceScanBuilder#build()} and folded into {@link #cachedSurvivingFragmentIds}.
    *
    * <p>CONTRACT: {@link LanceSplit#getFragments()} returns Lance fragment IDs as Integer values
    * that match {@code (int)(rowAddr >>> 32)} — the same encoding used by {@link
@@ -567,8 +636,8 @@ public class LanceScan
    * LanceSplit#planScan(LanceSparkReadOptions)} which maps {@code Fragment.getId()} directly.
    *
    * <p>Note: an empty allowedIds set is valid — it means the filter is unsatisfiable (e.g. {@code
-   * _rowaddr = 0 AND _rowaddr = 4294967296L}) and no fragments can match, resulting in zero rows
-   * returned.
+   * _rowaddr = 0 AND _rowaddr = 4294967296L}, or all requested stable {@code _rowid} values are
+   * missing/deleted) and no fragments can match, resulting in zero rows returned.
    */
   private static List<LanceSplit> pruneByRowAddrFilters(
       List<LanceSplit> allSplits, Predicate[] effectivePredicates, boolean rowIdIsRowAddress) {
@@ -577,7 +646,11 @@ public class LanceScan
     if (!targetFragmentIds.isPresent()) {
       return allSplits;
     }
-    Set<Integer> allowedIds = targetFragmentIds.get();
+    return filterSplitsByFragmentIds(allSplits, targetFragmentIds.get());
+  }
+
+  private static List<LanceSplit> filterSplitsByFragmentIds(
+      List<LanceSplit> allSplits, Set<Integer> allowedIds) {
     // Assumes each LanceSplit maps to a single fragment. If splits ever
     // bundle multiple fragments, consider sub-split level pruning.
     List<LanceSplit> pruned =
@@ -594,19 +667,34 @@ public class LanceScan
             .collect(Collectors.toList());
     if (pruned.size() < allSplits.size()) {
       LOG.debug(
-          "Pruned fragments by _rowaddr filters: {} of {} splits retained,"
+          "Pruned fragments by _rowaddr/_rowid filters: {} of {} splits retained,"
               + " allowed fragment IDs: {}",
           pruned.size(),
           allSplits.size(),
           allowedIds);
     } else {
       LOG.debug(
-          "No fragments pruned by _rowaddr filters: all {} splits retained,"
+          "No fragments pruned by _rowaddr/_rowid filters: all {} splits retained,"
               + " allowed fragment IDs: {}",
           allSplits.size(),
           allowedIds);
     }
     return pruned;
+  }
+
+  /**
+   * Resolves logical {@code _rowid} values to physical row addresses on the pinned snapshot. Called
+   * lazily only when runtime stable {@code _rowid} predicates actually contribute to fragment
+   * pruning. Package-private for testing.
+   */
+  List<Long> resolveRowIds(List<Long> rowIds) throws Exception {
+    try (Dataset dataset =
+        Utils.openDatasetBuilder(readOptions)
+            .initialStorageOptions(initialStorageOptions)
+            .runtimeNamespace(namespaceImpl, namespaceProperties, readOptions.getTableId())
+            .build()) {
+      return dataset.getRowAddresses(rowIds);
+    }
   }
 
   /**
@@ -632,7 +720,7 @@ public class LanceScan
    * deletions, the query simply returns fewer rows than the limit — which is valid LIMIT semantics.
    */
   private List<LanceSplit> pruneByLimit(
-      List<LanceSplit> allSplits, java.util.Map<Integer, Long> fragmentRowCounts) {
+      List<LanceSplit> allSplits, Map<Integer, Long> fragmentRowCounts) {
     if (!limit.isPresent()
         || whereConditions.isPresent()
         || topNSortOrders.isPresent()
@@ -644,7 +732,7 @@ public class LanceScan
 
     int requestedLimit = limit.get();
     long rowsAccumulated = 0;
-    List<LanceSplit> pruned = new java.util.ArrayList<>();
+    List<LanceSplit> pruned = new ArrayList<>();
 
     for (LanceSplit split : allSplits) {
       pruned.add(split);
@@ -895,7 +983,7 @@ public class LanceScan
   }
 
   private static String runtimeLiteralFingerprint(Literal<?> literal) {
-    Object value = normalizeLiteral(literal.value());
+    Object value = ZoneValues.fromSpark(literal.value());
     return literal.dataType().sql() + ":" + value.getClass().getName() + ":" + value.toString();
   }
 
@@ -917,7 +1005,7 @@ public class LanceScan
       Predicate[] predicates,
       Expression shardingExpression,
       String shardingColumn,
-      java.util.Map<Integer, Object> fragmentShardingKeys) {
+      Map<Integer, Object> fragmentShardingKeys) {
     if (shardingColumn == null || shardingExpression == null || fragmentShardingKeys == null) {
       return allSplits;
     }
@@ -1021,20 +1109,7 @@ public class LanceScan
       Object buckets = ((BucketTransform) shardingExpression).numBuckets().value();
       return BucketHashUtil.computeBucketIdFromValue(value, ((Number) buckets).intValue());
     }
-    return normalizeLiteral(value);
-  }
-
-  private static Object normalizeLiteral(Object value) {
-    if (value instanceof UTF8String) {
-      return value.toString();
-    }
-    if (value instanceof Byte || value instanceof Short || value instanceof Integer) {
-      return ((Number) value).longValue();
-    }
-    if (value instanceof Float) {
-      return ((Float) value).doubleValue();
-    }
-    return value;
+    return ZoneValues.fromSpark(value);
   }
 
   private static Predicate[] concatPredicates(Predicate[] left, Predicate[] right) {
@@ -1105,7 +1180,7 @@ public class LanceScan
   }
 
   @Override
-  public Map<String, String> getMetaData() {
+  public scala.collection.immutable.Map<String, String> getMetaData() {
     scala.collection.immutable.Map<String, String> empty =
         scala.collection.immutable.Map$.MODULE$.empty();
     scala.collection.immutable.Map<String, String> result = empty;

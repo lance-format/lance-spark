@@ -41,10 +41,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * history server REST API and the benchmark harness read as stage outputBytes / outputRecords.
  */
 public abstract class BaseLanceWriteMetricsIntegrationTest {
-  private SparkSession spark;
-  private OutputMetricsListener listener;
+  protected SparkSession spark;
+  protected OutputMetricsListener listener;
 
-  @TempDir Path tempDir;
+  @TempDir protected Path tempDir;
 
   private static final String TABLE = "lance.default.write_metrics_test";
 
