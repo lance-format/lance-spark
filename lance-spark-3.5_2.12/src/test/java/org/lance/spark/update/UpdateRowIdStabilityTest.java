@@ -13,16 +13,19 @@
  */
 package org.lance.spark.update;
 
+import org.lance.Dataset;
 import org.lance.Transaction;
 import org.lance.operation.Update;
+import org.lance.spark.LanceDataset;
 import org.lance.spark.LanceSparkReadOptions;
 import org.lance.spark.clustering.ClusteringSchemesTest.TestProvider;
 import org.lance.spark.utils.FieldPathUtils;
 import org.lance.spark.utils.Utils;
 
-import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -44,6 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -54,6 +58,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class UpdateRowIdStabilityTest {
   private SparkSession spark;
   private String catalogName = "lance_ns";
+  private String tableName;
   private String fullTableName;
 
   @TempDir private Path tempDir;
@@ -75,7 +80,7 @@ public class UpdateRowIdStabilityTest {
 
     spark.sql("CREATE NAMESPACE IF NOT EXISTS " + catalogName + ".default");
 
-    String tableName = "rowid_stability_" + System.nanoTime();
+    tableName = "rowid_stability_" + System.nanoTime();
     fullTableName = catalogName + ".default." + tableName;
   }
 
@@ -376,6 +381,94 @@ public class UpdateRowIdStabilityTest {
   }
 
   @Test
+  public void testMigrateExistingMultiFragmentTableToStableRowIds() throws Exception {
+    spark.sql(
+        "CREATE TABLE "
+            + fullTableName
+            + " (id INT NOT NULL, name STRING, value INT)"
+            + " TBLPROPERTIES ('enable_stable_row_ids' = 'false')");
+    spark.sql("INSERT INTO " + fullTableName + " VALUES (1, 'Alice', 100), (2, 'Bob', 200)");
+    spark.sql("INSERT INTO " + fullTableName + " VALUES (3, 'Charlie', 300), (4, 'Dave', 400)");
+    spark.sql("INSERT INTO " + fullTableName + " VALUES (5, 'Eve', 500), (6, 'Frank', 600)");
+
+    try (Dataset dataset = openNativeDataset()) {
+      assertFalse(dataset.hasStableRowIds());
+      assertEquals(3, dataset.getFragments().size());
+    }
+
+    spark.sql(
+        "ALTER TABLE " + fullTableName + " SET TBLPROPERTIES ('enable_stable_row_ids' = 'true')");
+
+    long migratedVersion;
+    try (Dataset dataset = openNativeDataset()) {
+      assertTrue(dataset.hasStableRowIds());
+      assertFalse(dataset.getConfig().containsKey("enable_stable_row_ids"));
+      migratedVersion = dataset.version();
+    }
+
+    verifyDataValues(Map.of(1, 100, 2, 200, 3, 300, 4, 400, 5, 500, 6, 600));
+
+    // Re-running migration is an idempotent no-op.
+    spark.sql(
+        "ALTER TABLE " + fullTableName + " SET TBLPROPERTIES ('enable_stable_row_ids' = 'true')");
+    try (Dataset dataset = openNativeDataset()) {
+      assertTrue(dataset.hasStableRowIds());
+      assertEquals(migratedVersion, dataset.version());
+    }
+
+    // Subsequent UPDATE across fragments preserves stable _rowid values.
+    Map<Integer, Long> rowIdsBefore = readRowIds();
+    spark.sql("UPDATE " + fullTableName + " SET value = value + 10 WHERE id IN (2, 4, 6)");
+    Map<Integer, Long> rowIdsAfter = readRowIds();
+    assertEquals(rowIdsBefore, rowIdsAfter);
+    verifyDataValues(Map.of(1, 100, 2, 210, 3, 300, 4, 410, 5, 500, 6, 610));
+  }
+
+  @Test
+  public void testMigrateExistingTableRefusesSecondaryIndexes() throws Exception {
+    spark.sql(
+        "CREATE TABLE "
+            + fullTableName
+            + " (id INT NOT NULL, name STRING, value INT)"
+            + " TBLPROPERTIES ('enable_stable_row_ids' = 'false')");
+    spark.sql("INSERT INTO " + fullTableName + " VALUES (1, 'A', 10), (2, 'B', 20), (3, 'C', 30)");
+    spark.sql("ALTER TABLE " + fullTableName + " CREATE INDEX id_btree_idx USING btree (id)");
+
+    Exception ex =
+        assertThrows(
+            Exception.class,
+            () ->
+                spark.sql(
+                    "ALTER TABLE "
+                        + fullTableName
+                        + " SET TBLPROPERTIES ('enable_stable_row_ids' = 'true')"));
+    Throwable cause = ex instanceof IllegalArgumentException ? ex : ex.getCause();
+    assertTrue(
+        cause instanceof IllegalArgumentException && cause.getMessage().contains("id_btree_idx"),
+        "Expected IllegalArgumentException naming id_btree_idx, got: " + ex);
+
+    try (Dataset dataset = openNativeDataset()) {
+      assertFalse(dataset.hasStableRowIds());
+    }
+
+    // After dropping the index, migration succeeds and recreating the index works.
+    spark.sql("ALTER TABLE " + fullTableName + " DROP INDEX id_btree_idx");
+    spark.sql(
+        "ALTER TABLE " + fullTableName + " SET TBLPROPERTIES ('enable_stable_row_ids' = 'true')");
+
+    try (Dataset dataset = openNativeDataset()) {
+      assertTrue(dataset.hasStableRowIds());
+    }
+
+    spark.sql("ALTER TABLE " + fullTableName + " CREATE INDEX id_btree_idx USING btree (id)");
+    List<Row> indexes = spark.sql("SHOW INDEXES FROM " + fullTableName).collectAsList();
+    assertTrue(
+        indexes.stream().anyMatch(r -> "id_btree_idx".equals(r.getString(0))),
+        "Recreated index should be listed by SHOW INDEXES");
+    verifyDataValues(Map.of(1, 10, 2, 20, 3, 30));
+  }
+
+  @Test
   public void testIndexedFiltersSeeUpdatedText() {
     createIndexedTable();
     Map<Integer, Long> before = readRowIds();
@@ -498,6 +591,14 @@ public class UpdateRowIdStabilityTest {
     assertEquals(List.of(2), idsWhere("payload.body = 'purple'"));
   }
 
+  private Dataset openNativeDataset() throws Exception {
+    TableCatalog catalog =
+        (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);
+    LanceDataset table =
+        (LanceDataset) catalog.loadTable(Identifier.of(new String[] {"default"}, tableName));
+    return Utils.openDatasetBuilder(table.readOptions()).build();
+  }
+
   private long unindexedRows() {
     return spark.sql("SHOW INDEXES IN " + fullTableName).first().getAs("num_unindexed_rows");
   }
@@ -524,14 +625,14 @@ public class UpdateRowIdStabilityTest {
   }
 
   private Map<Integer, Long> readRowIds() {
-    Dataset<Row> df = spark.sql("SELECT id, _rowid FROM " + fullTableName + " ORDER BY id");
-    List<Row> rows = df.collectAsList();
+    List<Row> rows =
+        spark.sql("SELECT id, _rowid FROM " + fullTableName + " ORDER BY id").collectAsList();
     return rows.stream().collect(Collectors.toMap(r -> r.getInt(0), r -> r.getLong(1)));
   }
 
   private void verifyDataValues(Map<Integer, Integer> expected) {
-    Dataset<Row> df = spark.sql("SELECT id, value FROM " + fullTableName + " ORDER BY id");
-    List<Row> rows = df.collectAsList();
+    List<Row> rows =
+        spark.sql("SELECT id, value FROM " + fullTableName + " ORDER BY id").collectAsList();
     Map<Integer, Integer> actual =
         rows.stream().collect(Collectors.toMap(r -> r.getInt(0), r -> r.getInt(1)));
     assertEquals(expected, actual);

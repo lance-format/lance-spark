@@ -82,6 +82,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -962,29 +963,97 @@ public abstract class BaseLanceNamespaceSparkCatalog
       Set<String> keysToRemove,
       boolean managedVersioning,
       List<String> tableIdList) {
-    propsToSet = copyUserTableProperties(propsToSet);
-    boolean setsStableRowIds =
-        propsToSet.keySet().stream()
-            .anyMatch(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS::equalsIgnoreCase);
-    boolean removesStableRowIds =
-        keysToRemove.stream()
-            .anyMatch(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS::equalsIgnoreCase);
-    if (setsStableRowIds || removesStableRowIds) {
-      throw new UnsupportedOperationException(
-          LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
-              + " can only be set at table creation.");
+    for (String key : keysToRemove) {
+      if (key != null
+          && LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(
+              stripOptionPrefix(key))) {
+        throw new UnsupportedOperationException(
+            "Cannot unset "
+                + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+                + "; disabling stable row IDs is not supported.");
+      }
     }
-    if (propsToSet.isEmpty() && keysToRemove.isEmpty()) {
+
+    Map<String, String> remainingProps = new HashMap<>(copyUserTableProperties(propsToSet));
+    boolean hasStableRowIdsChange = false;
+    String enableStableRowIdsValue = null;
+    Iterator<Map.Entry<String, String>> it = remainingProps.entrySet().iterator();
+    while (it.hasNext()) {
+      Map.Entry<String, String> entry = it.next();
+      if (LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(
+          entry.getKey())) {
+        if (hasStableRowIdsChange
+            && !String.valueOf(enableStableRowIdsValue)
+                .equalsIgnoreCase(String.valueOf(entry.getValue()))) {
+          throw new IllegalArgumentException(
+              "Conflicting values for "
+                  + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+                  + ": '"
+                  + enableStableRowIdsValue
+                  + "' and '"
+                  + entry.getValue()
+                  + "'.");
+        }
+        hasStableRowIdsChange = true;
+        enableStableRowIdsValue = entry.getValue();
+        it.remove();
+      }
+    }
+
+    boolean needsStableRowIdMigration = false;
+    if (hasStableRowIdsChange) {
+      boolean enableStableRowIds =
+          parseStrictBoolean(
+              LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, enableStableRowIdsValue);
+      if (!enableStableRowIds) {
+        throw new UnsupportedOperationException(
+            "Cannot set "
+                + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+                + " to false; disabling stable row IDs is not supported.");
+      }
+      if (!dataset.hasStableRowIds()) {
+        needsStableRowIdMigration = true;
+      }
+    }
+
+    // Validate remaining property changes before committing the irreversible row-ID migration.
+    rejectSchemaPropertiesForExistingColumns(dataset.getSchema(), remainingProps);
+
+    if (needsStableRowIdMigration) {
+      dataset.migrateToStableRowIds();
+    }
+
+    if (remainingProps.isEmpty() && keysToRemove.isEmpty()) {
       return;
     }
-    rejectSchemaPropertiesForExistingColumns(dataset.getSchema(), propsToSet);
+
     Map<String, String> merged = new HashMap<>(dataset.getConfig());
-    merged.putAll(propsToSet);
+    merged.putAll(remainingProps);
     keysToRemove.forEach(merged::remove);
     boolean protectSchema =
-        propsToSet.keySet().stream()
+        remainingProps.keySet().stream()
             .anyMatch(key -> SchemaConverter.schemaPropertyColumn(key) != null);
     updateDatasetConfig(dataset, merged, managedVersioning, tableIdList, protectSchema);
+  }
+
+  static String stripOptionPrefix(String propertyName) {
+    String normalized = propertyName;
+    while (normalized.regionMatches(
+        true, 0, TableCatalog.OPTION_PREFIX, 0, TableCatalog.OPTION_PREFIX.length())) {
+      normalized = normalized.substring(TableCatalog.OPTION_PREFIX.length());
+    }
+    return normalized;
+  }
+
+  private static boolean parseStrictBoolean(String property, String value) {
+    if ("true".equalsIgnoreCase(value)) {
+      return true;
+    }
+    if ("false".equalsIgnoreCase(value)) {
+      return false;
+    }
+    throw new IllegalArgumentException(
+        "Invalid value for " + property + ": '" + value + "'. Expected 'true' or 'false'.");
   }
 
   /** Allow future column properties for ADD COLUMNS, but reject changes to existing columns. */
@@ -1752,12 +1821,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
       }
 
       // Strip repeated aliases so reserved properties cannot bypass filtering.
-      String normalizedPropertyName = propertyName;
-      do {
-        normalizedPropertyName =
-            normalizedPropertyName.substring(TableCatalog.OPTION_PREFIX.length());
-      } while (normalizedPropertyName.regionMatches(
-          true, 0, TableCatalog.OPTION_PREFIX, 0, TableCatalog.OPTION_PREFIX.length()));
+      String normalizedPropertyName = stripOptionPrefix(propertyName);
 
       optionProperties.put(normalizedPropertyName, entry.getValue());
     }
