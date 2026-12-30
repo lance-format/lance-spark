@@ -34,6 +34,7 @@ import org.lance.spark.internal.ExecutorNamespace;
 import org.lance.spark.utils.BlobSourceContext;
 import org.lance.spark.utils.FieldPathUtils;
 import org.lance.spark.utils.Utils;
+import org.lance.spark.write.metric.LanceWriteMetricsTracker;
 
 import com.google.common.collect.ImmutableList;
 import org.apache.spark.SparkConf;
@@ -45,6 +46,7 @@ import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.Expressions;
 import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.expressions.SortOrder;
+import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 import org.apache.spark.sql.connector.write.DeltaBatchWrite;
 import org.apache.spark.sql.connector.write.DeltaWrite;
 import org.apache.spark.sql.connector.write.DeltaWriter;
@@ -59,6 +61,7 @@ import org.roaringbitmap.RoaringBitmap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.AbstractMap;
 import java.util.ArrayList;
@@ -74,6 +77,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.lance.spark.join.FragmentAwareJoinUtils.*;
@@ -502,17 +506,25 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
         return new LanceDeleteWriter(
             writeOptions, initialStorageOptions, namespaceImpl, namespaceProperties);
       }
+      LanceWriteMetricsTracker metricsTracker = new LanceWriteMetricsTracker();
       return new LanceDeltaWriter(
           writeOptions,
-          dataWriters.createWriter(partitionId, taskId),
+          () -> dataWriters.createWriter(partitionId, taskId, metricsTracker),
+          metricsTracker,
           initialStorageOptions,
           hasStableRowIds);
     }
   }
 
-  private static class LanceDeltaWriter implements DeltaWriter<InternalRow> {
+  static class LanceDeltaWriter implements DeltaWriter<InternalRow> {
     private final LanceSparkWriteOptions writeOptions;
-    private final LanceDataWriter writer;
+    private final Supplier<LanceDataWriter> writerSupplier;
+    private final LanceWriteMetricsTracker metricsTracker;
+    // Updated rows keep their row IDs while inserted rows get newly assigned IDs, so on
+    // stable-row-ID tables they must be written to separate fragments. Without stable row IDs,
+    // both update() and insert() share updateWriter to avoid extra fragments and write buffers.
+    private LanceDataWriter updateWriter;
+    private LanceDataWriter insertWriter;
 
     /**
      * Initial storage options fetched from namespace.describeTable() on the driver. These are
@@ -521,21 +533,36 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
     private final Map<String, String> initialStorageOptions;
 
     // Captured _rowid values in write order from update() for task-level RowIdMeta attachment.
-    // In the native UPDATE path, update() provides both id and row in the same task, so
-    // capturedRowIds order matches fragment write order by construction.
+    // Updated rows go exclusively to updateWriter, so capturedRowIds order matches updateWriter's
+    // fragment write order by construction for both UPDATE and MERGE INTO.
     private final List<Long> capturedRowIds;
 
     private final Map<Integer, RoaringBitmap> deletionMap;
 
     private final boolean hasStableRowIds;
 
-    private LanceDeltaWriter(
+    LanceDeltaWriter(
         LanceSparkWriteOptions writeOptions,
-        LanceDataWriter writer,
+        Supplier<LanceDataWriter> writerSupplier,
+        Map<String, String> initialStorageOptions,
+        boolean hasStableRowIds) {
+      this(
+          writeOptions,
+          writerSupplier,
+          new LanceWriteMetricsTracker(),
+          initialStorageOptions,
+          hasStableRowIds);
+    }
+
+    LanceDeltaWriter(
+        LanceSparkWriteOptions writeOptions,
+        Supplier<LanceDataWriter> writerSupplier,
+        LanceWriteMetricsTracker metricsTracker,
         Map<String, String> initialStorageOptions,
         boolean hasStableRowIds) {
       this.writeOptions = writeOptions;
-      this.writer = writer;
+      this.writerSupplier = writerSupplier;
+      this.metricsTracker = Objects.requireNonNull(metricsTracker, "metricsTracker");
       this.initialStorageOptions = initialStorageOptions;
       this.capturedRowIds = new ArrayList<>();
       this.deletionMap = new HashMap<>();
@@ -551,50 +578,84 @@ public class SparkPositionDeltaWrite implements DeltaWrite, RequiresDistribution
     public void update(InternalRow metadata, InternalRow id, InternalRow row) throws IOException {
       long rowId = id.getLong(ID_COL_ROW_ID);
       long rowAddr = id.getLong(ID_COL_ROW_ADDR);
+      if (updateWriter == null) {
+        updateWriter = writerSupplier.get();
+      }
+      updateWriter.write(row);
       if (hasStableRowIds) {
         capturedRowIds.add(rowId);
       }
       recordDeletion(deletionMap, rowAddr);
-      writer.write(row);
     }
 
     @Override
     public void insert(InternalRow row) throws IOException {
-      writer.write(row);
+      if (!hasStableRowIds) {
+        if (updateWriter == null) {
+          updateWriter = writerSupplier.get();
+        }
+        updateWriter.write(row);
+        return;
+      }
+      if (insertWriter == null) {
+        insertWriter = writerSupplier.get();
+      }
+      insertWriter.write(row);
+    }
+
+    @Override
+    public CustomTaskMetric[] currentMetricsValues() {
+      return metricsTracker.currentMetricsValues();
     }
 
     @Override
     public WriterCommitMessage commit() throws IOException {
-      LanceBatchWrite.TaskCommit append = (LanceBatchWrite.TaskCommit) writer.commit();
-      List<FragmentMetadata> newFragments = append.getFragments();
+      List<FragmentMetadata> updatedRowFragments =
+          updateWriter == null
+              ? Collections.emptyList()
+              : ((LanceBatchWrite.TaskCommit) updateWriter.commit()).getFragments();
+      List<FragmentMetadata> insertedFragments =
+          insertWriter == null
+              ? Collections.emptyList()
+              : ((LanceBatchWrite.TaskCommit) insertWriter.commit()).getFragments();
 
-      if (hasStableRowIds && !capturedRowIds.isEmpty() && !newFragments.isEmpty()) {
+      if (hasStableRowIds && !capturedRowIds.isEmpty()) {
         long totalPhysicalRows =
-            newFragments.stream().mapToLong(FragmentMetadata::getPhysicalRows).sum();
-        if (capturedRowIds.size() == totalPhysicalRows) {
-          newFragments = attachRowIdMeta(newFragments, capturedRowIds);
-        } else {
-          LOG.warn(
-              "Skipping RowIdMeta attachment: captured {} row IDs but new fragments have {}"
-                  + " physical rows. This is unexpected in the native UPDATE path where only"
-                  + " update() calls produce rows; it may indicate a bug or a future code path"
-                  + " mixing update and insert rows in the same task.",
-              capturedRowIds.size(),
-              totalPhysicalRows);
+            updatedRowFragments.stream().mapToLong(FragmentMetadata::getPhysicalRows).sum();
+        if (capturedRowIds.size() != totalPhysicalRows) {
+          throw new IllegalStateException(
+              String.format(
+                  "Row count mismatch when attaching stable row IDs to updated fragments: "
+                      + "captured %d row IDs from update() calls, but updateWriter produced %d "
+                      + "physical rows across %d fragment(s)",
+                  capturedRowIds.size(), totalPhysicalRows, updatedRowFragments.size()));
         }
+        updatedRowFragments = attachRowIdMeta(updatedRowFragments, capturedRowIds);
       }
 
+      List<FragmentMetadata> newFragments =
+          new ArrayList<>(updatedRowFragments.size() + insertedFragments.size());
+      newFragments.addAll(updatedRowFragments);
+      newFragments.addAll(insertedFragments);
       return new DeltaWriteTaskCommit(newFragments, deletionMap, hasStableRowIds);
     }
 
     @Override
     public void abort() throws IOException {
-      writer.abort();
+      try (Closeable insert = insertWriter == null ? null : insertWriter::abort;
+          Closeable update = updateWriter == null ? null : updateWriter::abort) {
+        // Resources are closed in reverse order (update then insert) with null safety and
+        // suppressed exception chaining.
+      }
     }
 
     @Override
     public void close() throws IOException {
-      writer.close();
+      try (Closeable insert = insertWriter;
+          Closeable update = updateWriter) {
+        // Resources are closed in reverse order (update then insert) with null safety and
+        // suppressed exception chaining.
+      }
     }
   }
 

@@ -16,6 +16,7 @@ package org.lance.spark.update;
 import org.apache.spark.ml.linalg.DenseVector;
 import org.apache.spark.ml.linalg.Vector;
 import org.apache.spark.ml.linalg.VectorUDT;
+import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
@@ -29,10 +30,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -186,18 +190,16 @@ public abstract class BaseMergeIntoTest {
   }
 
   /**
-   * Verifies per-branch version-column behavior of MERGE INTO on a stable-row-id table:
+   * Verifies per-branch row-id and version-column behavior of MERGE INTO on a stable-row-id table:
    *
    * <ul>
-   *   <li>UPDATE branch: {@code _row_last_updated_at_version} advances to the merge commit version.
-   *       {@code _row_created_at_version} also equals the merge commit version because
-   *       SparkPositionDeltaWrite assigns new stable row IDs to rewritten rows rather than
-   *       preserving the originals; Lance therefore treats them as new rows with no prior source.
+   *   <li>UPDATE branch: {@code _rowid} and {@code _row_created_at_version} are preserved, while
+   *       {@code _row_last_updated_at_version} advances to the merge commit version.
    *   <li>DELETE branch: row disappears.
-   *   <li>Untouched rows: both versions preserved.
-   *   <li>INSERT branch: both {@code _row_created_at_version} and {@code
-   *       _row_last_updated_at_version} equal the merge commit version (fixed in
-   *       lance-format/lance#6774, tracked in lance-format/lance#6735).
+   *   <li>Untouched rows: {@code _rowid} and both version columns are preserved.
+   *   <li>INSERT branch: rows receive new distinct {@code _rowid}s, and both {@code
+   *       _row_created_at_version} and {@code _row_last_updated_at_version} equal the merge commit
+   *       version.
    * </ul>
    */
   @Test
@@ -212,19 +214,21 @@ public abstract class BaseMergeIntoTest {
             fullTable));
     spark.sql(String.format("INSERT INTO %s VALUES (1, 10), (2, 20), (3, 30), (4, 40)", fullTable));
 
+    Map<Integer, Long> beforeRowIds = new HashMap<>();
     Map<Integer, Long> beforeLastUpdated = new HashMap<>();
     Long initialInsertVersion = null;
-    for (org.apache.spark.sql.Row row :
+    for (Row row :
         spark
             .sql(
                 String.format(
-                    "SELECT id, _row_created_at_version, _row_last_updated_at_version "
+                    "SELECT id, _rowid, _row_created_at_version, _row_last_updated_at_version "
                         + "FROM %s ORDER BY id",
                     fullTable))
             .collectAsList()) {
-      beforeLastUpdated.put(row.getInt(0), row.getLong(2));
+      beforeRowIds.put(row.getInt(0), row.getLong(1));
+      beforeLastUpdated.put(row.getInt(0), row.getLong(3));
       if (initialInsertVersion == null) {
-        initialInsertVersion = row.getLong(1);
+        initialInsertVersion = row.getLong(2);
       }
     }
     Assertions.assertNotNull(initialInsertVersion, "initial insert version must be observable");
@@ -236,7 +240,7 @@ public abstract class BaseMergeIntoTest {
                 RowFactory.create(2, null), // DELETE branch
                 RowFactory.create(5, 50), // INSERT branch
                 RowFactory.create(6, 60)), // INSERT branch
-            new org.apache.spark.sql.types.StructType().add("id", "int").add("value", "int"))
+            new StructType().add("id", "int").add("value", "int"))
         .createOrReplaceTempView("merge_version_source");
 
     spark.sql(
@@ -247,11 +251,11 @@ public abstract class BaseMergeIntoTest {
                 + "WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)",
             fullTable));
 
-    List<org.apache.spark.sql.Row> rows =
+    List<Row> rows =
         spark
             .sql(
                 String.format(
-                    "SELECT id, value, _row_created_at_version, _row_last_updated_at_version "
+                    "SELECT id, value, _rowid, _row_created_at_version, _row_last_updated_at_version "
                         + "FROM %s ORDER BY id",
                     fullTable))
             .collectAsList();
@@ -259,16 +263,23 @@ public abstract class BaseMergeIntoTest {
     // id=2 deleted; surviving ids: 1, 3, 4, 5, 6.
     Assertions.assertEquals(5, rows.size(), "expected 5 surviving rows after merge");
 
+    Set<Long> existingRowIds = new HashSet<>(beforeRowIds.values());
+    Set<Long> insertedRowIds = new HashSet<>();
     Long mergeCommitLastUpdated = null;
-    for (org.apache.spark.sql.Row row : rows) {
+    for (Row row : rows) {
       int id = row.getInt(0);
-      long createdAt = row.getLong(2);
-      long lastUpdated = row.getLong(3);
+      int value = row.getInt(1);
+      long rowId = row.getLong(2);
+      long createdAt = row.getLong(3);
+      long lastUpdated = row.getLong(4);
       switch (id) {
         case 1:
-          // UPDATE branch: last_updated advances to the merge commit version.
-          // created_at also equals the merge commit version because SparkPositionDeltaWrite
-          // assigns new stable row IDs to rewritten rows; Lance treats them as new rows.
+          // UPDATE branch: _rowid and created_at are preserved; last_updated advances to merge.
+          Assertions.assertEquals(110, value);
+          Assertions.assertEquals(
+              beforeRowIds.get(1).longValue(),
+              rowId,
+              "id=1 _rowid must be preserved across MERGE INTO UPDATE branch");
           Assertions.assertTrue(
               lastUpdated > beforeLastUpdated.get(1),
               "id=1 last_updated must advance across UPDATE branch (before="
@@ -277,14 +288,18 @@ public abstract class BaseMergeIntoTest {
                   + lastUpdated
                   + ")");
           Assertions.assertEquals(
-              lastUpdated,
+              initialInsertVersion.longValue(),
               createdAt,
-              "id=1 created_at must equal last_updated (merge commit version) after MERGE INTO");
+              "id=1 created_at must be preserved across MERGE INTO UPDATE branch");
           mergeCommitLastUpdated = lastUpdated;
           break;
         case 3:
         case 4:
-          // Untouched rows: not hit by any branch — both versions preserved.
+          // Untouched rows: not hit by any branch — _rowid and both versions preserved.
+          Assertions.assertEquals(
+              beforeRowIds.get(id).longValue(),
+              rowId,
+              "id=" + id + " _rowid must be preserved (no branch matched)");
           Assertions.assertEquals(
               initialInsertVersion.longValue(),
               createdAt,
@@ -296,8 +311,13 @@ public abstract class BaseMergeIntoTest {
           break;
         case 5:
         case 6:
-          // INSERT branch: both created_at and last_updated must equal the merge commit version
-          // (fixed in lance-format/lance#6774).
+          // INSERT branch: new distinct _rowid; both version columns equal the merge commit
+          // version.
+          Assertions.assertFalse(
+              existingRowIds.contains(rowId),
+              "id=" + id + " inserted row must not reuse an existing _rowid");
+          Assertions.assertTrue(
+              insertedRowIds.add(rowId), "id=" + id + " inserted row must have a distinct _rowid");
           Assertions.assertEquals(
               mergeCommitLastUpdated.longValue(),
               lastUpdated,
@@ -311,6 +331,194 @@ public abstract class BaseMergeIntoTest {
           Assertions.fail("unexpected surviving id=" + id);
       }
     }
+  }
+
+  @Test
+  public void testMergeIntoPreservesStableRowIdsAcrossFragmentsAndTasks() {
+    String tableName = "merge_srid_multi_" + UUID.randomUUID().toString().replace("-", "");
+    String fullTable = catalogName + ".default." + tableName;
+
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s (id INT NOT NULL, value INT) "
+                + "TBLPROPERTIES ('enable_stable_row_ids' = 'true')",
+            fullTable));
+
+    // Three separate inserts create three fragments with distinct initial insert versions.
+    spark.sql(String.format("INSERT INTO %s VALUES (1, 10), (2, 20), (3, 30), (4, 40)", fullTable));
+    spark.sql(String.format("INSERT INTO %s VALUES (5, 50), (6, 60), (7, 70), (8, 80)", fullTable));
+    spark.sql(
+        String.format("INSERT INTO %s VALUES (9, 90), (10, 100), (11, 110), (12, 120)", fullTable));
+
+    Map<Integer, Long> beforeRowIds = new HashMap<>();
+    Map<Integer, Long> beforeCreatedAt = new HashMap<>();
+    Map<Integer, Long> beforeLastUpdated = new HashMap<>();
+    Set<Integer> initialFragments = new HashSet<>();
+    for (Row row :
+        spark
+            .sql(
+                String.format(
+                    "SELECT id, _fragid, _rowid, _row_created_at_version, "
+                        + "_row_last_updated_at_version FROM %s ORDER BY id",
+                    fullTable))
+            .collectAsList()) {
+      int id = row.getInt(0);
+      initialFragments.add(row.getInt(1));
+      beforeRowIds.put(id, row.getLong(2));
+      beforeCreatedAt.put(id, row.getLong(3));
+      beforeLastUpdated.put(id, row.getLong(4));
+    }
+    Assertions.assertTrue(
+        initialFragments.size() >= 3,
+        "expected at least 3 initial fragments, got " + initialFragments.size());
+    Assertions.assertEquals(
+        3,
+        new HashSet<>(beforeCreatedAt.values()).size(),
+        "expected 3 distinct initial creation versions");
+
+    // Matched updates and deletes across all three fragments plus inserts spread across tasks.
+    List<Row> sourceRows = new ArrayList<>();
+    for (int id : new int[] {1, 2, 5, 6, 9, 10}) {
+      sourceRows.add(RowFactory.create(id, id * 100)); // UPDATE
+    }
+    for (int id : new int[] {3, 7, 11}) {
+      sourceRows.add(RowFactory.create(id, null)); // DELETE
+    }
+    for (int id = 100; id < 140; id++) {
+      sourceRows.add(RowFactory.create(id, id)); // INSERT
+    }
+    spark
+        .createDataFrame(sourceRows, new StructType().add("id", "int").add("value", "int"))
+        .repartition(SHUFFLE_PARTITIONS)
+        .createOrReplaceTempView("merge_srid_multi_source");
+
+    spark.sql(
+        String.format(
+            "MERGE INTO %s t USING merge_srid_multi_source s ON t.id = s.id "
+                + "WHEN MATCHED AND s.value IS NULL THEN DELETE "
+                + "WHEN MATCHED THEN UPDATE SET value = s.value "
+                + "WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)",
+            fullTable));
+
+    List<Row> afterFirstMerge =
+        spark
+            .sql(
+                String.format(
+                    "SELECT id, value, _rowid, _row_created_at_version, "
+                        + "_row_last_updated_at_version FROM %s ORDER BY id",
+                    fullTable))
+            .collectAsList();
+
+    // 12 initial - 3 deleted + 40 inserted = 49 rows.
+    Assertions.assertEquals(49, afterFirstMerge.size());
+
+    Set<Integer> updatedIds = new HashSet<>(Arrays.asList(1, 2, 5, 6, 9, 10));
+    Set<Integer> untouchedIds = new HashSet<>(Arrays.asList(4, 8, 12));
+    Set<Long> allBeforeRowIds = new HashSet<>(beforeRowIds.values());
+    Set<Long> allAfterRowIds = new HashSet<>();
+    Map<Integer, Long> afterFirstRowIds = new HashMap<>();
+    Map<Integer, Long> afterFirstCreatedAt = new HashMap<>();
+    Long mergeVersion = null;
+
+    for (Row row : afterFirstMerge) {
+      int id = row.getInt(0);
+      int value = row.getInt(1);
+      long rowId = row.getLong(2);
+      long createdAt = row.getLong(3);
+      long lastUpdated = row.getLong(4);
+
+      Assertions.assertTrue(allAfterRowIds.add(rowId), "duplicate _rowid detected for id=" + id);
+      afterFirstRowIds.put(id, rowId);
+      afterFirstCreatedAt.put(id, createdAt);
+
+      if (updatedIds.contains(id)) {
+        Assertions.assertEquals(id * 100, value);
+        Assertions.assertEquals(
+            beforeRowIds.get(id).longValue(), rowId, "_rowid must be preserved for id=" + id);
+        Assertions.assertEquals(
+            beforeCreatedAt.get(id).longValue(),
+            createdAt,
+            "_row_created_at_version must be preserved for id=" + id);
+        Assertions.assertTrue(
+            lastUpdated > beforeLastUpdated.get(id),
+            "_row_last_updated_at_version must advance for id=" + id);
+        if (mergeVersion == null) {
+          mergeVersion = lastUpdated;
+        } else {
+          Assertions.assertEquals(mergeVersion.longValue(), lastUpdated);
+        }
+      } else if (untouchedIds.contains(id)) {
+        Assertions.assertEquals(id * 10, value);
+        Assertions.assertEquals(beforeRowIds.get(id).longValue(), rowId);
+        Assertions.assertEquals(beforeCreatedAt.get(id).longValue(), createdAt);
+        Assertions.assertEquals(beforeLastUpdated.get(id).longValue(), lastUpdated);
+      } else if (id >= 100 && id < 140) {
+        Assertions.assertEquals(id, value);
+        Assertions.assertFalse(
+            allBeforeRowIds.contains(rowId),
+            "inserted id=" + id + " must receive a new _rowid distinct from pre-existing rows");
+        Assertions.assertEquals(mergeVersion.longValue(), createdAt);
+        Assertions.assertEquals(mergeVersion.longValue(), lastUpdated);
+      } else {
+        Assertions.fail("unexpected surviving id=" + id);
+      }
+    }
+
+    // Second MERGE updates rows whose _rowid != _rowaddr (already rewritten in the first merge)
+    // and rows inserted in the first merge, verifying row IDs and creation versions stay stable.
+    spark
+        .createDataFrame(
+            Arrays.asList(
+                RowFactory.create(1, 1001),
+                RowFactory.create(9, 9001),
+                RowFactory.create(100, 10001),
+                RowFactory.create(101, null),
+                RowFactory.create(200, 200)),
+            new StructType().add("id", "int").add("value", "int"))
+        .createOrReplaceTempView("merge_srid_second_source");
+
+    spark.sql(
+        String.format(
+            "MERGE INTO %s t USING merge_srid_second_source s ON t.id = s.id "
+                + "WHEN MATCHED AND s.value IS NULL THEN DELETE "
+                + "WHEN MATCHED THEN UPDATE SET value = s.value "
+                + "WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)",
+            fullTable));
+
+    Map<Integer, Row> secondById = new HashMap<>();
+    for (Row row :
+        spark
+            .sql(
+                String.format(
+                    "SELECT id, value, _rowid, _row_created_at_version, "
+                        + "_row_last_updated_at_version FROM %s",
+                    fullTable))
+            .collectAsList()) {
+      secondById.put(row.getInt(0), row);
+    }
+    Assertions.assertEquals(49, secondById.size());
+    Assertions.assertFalse(secondById.containsKey(101));
+
+    for (int id : new int[] {1, 9, 100}) {
+      Row row = secondById.get(id);
+      Assertions.assertNotNull(row);
+      Assertions.assertEquals(
+          afterFirstRowIds.get(id).longValue(),
+          row.getLong(2),
+          "_rowid must stay stable across repeated MERGE for id=" + id);
+      Assertions.assertEquals(
+          afterFirstCreatedAt.get(id).longValue(),
+          row.getLong(3),
+          "_row_created_at_version must stay stable across repeated MERGE for id=" + id);
+      Assertions.assertTrue(
+          row.getLong(4) > mergeVersion,
+          "_row_last_updated_at_version must advance on second MERGE for id=" + id);
+    }
+    Row inserted200 = secondById.get(200);
+    Assertions.assertNotNull(inserted200);
+    Assertions.assertFalse(allAfterRowIds.contains(inserted200.getLong(2)));
+    Assertions.assertEquals(inserted200.getLong(3), inserted200.getLong(4));
+    Assertions.assertTrue(inserted200.getLong(3) > mergeVersion);
   }
 
   @Test

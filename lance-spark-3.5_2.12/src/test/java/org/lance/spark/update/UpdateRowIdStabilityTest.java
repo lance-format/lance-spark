@@ -13,6 +13,13 @@
  */
 package org.lance.spark.update;
 
+import org.lance.Transaction;
+import org.lance.operation.Update;
+import org.lance.spark.LanceSparkReadOptions;
+import org.lance.spark.clustering.ClusteringSchemesTest.TestProvider;
+import org.lance.spark.utils.FieldPathUtils;
+import org.lance.spark.utils.Utils;
+
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
@@ -21,13 +28,23 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Verifies that SQL UPDATE on a Lance table with stable row IDs preserves _rowid values. Uses the
@@ -278,6 +295,86 @@ public class UpdateRowIdStabilityTest {
     verifyDataValues(Map.of(1, 10, 2, 22, 3, 30, 4, 40, 5, 52, 6, 60));
   }
 
+  /**
+   * Verifies that a single MERGE task updating rows across multiple clustering keys (rolling
+   * multiple fragments inside updateWriter via ShardingBatchKeyEvaluator) preserves each row's
+   * exact _rowid without reordering across fragments.
+   */
+  @Test
+  public void testMergeIntoClusteredTablePreservesRowIdsAcrossMultipleFragments() {
+    String prevShufflePartitions = spark.conf().get("spark.sql.shuffle.partitions");
+    spark.conf().set("spark.sql.shuffle.partitions", "1");
+    try {
+      spark.sql(
+          "CREATE TABLE "
+              + fullTableName
+              + " (id INT NOT NULL, region STRING, value INT)"
+              + " USING lance PARTITIONED BY (region)"
+              + " TBLPROPERTIES ('enable_stable_row_ids' = 'true',"
+              + " 'clustering_scheme' = '"
+              + TestProvider.NAME
+              + "')");
+
+      spark.sql(
+          "INSERT INTO "
+              + fullTableName
+              + " VALUES (1, 'east', 10), (2, 'west', 20), (3, 'east', 30),"
+              + " (4, 'west', 40), (5, 'east', 50)");
+
+      Map<Integer, Long> rowIdsBefore = readRowIds();
+      assertEquals(5, rowIdsBefore.size());
+
+      // Single shuffle partition updates rows under both 'east' and 'west' (forcing updateWriter to
+      // roll fragments at key boundaries) and inserts rows under both keys.
+      spark.sql(
+          "MERGE INTO "
+              + fullTableName
+              + " t USING ("
+              + "SELECT * FROM VALUES"
+              + " (1, 'east', 110), (2, 'west', 120), (3, 'east', 130), (4, 'west', 140),"
+              + " (6, 'east', 60), (7, 'west', 70)"
+              + " AS v(id, region, value)) s ON t.id = s.id"
+              + " WHEN MATCHED THEN UPDATE SET *"
+              + " WHEN NOT MATCHED THEN INSERT *");
+
+      Map<Integer, Long> rowIdsAfter = readRowIds();
+      assertEquals(7, rowIdsAfter.size());
+      for (Map.Entry<Integer, Long> entry : rowIdsBefore.entrySet()) {
+        assertEquals(
+            entry.getValue(),
+            rowIdsAfter.get(entry.getKey()),
+            "rowId changed for id=" + entry.getKey());
+      }
+      assertFalse(rowIdsBefore.containsValue(rowIdsAfter.get(6)));
+      assertFalse(rowIdsBefore.containsValue(rowIdsAfter.get(7)));
+      assertFalse(rowIdsAfter.get(6).equals(rowIdsAfter.get(7)));
+
+      verifyDataValues(Map.of(1, 110, 2, 120, 3, 130, 4, 140, 5, 50, 6, 60, 7, 70));
+
+      assertEquals(
+          0L,
+          spark
+              .sql(
+                  "SELECT _fragid FROM "
+                      + fullTableName
+                      + " GROUP BY _fragid HAVING count(DISTINCT region) > 1")
+              .count(),
+          "each fragment must contain a single clustering key");
+      long updatedFragments =
+          spark
+              .sql(
+                  "SELECT count(DISTINCT _fragid) FROM " + fullTableName + " WHERE id IN (1,2,3,4)")
+              .first()
+              .getLong(0);
+      assertTrue(
+          updatedFragments >= 2,
+          "expected updated rows across two keys to roll into at least 2 fragments, got "
+              + updatedFragments);
+    } finally {
+      spark.conf().set("spark.sql.shuffle.partitions", prevShufflePartitions);
+    }
+  }
+
   @Test
   public void testIndexedFiltersSeeUpdatedText() {
     createIndexedTable();
@@ -298,16 +395,87 @@ public class UpdateRowIdStabilityTest {
   @Test
   public void testIndexedFiltersSeeMergedText() {
     createIndexedTable();
+    Map<Integer, Long> before = readRowIds();
     spark.sql(
         "MERGE INTO "
             + fullTableName
             + " t USING (SELECT 3 AS id, 'purple' AS body UNION ALL SELECT 4, 'orange') s"
             + " ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *");
 
+    Map<Integer, Long> after = readRowIds();
+    assertEquals(before.get(1), after.get(1));
+    assertEquals(before.get(2), after.get(2));
+    assertEquals(before.get(3), after.get(3), "matched MERGE update should preserve _rowid");
+    assertNotNull(after.get(4));
+    assertFalse(before.containsValue(after.get(4)));
     assertEquals(List.of(3), idsWhere("lance_match(body, 'purple')"));
     assertEquals(List.of(4), idsWhere("lance_match(body, 'orange')"));
     assertEquals(List.of(), idsWhere("lance_match(body, 'green')"));
     assertEquals(2L, unindexedRows());
+  }
+
+  @Test
+  public void testMergeIntoPreservesRowIdAndInvalidatesRetainedLance15FtsIndex() throws Exception {
+    Path fixtureCopy = copyFixture("/lance15_srid_fts/merge_fts.lance", "merge_fts.lance");
+    String tablePath = fixtureCopy.toAbsolutePath().toString();
+    fullTableName = catalogName + ".`" + tablePath + "`";
+
+    assertEquals(List.of(2), idsWhere("lance_match(body, 'blue')"));
+    Map<Integer, Long> before = readRowIds();
+
+    spark.sql(
+        "MERGE INTO "
+            + fullTableName
+            + " t USING (SELECT 2 AS id, 'purple' AS body UNION ALL SELECT 4, 'orange') s"
+            + " ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *");
+
+    Map<Integer, Long> after = readRowIds();
+    assertEquals(before.get(1), after.get(1));
+    assertEquals(before.get(2), after.get(2), "matched MERGE update should preserve _rowid");
+    assertEquals(before.get(3), after.get(3));
+    assertNotNull(after.get(4));
+    assertFalse(before.containsValue(after.get(4)));
+
+    assertEquals(List.of(2), idsWhere("lance_match(body, 'purple')"));
+    assertEquals(List.of(), idsWhere("lance_match(body, 'blue')"));
+    assertEquals(List.of(4), idsWhere("lance_match(body, 'orange')"));
+    assertEquals(2L, unindexedRows());
+
+    try (var ds = Utils.openDatasetBuilder(LanceSparkReadOptions.from(tablePath)).build()) {
+      Transaction txn = ds.readTransaction().orElseThrow();
+      Update updateOp = assertInstanceOf(Update.class, txn.operation());
+      assertArrayEquals(
+          FieldPathUtils.allFieldIds(ds.getLanceSchema()),
+          updateOp.fieldsForPreservingFragBitmap(),
+          "MERGE RewriteRows commit should pass all field IDs in fieldsForPreservingFragBitmap");
+    }
+
+    // Rebuilding the retained Lance 15 FTS index on Lance 16 restores full coverage.
+    spark.sql("ALTER TABLE " + fullTableName + " CREATE INDEX body_idx USING fts (body)");
+    assertEquals(0L, unindexedRows());
+    assertEquals(List.of(2), idsWhere("lance_match(body, 'purple')"));
+    assertEquals(List.of(), idsWhere("lance_match(body, 'blue')"));
+    assertEquals(List.of(4), idsWhere("lance_match(body, 'orange')"));
+    assertTrue(after.size() == 4);
+  }
+
+  private Path copyFixture(String resourcePath, String targetDirName)
+      throws IOException, URISyntaxException {
+    URL url = UpdateRowIdStabilityTest.class.getResource(resourcePath);
+    assertNotNull(url, "Missing test fixture resource: " + resourcePath);
+    Path source = Paths.get(url.toURI());
+    Path target = tempDir.resolve(targetDirName);
+    try (Stream<Path> walk = Files.walk(source)) {
+      for (Path p : walk.collect(Collectors.toList())) {
+        Path dest = target.resolve(source.relativize(p));
+        if (Files.isDirectory(p)) {
+          Files.createDirectories(dest);
+        } else {
+          Files.copy(p, dest);
+        }
+      }
+    }
+    return target;
   }
 
   @Test
