@@ -50,7 +50,7 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
   private final FragmentKeyFunction.Evaluator keyEvaluator;
   private final List<FragmentMetadata> completedFragments = new ArrayList<>();
 
-  private final LanceWriteMetricsTracker metricsTracker = new LanceWriteMetricsTracker();
+  private final LanceWriteMetricsTracker metricsTracker;
 
   /**
    * Resolves blob references to actual bytes during writes. Shared across all batches/fragments of
@@ -79,12 +79,31 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
       Supplier<BufferAndTask> bufferTaskFactory,
       FragmentKeyFunction.Evaluator keyEvaluator,
       BlobReferenceResolver blobResolver) {
+    this(
+        writeBuffer,
+        fragmentCreationTask,
+        fragmentCreationThread,
+        bufferTaskFactory,
+        keyEvaluator,
+        blobResolver,
+        new LanceWriteMetricsTracker());
+  }
+
+  LanceDataWriter(
+      ArrowBatchWriteBuffer writeBuffer,
+      FutureTask<List<FragmentMetadata>> fragmentCreationTask,
+      Thread fragmentCreationThread,
+      Supplier<BufferAndTask> bufferTaskFactory,
+      FragmentKeyFunction.Evaluator keyEvaluator,
+      BlobReferenceResolver blobResolver,
+      LanceWriteMetricsTracker metricsTracker) {
     this.writeBuffer = writeBuffer;
     this.fragmentCreationThread = fragmentCreationThread;
     this.fragmentCreationTask = fragmentCreationTask;
     this.bufferTaskFactory = bufferTaskFactory;
     this.keyEvaluator = keyEvaluator;
     this.blobResolver = blobResolver;
+    this.metricsTracker = Objects.requireNonNull(metricsTracker, "metricsTracker");
   }
 
   @Override
@@ -320,6 +339,11 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
 
     @Override
     public LanceDataWriter createWriter(int partitionId, long taskId) {
+      return createWriter(partitionId, taskId, new LanceWriteMetricsTracker());
+    }
+
+    public LanceDataWriter createWriter(
+        int partitionId, long taskId, LanceWriteMetricsTracker metricsTracker) {
       LanceRuntime.enableOpenTelemetry();
 
       FragmentKeyFunction.Evaluator keyEvaluator =
@@ -340,7 +364,8 @@ public class LanceDataWriter implements DataWriter<InternalRow> {
           initial.thread,
           () -> buildBufferAndTask(resolver),
           keyEvaluator,
-          resolver);
+          resolver,
+          metricsTracker);
     }
   }
 }
