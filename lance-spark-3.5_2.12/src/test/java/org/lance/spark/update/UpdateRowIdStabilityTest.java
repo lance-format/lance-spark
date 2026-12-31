@@ -591,6 +591,147 @@ public class UpdateRowIdStabilityTest {
     assertEquals(List.of(2), idsWhere("payload.body = 'purple'"));
   }
 
+  @Test
+  public void testUpdateMergeDeleteByMetadataColumnsOnStableRowIdTable() {
+    spark.sql(
+        "CREATE TABLE "
+            + fullTableName
+            + " (id INT NOT NULL, value INT)"
+            + " TBLPROPERTIES ('enable_stable_row_ids' = 'true')");
+    spark.sql("INSERT INTO " + fullTableName + " VALUES (1, 10), (2, 20), (3, 30)");
+
+    Map<Integer, Long> rowIds = readRowIds();
+    long r1 = rowIds.get(1);
+    long r2 = rowIds.get(2);
+
+    // UPDATE with INT literal (triggers type coercion) and BIGINT literal
+    spark.sql("UPDATE " + fullTableName + " SET value = 11 WHERE _rowid = " + (int) r1);
+    spark.sql("UPDATE " + fullTableName + " SET value = 21 WHERE _rowid = " + r2 + "L");
+    // UPDATE with table alias referencing current _rowaddr (rewritten to a new fragment)
+    long currentAddr2 =
+        spark.sql("SELECT _rowaddr FROM " + fullTableName + " WHERE id = 2").first().getLong(0);
+    spark.sql(
+        "UPDATE " + fullTableName + " AS t SET value = 22 WHERE t._rowaddr = " + currentAddr2);
+    // UPDATE referencing CDF version columns (INT and BIGINT literals)
+    long createdV =
+        spark
+            .sql("SELECT _row_created_at_version FROM " + fullTableName + " WHERE id = 3")
+            .first()
+            .getLong(0);
+    spark.sql(
+        "UPDATE "
+            + fullTableName
+            + " SET value = 31 WHERE _row_created_at_version = "
+            + (int) createdV
+            + " AND id = 3");
+    long updatedV1 =
+        spark
+            .sql("SELECT _row_last_updated_at_version FROM " + fullTableName + " WHERE id = 1")
+            .first()
+            .getLong(0);
+    spark.sql(
+        "UPDATE "
+            + fullTableName
+            + " SET value = 12 WHERE _row_last_updated_at_version = "
+            + updatedV1
+            + "L AND id = 1");
+
+    assertEquals(rowIds, readRowIds(), "Row IDs must remain stable after metadata-filtered UPDATE");
+    verifyDataValues(Map.of(1, 12, 2, 22, 3, 31));
+
+    // MERGE with UPDATE and INSERT clauses matching on _rowid (INT and BIGINT)
+    spark.sql(
+        "MERGE INTO "
+            + fullTableName
+            + " t USING (SELECT "
+            + (int) r1
+            + " AS r, 1 AS id, 100 AS value UNION ALL SELECT -1 AS r, 4 AS id, 40 AS value) s "
+            + "ON t._rowid = s.r "
+            + "WHEN MATCHED THEN UPDATE SET value = s.value "
+            + "WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)");
+    assertEquals(r1, readRowIds().get(1), "Matched MERGE row must keep its _rowid");
+    verifyDataValues(Map.of(1, 100, 2, 22, 3, 31, 4, 40));
+
+    // MERGE referencing _rowid in WHEN MATCHED AND
+    spark.sql(
+        "MERGE INTO "
+            + fullTableName
+            + " t USING (SELECT 2 AS id, 200 AS value) s ON t.id = s.id "
+            + "WHEN MATCHED AND t._rowid = "
+            + (int) r2
+            + " THEN UPDATE SET value = s.value");
+    verifyDataValues(Map.of(1, 100, 2, 200, 3, 31, 4, 40));
+
+    // MERGE referencing _row_created_at_version in ON with UPDATE and INSERT
+    spark.sql(
+        "MERGE INTO "
+            + fullTableName
+            + " t USING (SELECT "
+            + createdV
+            + "L AS ver, 3 AS id, 300 AS value UNION ALL SELECT -1L AS ver, 5 AS id, 50 AS value) s "
+            + "ON t._row_created_at_version = s.ver AND t.id = s.id "
+            + "WHEN MATCHED THEN UPDATE SET value = s.value "
+            + "WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)");
+    verifyDataValues(Map.of(1, 100, 2, 200, 3, 300, 4, 40, 5, 50));
+
+    // DELETE referencing _row_created_at_version and _rowid
+    spark.sql(
+        "DELETE FROM "
+            + fullTableName
+            + " WHERE _row_created_at_version = "
+            + createdV
+            + "L AND id = 3");
+    spark.sql("DELETE FROM " + fullTableName + " WHERE _rowid = " + (int) r1);
+    verifyDataValues(Map.of(2, 200, 4, 40, 5, 50));
+
+    // _score without FTS must still be rejected
+    Exception scoreEx =
+        assertThrows(
+            Exception.class,
+            () -> spark.sql("UPDATE " + fullTableName + " SET value = 0 WHERE _score > 0"));
+    assertTrue(
+        scoreEx.getMessage().contains("_score"),
+        "Unexpected error message: " + scoreEx.getMessage());
+  }
+
+  @Test
+  public void testUpdateMergeDeleteByMetadataColumnsOnNonStableTable() {
+    spark.sql(
+        "CREATE TABLE "
+            + fullTableName
+            + " (id INT NOT NULL, value INT)"
+            + " TBLPROPERTIES ('enable_stable_row_ids' = 'false')");
+    spark.sql("INSERT INTO " + fullTableName + " VALUES (1, 10), (2, 20)");
+
+    // Ordinary UPDATE must succeed (version columns must not be requested on non-SRID tables).
+    spark.sql("UPDATE " + fullTableName + " SET value = 11 WHERE id = 1");
+    verifyDataValues(Map.of(1, 11, 2, 20));
+
+    // Row 2 is still in fragment 0 (fits in INT, exercising INT->BIGINT coercion); row 1 moved to
+    // fragment 1 (64-bit _rowid).
+    long r2 = readRowIds().get(2);
+    spark.sql("UPDATE " + fullTableName + " SET value = 21 WHERE _rowid = " + (int) r2);
+    long r1 = readRowIds().get(1);
+    spark.sql("UPDATE " + fullTableName + " SET value = 12 WHERE _rowid = " + r1);
+    verifyDataValues(Map.of(1, 12, 2, 21));
+
+    long r2Updated = readRowIds().get(2);
+    spark.sql(
+        "MERGE INTO "
+            + fullTableName
+            + " t USING (SELECT "
+            + r2Updated
+            + "L AS r, 2 AS id, 22 AS value UNION ALL SELECT -1L AS r, 3 AS id, 30 AS value) s "
+            + "ON t._rowid = s.r "
+            + "WHEN MATCHED THEN UPDATE SET value = s.value "
+            + "WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)");
+    verifyDataValues(Map.of(1, 12, 2, 22, 3, 30));
+
+    long r3 = readRowIds().get(3);
+    spark.sql("DELETE FROM " + fullTableName + " WHERE _rowid = " + r3);
+    verifyDataValues(Map.of(1, 12, 2, 22));
+  }
+
   private Dataset openNativeDataset() throws Exception {
     TableCatalog catalog =
         (TableCatalog) spark.sessionState().catalogManager().catalog(catalogName);

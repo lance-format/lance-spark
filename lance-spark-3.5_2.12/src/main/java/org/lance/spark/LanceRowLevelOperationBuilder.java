@@ -41,6 +41,8 @@ public class LanceRowLevelOperationBuilder implements RowLevelOperationBuilder {
 
   private final Map<String, String> tableProperties;
 
+  private final boolean hasStableRowIds;
+
   public LanceRowLevelOperationBuilder(
       RowLevelOperation.Command command,
       StructType sparkSchema,
@@ -51,6 +53,30 @@ public class LanceRowLevelOperationBuilder implements RowLevelOperationBuilder {
       boolean managedVersioning,
       String fileFormatVersion,
       Map<String, String> tableProperties) {
+    this(
+        command,
+        sparkSchema,
+        readOptions,
+        initialStorageOptions,
+        namespaceImpl,
+        namespaceProperties,
+        managedVersioning,
+        fileFormatVersion,
+        tableProperties,
+        LanceSparkCatalogConfig.requestedStableRowIds(tableProperties).orElse(false));
+  }
+
+  public LanceRowLevelOperationBuilder(
+      RowLevelOperation.Command command,
+      StructType sparkSchema,
+      LanceSparkReadOptions readOptions,
+      Map<String, String> initialStorageOptions,
+      String namespaceImpl,
+      Map<String, String> namespaceProperties,
+      boolean managedVersioning,
+      String fileFormatVersion,
+      Map<String, String> tableProperties,
+      boolean hasStableRowIds) {
     this.command = command;
     this.sparkSchema = sparkSchema;
     this.readOptions = readOptions;
@@ -60,6 +86,7 @@ public class LanceRowLevelOperationBuilder implements RowLevelOperationBuilder {
     this.managedVersioning = managedVersioning;
     this.fileFormatVersion = fileFormatVersion;
     this.tableProperties = tableProperties;
+    this.hasStableRowIds = hasStableRowIds;
   }
 
   @Override
@@ -73,6 +100,7 @@ public class LanceRowLevelOperationBuilder implements RowLevelOperationBuilder {
         namespaceProperties,
         managedVersioning,
         fileFormatVersion,
-        tableProperties);
+        tableProperties,
+        hasStableRowIds);
   }
 }
