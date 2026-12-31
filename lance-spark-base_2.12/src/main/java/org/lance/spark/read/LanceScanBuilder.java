@@ -167,8 +167,7 @@ public class LanceScanBuilder
     }
     // _fragid is synthesized per fragment by the connector and does not exist in Lance, so
     // predicates on it must be evaluated by Spark (unless shadowed by a stored column).
-    if (Arrays.stream(this.fullSchema.fields())
-        .noneMatch(field -> field.name().equals(LanceConstant.FRAGMENT_ID))) {
+    if (Arrays.stream(this.fullSchema.fields()).noneMatch(Utils::isStoredFragmentIdColumn)) {
       this.residualFilterColumns.add(LanceConstant.FRAGMENT_ID);
     }
     this.schema = this.fullSchema;

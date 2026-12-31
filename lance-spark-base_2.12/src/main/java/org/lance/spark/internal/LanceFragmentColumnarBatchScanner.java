@@ -211,7 +211,8 @@ public class LanceFragmentColumnarBatchScanner implements AutoCloseable {
     StructField[] fields = schema.fields();
     for (StructField field : fields) {
       String fieldName = field.name();
-      if (fieldName.equals(LanceConstant.FRAGMENT_ID)) {
+      if (fieldName.equals(LanceConstant.FRAGMENT_ID)
+          && (Utils.isFragmentIdMetadataColumn(field) || !actualFields.containsKey(fieldName))) {
         ConstantColumnVector fragmentVector =
             new ConstantColumnVector(root.getRowCount(), DataTypes.IntegerType);
         fragmentVector.setInt(fragmentScanner.fragmentId());

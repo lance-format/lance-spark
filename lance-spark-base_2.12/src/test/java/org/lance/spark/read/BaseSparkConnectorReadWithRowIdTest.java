@@ -19,11 +19,16 @@ import org.lance.spark.TestUtils;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -162,5 +167,44 @@ public abstract class BaseSparkConnectorReadWithRowIdTest {
         data.select("x", "y").filter("_fragid = 1 AND y > 4"),
         Arrays.asList(Arrays.asList(3L, 6L)));
     assertEquals(0, data.select("x").filter("_fragid = 999").count());
+  }
+
+  @Test
+  public void storedFragmentIdColumnShadowsMetadataColumn(@TempDir Path tempDir) {
+    String storedUri = tempDir.resolve("stored_fragid.lance").toString();
+    StructType storedSchema =
+        new StructType().add("x", DataTypes.LongType).add("_fragid", DataTypes.IntegerType);
+    spark
+        .createDataFrame(
+            Arrays.asList(RowFactory.create(1L, 99), RowFactory.create(2L, 100)), storedSchema)
+        .coalesce(1)
+        .write()
+        .format(LanceDataSource.name)
+        .save(storedUri);
+
+    for (boolean arrowBatchReads : new boolean[] {false, true}) {
+      Dataset<Row> stored =
+          spark
+              .read()
+              .format(LanceDataSource.name)
+              .option(
+                  LanceSparkReadOptions.CONFIG_ARROW_BATCH_READS, Boolean.toString(arrowBatchReads))
+              .load(storedUri);
+
+      List<Row> all = stored.orderBy("x").collectAsList();
+      assertEquals(2, all.size());
+      assertEquals(99, all.get(0).getInt(1));
+      assertEquals(100, all.get(1).getInt(1));
+
+      List<Row> filtered = stored.filter("_fragid = 99").collectAsList();
+      assertEquals(1, filtered.size());
+      assertEquals(1L, filtered.get(0).getLong(0));
+      assertEquals(99, filtered.get(0).getInt(1));
+
+      List<Row> topN = stored.orderBy(stored.col("_fragid").desc()).limit(1).collectAsList();
+      assertEquals(1, topN.size());
+      assertEquals(2L, topN.get(0).getLong(0));
+      assertEquals(100, topN.get(0).getInt(1));
+    }
   }
 }

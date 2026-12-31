@@ -120,7 +120,8 @@ public final class ArrowBatchAdapter {
     for (int i = 0; i < fields.length; i++) {
       String name = fields[i].name();
       FieldVector vector;
-      if (name.equals(LanceConstant.FRAGMENT_ID)) {
+      if (name.equals(LanceConstant.FRAGMENT_ID)
+          && (Utils.isFragmentIdMetadataColumn(fields[i]) || !nativeVectors.containsKey(name))) {
         IntVector fragmentIds = new IntVector(fragmentIdField(), allocator);
         owned.add(fragmentIds);
         fragmentIds.allocateNew(rowCount);
@@ -201,7 +202,8 @@ public final class ArrowBatchAdapter {
    */
   private static Field batchField(StructField field, Field datasetField) {
     String name = field.name();
-    if (name.equals(LanceConstant.FRAGMENT_ID)) {
+    if (name.equals(LanceConstant.FRAGMENT_ID)
+        && (Utils.isFragmentIdMetadataColumn(field) || datasetField == null)) {
       return fragmentIdField();
     }
     if (isRowMetadataColumn(name)) {
