@@ -866,8 +866,8 @@ public abstract class SparkLanceNamespaceTestBase {
       versionAfterMigration = dataset.version();
     }
 
-    // Re-running with 'true' is an idempotent no-op.
-    catalog.alterTable(ident, TableChange.setProperty(key, "TRUE"));
+    // Re-running with padded 'true' is an idempotent no-op.
+    catalog.alterTable(ident, TableChange.setProperty(key, " TRUE "));
     try (var dataset = Utils.openDatasetBuilder(after.readOptions()).build()) {
       assertTrue(dataset.hasStableRowIds());
       assertEquals(versionAfterMigration, dataset.version());
@@ -1454,6 +1454,42 @@ public abstract class SparkLanceNamespaceTestBase {
         .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, " false ")
         .append();
     assertEquals(2L, spark.table(existingTable).count());
+
+    // 5. Invalid enable_stable_row_ids values are rejected on CREATE, CREATE OR REPLACE, REPLACE,
+    // and write options, and failed creation leaves no orphaned namespace declaration on retry.
+    for (String template :
+        new String[] {
+          "CREATE TABLE %s (id INT) USING lance TBLPROPERTIES ('enable_stable_row_ids' = '%s')",
+          "CREATE OR REPLACE TABLE %s USING lance TBLPROPERTIES ('enable_stable_row_ids' = '%s')"
+              + " AS SELECT 1 AS id"
+        }) {
+      String name = generateTableName("invalid_srid");
+      String fullName = catalogName + ".default." + name;
+      Identifier ident = Identifier.of(new String[] {"default"}, name);
+      IllegalArgumentException ex =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> spark.sql(String.format(template, fullName, "yes")));
+      assertTrue(ex.getMessage().contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+      assertFalse(catalog.tableExists(ident));
+      spark.sql(String.format(template, fullName, "true"));
+      assertTrue(((LanceDataset) catalog.loadTable(ident)).hasStableRowIds());
+    }
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            spark.sql(
+                "REPLACE TABLE "
+                    + existingTable
+                    + " USING lance TBLPROPERTIES ('enable_stable_row_ids' = 'yes')"
+                    + " AS SELECT 1 AS id"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            df.writeTo(existingTable)
+                .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "1")
+                .append());
   }
 
   @Test

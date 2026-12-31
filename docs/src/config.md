@@ -145,7 +145,7 @@ and namespace-specific options:
 | `spark.sql.catalog.{name}.parent`           | String | ✗        | Parent prefix for multi-level namespaces. See [Note on Namespace Levels](#note-on-namespace-levels).                             |
 | `spark.sql.catalog.{name}.parent_delimiter` | String | ✗        | Delimiter for parent prefix (default: `.`). See [Note on Namespace Levels](#note-on-namespace-levels).                           |
 | `spark.sql.catalog.{name}.executor_credential_refresh` | Boolean | ✗ | Reconstruct namespace clients on executors for scans and [OPTIMIZE](operations/ddl/optimize.md#execution-and-storage-credentials), subject to the namespace implementation's worker policy. Default: `true`. |
-| `spark.sql.catalog.{name}.enable_stable_row_ids` | Boolean | ✗ | Enable stable row IDs by default for newly created tables in this catalog. Overridable per table with `TBLPROPERTIES` or `.tableProperty(...)`; existing tables always inherit from the Lance manifest. Default: `false`. |
+| `spark.sql.catalog.{name}.enable_stable_row_ids` | Boolean | ✗ | Enable stable row IDs by default for newly created tables in this catalog. Overridable per table with `TBLPROPERTIES` or `.tableProperty(...)`; existing tables always inherit from the Lance manifest. Accepts `'true'` or `'false'` (case-insensitive, surrounding whitespace ignored); other values are rejected with `IllegalArgumentException`. Default: `false`. |
 
 ## Distributed Search
 

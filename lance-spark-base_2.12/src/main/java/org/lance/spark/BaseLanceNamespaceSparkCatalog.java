@@ -982,9 +982,11 @@ public abstract class BaseLanceNamespaceSparkCatalog
       Map.Entry<String, String> entry = it.next();
       if (LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(
           entry.getKey())) {
+        String existingTrimmed =
+            enableStableRowIdsValue == null ? null : enableStableRowIdsValue.trim();
+        String incomingTrimmed = entry.getValue() == null ? null : entry.getValue().trim();
         if (hasStableRowIdsChange
-            && !String.valueOf(enableStableRowIdsValue)
-                .equalsIgnoreCase(String.valueOf(entry.getValue()))) {
+            && !String.valueOf(existingTrimmed).equalsIgnoreCase(String.valueOf(incomingTrimmed))) {
           throw new IllegalArgumentException(
               "Conflicting values for "
                   + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
@@ -1003,7 +1005,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
     boolean needsStableRowIdMigration = false;
     if (hasStableRowIdsChange) {
       boolean enableStableRowIds =
-          parseStrictBoolean(
+          LanceSparkCatalogConfig.parseStrictBoolean(
               LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, enableStableRowIdsValue);
       if (!enableStableRowIds) {
         throw new UnsupportedOperationException(
@@ -1043,17 +1045,6 @@ public abstract class BaseLanceNamespaceSparkCatalog
       normalized = normalized.substring(TableCatalog.OPTION_PREFIX.length());
     }
     return normalized;
-  }
-
-  private static boolean parseStrictBoolean(String property, String value) {
-    if ("true".equalsIgnoreCase(value)) {
-      return true;
-    }
-    if ("false".equalsIgnoreCase(value)) {
-      return false;
-    }
-    throw new IllegalArgumentException(
-        "Invalid value for " + property + ": '" + value + "'. Expected 'true' or 'false'.");
   }
 
   /** Allow future column properties for ADD COLUMNS, but reject changes to existing columns. */
@@ -1290,6 +1281,11 @@ public abstract class BaseLanceNamespaceSparkCatalog
     CreateTableSpec spec = resolveCreateSpec(schema, properties);
     StructType processedSchema = spec.schema();
     String fileFormatVersion = spec.fileFormatVersion();
+    // Validate table properties (including enable_stable_row_ids) before declaring the table in
+    // the namespace so a rejected CREATE leaves no orphaned declaration behind.
+    Map<String, String> userProperties = copyUserTableProperties(properties);
+    boolean enableStableRowIds = catalogConfig.isEnableStableRowIds(userProperties);
+    Map<String, String> configProperties = withoutEnableStableRowIds(userProperties);
 
     DeclareTableRequest declareRequest = new DeclareTableRequest();
     tableIdList.forEach(declareRequest::addIdItem);
@@ -1310,9 +1306,6 @@ public abstract class BaseLanceNamespaceSparkCatalog
             Optional.of(tableIdList),
             name);
 
-    Map<String, String> userProperties = copyUserTableProperties(properties);
-    boolean enableStableRowIds = catalogConfig.isEnableStableRowIds(userProperties);
-    Map<String, String> configProperties = withoutEnableStableRowIds(userProperties);
     Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
     Map<String, String> merged =
         LanceRuntime.mergeStorageOptions(catalogConfig.getStorageOptions(), initialStorageOptions);
@@ -1497,16 +1490,21 @@ public abstract class BaseLanceNamespaceSparkCatalog
     Identifier actualIdent = transformIdentifierForApi(ident);
     List<String> tableIdList = buildTableId(actualIdent);
 
+    Map<String, String> userProperties = copyUserTableProperties(properties);
     boolean exists = tableExists(ident);
     String location;
     Map<String, String> initialStorageOptions;
     boolean managedVersioning;
     CreateTableSpec createSpec = null;
     ClusteringDefinition clusteringDefinition = null;
+    boolean newTableEnableStableRowIds = false;
 
     if (!exists) {
       clusteringDefinition = defineClustering(schema, partitions, properties, null);
       createSpec = resolveCreateSpec(schema, properties);
+      // Validate enable_stable_row_ids before declaring the table so a rejected CREATE OR REPLACE
+      // leaves no orphaned namespace declaration behind.
+      newTableEnableStableRowIds = catalogConfig.isEnableStableRowIds(userProperties);
       DeclareTableRequest declareRequest = new DeclareTableRequest();
       tableIdList.forEach(declareRequest::addIdItem);
       if (userLocation != null && !userLocation.trim().isEmpty()) {
@@ -1536,7 +1534,6 @@ public abstract class BaseLanceNamespaceSparkCatalog
 
     Map<String, String> merged =
         LanceRuntime.mergeStorageOptions(catalogConfig.getStorageOptions(), initialStorageOptions);
-    Map<String, String> userProperties = copyUserTableProperties(properties);
     Map<String, String> configProperties = withoutEnableStableRowIds(userProperties);
     Map<String, String> tableProperties = new HashMap<>();
     boolean enableStableRowIds;
@@ -1561,7 +1558,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
       stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
     } else {
       spec = createSpec;
-      enableStableRowIds = catalogConfig.isEnableStableRowIds(userProperties);
+      enableStableRowIds = newTableEnableStableRowIds;
       Schema arrowSchema = LanceArrowUtils.toArrowSchema(spec.schema(), "UTC", true);
       final StagedCommitOptions commitOptions =
           StagedCommitOptions.of(
@@ -1854,22 +1851,23 @@ public abstract class BaseLanceNamespaceSparkCatalog
    */
   private static boolean resolveReplaceStableRowIds(
       Map<String, String> normalizedProperties, Dataset existingDataset) {
-    boolean existing = existingDataset.hasStableRowIds();
-    LanceSparkCatalogConfig.requestedStableRowIds(normalizedProperties)
-        .ifPresent(
-            requested -> {
-              if (requested != existing) {
-                existingDataset.close();
-                LanceSparkCatalogConfig.validateStableRowIdsMatch(
-                    existing,
-                    requested,
-                    "when replacing an existing table",
-                    "Omit "
-                        + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
-                        + " or match the existing table's setting.");
-              }
-            });
-    return existing;
+    try {
+      boolean existing = existingDataset.hasStableRowIds();
+      LanceSparkCatalogConfig.requestedStableRowIds(normalizedProperties)
+          .ifPresent(
+              requested ->
+                  LanceSparkCatalogConfig.validateStableRowIdsMatch(
+                      existing,
+                      requested,
+                      "when replacing an existing table",
+                      "Omit "
+                          + LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS
+                          + " or match the existing table's setting."));
+      return existing;
+    } catch (RuntimeException e) {
+      existingDataset.close();
+      throw e;
+    }
   }
 
   private static Map<String, String> withoutEnableStableRowIds(Map<String, String> properties) {
