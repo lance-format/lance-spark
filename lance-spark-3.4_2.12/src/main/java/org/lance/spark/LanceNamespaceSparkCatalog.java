@@ -64,7 +64,8 @@ public class LanceNamespaceSparkCatalog extends BaseLanceNamespaceSparkCatalog {
         TableChange.SetProperty setProp = (TableChange.SetProperty) change;
         if (LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS.equalsIgnoreCase(
                 stripOptionPrefix(setProp.property()))
-            && "true".equalsIgnoreCase(setProp.value())) {
+            && setProp.value() != null
+            && "true".equalsIgnoreCase(setProp.value().trim())) {
           logger.warn(CDF_UNSUPPORTED_WARNING);
           break;
         }

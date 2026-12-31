@@ -866,8 +866,8 @@ public abstract class SparkLanceNamespaceTestBase {
       versionAfterMigration = dataset.version();
     }
 
-    // Re-running with 'true' is an idempotent no-op.
-    catalog.alterTable(ident, TableChange.setProperty(key, "TRUE"));
+    // Re-running with padded 'true' is an idempotent no-op.
+    catalog.alterTable(ident, TableChange.setProperty(key, " TRUE "));
     try (var dataset = Utils.openDatasetBuilder(after.readOptions()).build()) {
       assertTrue(dataset.hasStableRowIds());
       assertEquals(versionAfterMigration, dataset.version());
@@ -1454,6 +1454,48 @@ public abstract class SparkLanceNamespaceTestBase {
         .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, " false ")
         .append();
     assertEquals(2L, spark.table(existingTable).count());
+
+    // 5. Invalid enable_stable_row_ids values are rejected on CREATE, REPLACE, and write options
+    // rather than silently treated as false.
+    String invalidCreateTable = catalogName + ".default." + generateTableName("invalid_srid");
+    IllegalArgumentException invalidCreate =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                spark.sql(
+                    "CREATE TABLE "
+                        + invalidCreateTable
+                        + " (id INT) USING lance TBLPROPERTIES ('enable_stable_row_ids' = 'yes')"));
+    assertTrue(
+        invalidCreate
+            .getMessage()
+            .contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+
+    IllegalArgumentException invalidReplace =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                spark.sql(
+                    "REPLACE TABLE "
+                        + existingTable
+                        + " USING lance TBLPROPERTIES ('enable_stable_row_ids' = 'yes')"
+                        + " AS SELECT 1 AS id"));
+    assertTrue(
+        invalidReplace
+            .getMessage()
+            .contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+
+    IllegalArgumentException invalidWriteOpt =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                df.writeTo(existingTable)
+                    .option(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS, "1")
+                    .append());
+    assertTrue(
+        invalidWriteOpt
+            .getMessage()
+            .contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
   }
 
   @Test

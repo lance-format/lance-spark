@@ -82,8 +82,9 @@ public class LanceSparkCatalogConfig {
     this.tableOptions = Collections.unmodifiableMap(new HashMap<>(builder.tableOptions));
     this.indexCacheBackend = builder.indexCacheBackend;
     this.metadataCacheBackend = builder.metadataCacheBackend;
+    Optional<Boolean> configuredStableRowIds = requestedStableRowIds(this.tableOptions);
     this.defaultEnableStableRowIds = defaultEnableStableRowIds();
-    if (this.defaultEnableStableRowIds && !requestedStableRowIds(this.tableOptions).isPresent()) {
+    if (this.defaultEnableStableRowIds && !configuredStableRowIds.isPresent()) {
       LOG.warn(
           "System property {} is enabled; newly created tables default to"
               + " enable_stable_row_ids=true unless explicitly overridden.",
@@ -192,11 +193,37 @@ public class LanceSparkCatalogConfig {
   }
 
   /**
+   * Parses a boolean property value strictly, accepting only {@code "true"} or {@code "false"}
+   * (case-insensitively, ignoring surrounding whitespace).
+   *
+   * @param property property name for error reporting
+   * @param value raw property value
+   * @return the parsed boolean value
+   * @throws IllegalArgumentException if {@code value} is null or not {@code "true"}/{@code "false"}
+   */
+  public static boolean parseStrictBoolean(String property, String value) {
+    if (value != null) {
+      String trimmed = value.trim();
+      if ("true".equalsIgnoreCase(trimmed)) {
+        return true;
+      }
+      if ("false".equalsIgnoreCase(trimmed)) {
+        return false;
+      }
+    }
+    throw new IllegalArgumentException(
+        "Invalid value for " + property + ": '" + value + "'. Expected 'true' or 'false'.");
+  }
+
+  /**
    * Extracts an explicit {@code enable_stable_row_ids} value from a property or option map,
-   * matching the key case-insensitively and trimming surrounding whitespace.
+   * matching the key case-insensitively and validating the trimmed value strictly as {@code "true"}
+   * or {@code "false"}.
    *
    * @param properties property or option map
    * @return the parsed boolean value, or empty if the property is absent or null
+   * @throws IllegalArgumentException if the property is present with a value other than {@code
+   *     "true"} or {@code "false"}
    */
   public static Optional<Boolean> requestedStableRowIds(Map<String, String> properties) {
     if (properties == null || properties.isEmpty()) {
@@ -215,7 +242,7 @@ public class LanceSparkCatalogConfig {
     if (value == null) {
       return Optional.empty();
     }
-    return Optional.of("true".equalsIgnoreCase(value.trim()));
+    return Optional.of(parseStrictBoolean(TABLE_OPT_ENABLE_STABLE_ROW_IDS, value));
   }
 
   /**
