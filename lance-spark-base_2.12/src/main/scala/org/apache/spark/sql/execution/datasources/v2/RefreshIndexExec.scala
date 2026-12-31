@@ -23,8 +23,6 @@ import org.lance.index.IndexType
 import org.lance.spark.{LanceDataset, LanceSparkReadOptions}
 import org.lance.spark.utils.{FieldPathUtils, Utils}
 
-import java.util.Collections
-
 import scala.collection.JavaConverters._
 
 /**
@@ -45,24 +43,38 @@ case class RefreshIndexExec(
     val lanceDataset = LanceDataset.requireWritable(catalog.loadTable(ident), "RefreshIndex")
     val readOptions = lanceDataset.readOptions()
 
-    val numSegments = validateArgs()
+    val (nsImpl, nsProps, tableId, initialStorageOpts) =
+      IndexUtils.extractNamespaceInfo(catalog, lanceDataset, readOptions)
 
     val plan = {
-      val ds = Utils.openDatasetBuilder(readOptions).build()
+      val ds = Utils.openDatasetBuilder(readOptions)
+        .initialStorageOptions(initialStorageOpts.map(_.asJava).orNull)
+        .build()
       try {
-        planRefresh(ds, readOptions)
+        val refresh = planRefresh(ds, readOptions)
+        if (refresh.unindexedFragments.isEmpty) {
+          logInfo(
+            s"Index '${refresh.resolvedName}' already covers every fragment; nothing to refresh")
+          return Seq(noOpResult(refresh.resolvedName))
+        }
+        if (VectorIndexRefresh.supports(refresh.indexType)) {
+          val (fragments, segments) = VectorIndexRefresh.run(
+            session.sparkContext,
+            ds,
+            refresh,
+            nsImpl,
+            nsProps,
+            initialStorageOpts)
+          return Seq(new GenericInternalRow(Array[Any](
+            fragments,
+            segments,
+            UTF8String.fromString(refresh.resolvedName))))
+        }
+        refresh
       } finally {
         ds.close()
       }
     }
-
-    if (plan.unindexedFragments.isEmpty) {
-      logInfo(s"Index '${plan.resolvedName}' already covers every fragment; nothing to refresh")
-      return Seq(noOpResult(plan.resolvedName))
-    }
-
-    val (nsImpl, nsProps, tableId, initialStorageOpts) =
-      IndexUtils.extractNamespaceInfo(catalog, lanceDataset, readOptions)
 
     val segments = new ScalarSegmentIndexJob(
       session.sparkContext,
@@ -72,7 +84,7 @@ case class RefreshIndexExec(
       IndexUtils.toJson(args),
       plan.buildReadOptions,
       plan.unindexedFragments,
-      numSegments,
+      plan.numSegments,
       nsImpl,
       nsProps,
       tableId,
@@ -116,7 +128,7 @@ case class RefreshIndexExec(
   private def noOpResult(resolvedName: String): InternalRow =
     new GenericInternalRow(Array[Any](0L, 0L, UTF8String.fromString(resolvedName)))
 
-  private def validateArgs(): Option[Int] = {
+  private def validateScalarArgs(): Option[Int] = {
     args.find(_.name == "train").foreach { _ =>
       throw new IllegalArgumentException(
         "train is not supported for REFRESH INDEX: refreshing an index exists to populate it. " +
@@ -153,12 +165,21 @@ case class RefreshIndexExec(
     val segments = matched.head._2
 
     val indexType = segments.head.indexType()
-    val method = Option(indexType).flatMap(IndexUtils.methodForIndexType).getOrElse {
+    val isVector = VectorIndexRefresh.supports(indexType)
+    val method = if (isVector) {
+      require(
+        args.isEmpty,
+        "REFRESH INDEX for a vector index reuses its trained model and sizes segments " +
+          "automatically. Omit the WITH clause.")
+      indexType.name()
+    } else IndexUtils.methodForIndexType(indexType).getOrElse {
       val described = Option(indexType).map(_.name()).getOrElse("unknown")
       throw new UnsupportedOperationException(
         s"Spark SQL cannot build index type $described, so '$indexName' cannot be refreshed here. " +
           "Maintain it through the Lance SDK, which is also where it was created.")
     }
+
+    val numSegments = if (isVector) None else validateScalarArgs()
 
     val fieldIds = segments.head.fields()
     if (fieldIds == null || fieldIds.isEmpty) {
@@ -181,25 +202,30 @@ case class RefreshIndexExec(
     }
 
     if (segments.exists(!_.fragments().isPresent)) {
+      val rebuild = if (isVector) "the Lance SDK" else "ALTER TABLE ... CREATE INDEX"
       throw new UnsupportedOperationException(
         s"Index '$indexName' has segments that predate fragment coverage tracking, so its " +
-          "coverage cannot be determined. Rebuild it with ALTER TABLE ... CREATE INDEX.")
+          s"coverage cannot be determined. Rebuild it with $rebuild.")
     }
 
-    val covered = segments
-      .flatMap(_.fragments().orElse(Collections.emptyList[Integer]()).asScala)
-      .map(_.intValue)
-      .toSet
+    val covered = IndexUtils.declaredCoverage(segments)
+    val fragments = IndexUtils.fragmentWorkloads(ds)
+    val unindexed = fragments.filterNot(fragment => covered.contains(fragment.fragmentId.intValue))
 
-    val unindexed = IndexUtils
-      .fragmentWorkloads(ds)
-      .filterNot(fragment => covered.contains(fragment.fragmentId.intValue))
+    // Lance can train a definition or rebuild an entirely dormant vector index during planning,
+    // even with retrain=false. REFRESH must only append to a live, trained model.
+    if (isVector && unindexed.nonEmpty && unindexed.size == fragments.size) {
+      throw new UnsupportedOperationException(
+        s"Vector index '$indexName' has no live indexed fragments. " +
+          "Train or rebuild it with the Lance SDK before running REFRESH INDEX.")
+    }
 
     RefreshPlan(
       segments.head.name(),
       indexType,
       method,
       column,
+      numSegments,
       unindexed,
       IndexUtils.pinVersion(readOptions, ds))
   }
@@ -210,5 +236,6 @@ final private[v2] case class RefreshPlan(
     indexType: IndexType,
     method: String,
     column: String,
+    numSegments: Option[Int],
     unindexedFragments: List[FragmentWorkload],
     buildReadOptions: LanceSparkReadOptions)

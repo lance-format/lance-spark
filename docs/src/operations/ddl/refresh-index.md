@@ -11,8 +11,9 @@ Appending to a table creates new fragments, and an existing index does not cover
 maintained. `REFRESH INDEX` builds index data only for those uncovered fragments and adds it to the
 index, so cost scales with the newly appended data rather than with the table.
 
-This is the incremental counterpart to re-running [CREATE INDEX](./create-index.md), which rebuilds
-every fragment. Both run distributed across Spark executors.
+For scalar indexes, this is the incremental counterpart to re-running
+[CREATE INDEX](./create-index.md), which rebuilds every fragment. Spark can also refresh an
+existing IVF vector index created with the Lance SDK. Both paths run across Spark executors.
 
 [OPTIMIZE INDEX](./optimize-index.md) fills the same missing coverage but runs on the Spark driver
 rather than distributing the build, and can also merge existing segments. Use `REFRESH INDEX` to
@@ -27,6 +28,8 @@ segments after either command.
     ```
 
 ## Options
+
+The following options apply to scalar indexes. For a vector index, omit the `WITH` clause.
 
 | Option         | Type    | Description                                                                                                                                                                                                                        |
 |----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -48,6 +51,29 @@ are accepted as well, and are applied to the segments this command builds. See
 
     ALTER TABLE lance.db.users REFRESH INDEX user_id_idx;
     ```
+
+### Refresh an existing vector index
+
+Suppose the Lance SDK created an IVF index named `embedding_idx` on a table with four-dimensional
+vectors. After an append, refresh it by name.
+
+=== "SQL"
+    ```sql
+    INSERT INTO lance.db.items VALUES (100, array(1F, 2F, 3F, 4F));
+    ALTER TABLE lance.db.items REFRESH INDEX embedding_idx;
+    ```
+
+Lance reuses the trained model. Spark uses the uncovered row count and default parallelism to
+choose a target segment size. Each task builds a segment from whole fragments. If the average
+row budget would require more tasks than the default parallelism, Spark raises the budget to
+stay within that target. For example, three equal fragments at parallelism two produce two segments.
+The driver publishes all results in one transaction.
+If a build fails, the existing index remains visible and you can retry the refresh.
+
+The index must already cover at least one live fragment for Spark to append to it. If it was
+created without training or all indexed fragments have been removed, use the Lance SDK to train
+or rebuild the index first. Legacy v1 vector indexes and tables with tagged fragment reuse history
+cannot use the split build. For those cases, try [OPTIMIZE INDEX](./optimize-index.md) on the driver.
 
 ### Refresh after compacting
 
@@ -72,7 +98,7 @@ for which methods keep coverage after a rewrite.
     ALTER TABLE lance.db.users REFRESH INDEX user_id_idx WITH (num_segments = 8);
     ```
 
-### Populate a deferred index
+### Populate a deferred scalar index
 
 An index created with `train = false` covers no fragments, so refreshing it builds it over the whole
 table through the normal distributed path:
@@ -108,19 +134,17 @@ A `num_unindexed_fragments` above zero means a refresh has work to do.
 
 A refresh with nothing to do returns zeros and commits no new table version.
 
-`fragments_indexed` counts the fragments actually covered, not the fragments planned: if a concurrent
-operation retires one while the build runs, it is excluded and a warning names it.
+`fragments_indexed` counts the live fragments covered by the new segments at commit time.
 
 ## How It Works
 
-1.  **Planning**: the driver resolves the named index, subtracts its fragment coverage from the
-    table's fragments, and splits the remainder into batches, each a contiguous run of fragments
-    sized to balance row counts. Contiguity keeps [OPTIMIZE](./optimize.md) able to group the
-    fragments a segment covers.
-2.  **Distributed Build**: each batch becomes a Spark task that builds one uncommitted index
+1.  **Planning** — The driver resolves the named index and finds uncovered fragments. For scalar
+    indexes it groups contiguous fragments to balance row counts. For vector indexes Lance groups
+    whole fragments using the target segment size.
+2.  **Distributed Build** — Each batch becomes a Spark task that builds one uncommitted index
     segment. Uncommitted segments are invisible to readers, so a failed build cannot affect query
     results.
-3.  **Transactional Commit**: the driver commits the new segments as part of the same logical index.
+3.  **Transactional Commit** — The driver commits the new segments as part of the same logical index.
     Segments covering already-indexed fragments are retained, so existing coverage is preserved and
     the change is atomic.
 
@@ -129,10 +153,9 @@ fragment set the driver planned over.
 
 ## Index Method Options
 
-`REFRESH INDEX` builds its segments from the options in its own `WITH` clause; options you leave out
-fall back to the index type's defaults rather than to whatever the index was built with. Lance
-records a built index's parameters inside the index itself, not as table metadata a command can read
-back, so pass the same options to the refresh that you passed to `CREATE INDEX`:
+For scalar indexes, `REFRESH INDEX` builds its segments from the options in its own `WITH` clause.
+Omitted options use the index type's defaults. Pass the same options to the refresh that you
+passed to `CREATE INDEX`.
 
 === "SQL"
     ```sql
@@ -158,15 +181,15 @@ rebuild is the fix there.
 
 - **Index Methods**: supported for the same methods as
   [CREATE INDEX](./create-index.md#index-methods): `zonemap`, `btree`, `bitmap`, `label_list`,
-  `ngram`, `bloomfilter`, `rtree`, and `fts` (or `inverted`). A vector index cannot be created from
-  Spark SQL either, so refreshing one is rejected and pointed at the Lance SDK rather than at
-  `CREATE INDEX`, which could not build it.
-- `REFRESH INDEX` rejects `train`, `build_mode`, and `rows_per_range`. Use `num_segments` to
-  control how many segments to build for the uncovered fragments.
-- **Method Options Are Not Inherited**: see [Index Method Options](#index-method-options).
+  `ngram`, `bloomfilter`, `rtree`, and `fts` (or `inverted`). Existing IVF vector indexes also
+  support refresh when Lance can split the build. Use the Lance SDK for initial vector index
+  creation and retraining.
+- `REFRESH INDEX` rejects `train`, `build_mode`, and `rows_per_range`. For scalar indexes, use
+  `num_segments` to control how many segments to build for the uncovered fragments.
+- See [Index Method Options](#index-method-options) for scalar index configuration.
 - **Indexes Created Before Coverage Tracking**: a segment that predates fragment coverage tracking
   has no fragment bitmap, so its coverage cannot be determined. `REFRESH INDEX` rejects such an
-  index rather than silently rebuilding the whole table; rebuild it with `CREATE INDEX`.
+  index. Rebuild a scalar index with `CREATE INDEX` or a vector index with the Lance SDK.
 - **Multi-Field Indexes**: an index keyed on more than one field, or carrying columns beyond its key,
   is rejected — a refreshed segment would declare only the key. Rebuilding it with `CREATE INDEX`
   replaces it with an index on one column that carries no other columns.
@@ -184,8 +207,11 @@ rebuild is the fix there.
 - **Stale `zonemap` Coverage**: a partially covered `zonemap` index falls back to scanning uncovered
   fragments in full, so query results stay complete but filtered queries do more I/O than a fully
   covered index. Refresh after appending or compacting to restore selective reads.
-- **Concurrent Retirement**: if a concurrent operation retires a fragment while a refresh is
-  building it, that fragment is left out of the commit and named in a warning, and
+- **Concurrent vector maintenance** — Lance checks for conflicts against the version used for
+  planning. If a concurrent change causes the commit to fail, check the index and retry the
+  refresh if needed.
+- **Concurrent retirement during scalar refresh** — If another operation retires a fragment during
+  the build, that fragment is left out of the commit and named in a warning, and
   `fragments_indexed` counts only what was covered. Re-run the refresh to pick up whatever replaced
   it. A refresh whose fragments were *all* retired commits nothing and fails instead.
 - **Concurrent `REFRESH INDEX`**: do not run two refreshes of the same index concurrently. The second

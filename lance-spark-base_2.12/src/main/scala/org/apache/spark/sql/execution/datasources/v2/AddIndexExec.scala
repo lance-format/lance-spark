@@ -711,19 +711,52 @@ object IndexUtils extends Logging {
     }
 
     val ordered = fragments.sortBy(_.fragmentId.intValue)
-    // Prefix sums drive the search. addExact rejects a workload that cannot be summed rather than
-    // balancing against a wrapped total.
-    val rowsUpTo = new Array[Long](fragmentCount + 1)
-    ordered.iterator.zipWithIndex.foreach { case (fragment, index) =>
-      rowsUpTo(index + 1) = Math.addExact(rowsUpTo(index), fragment.numRows)
-    }
-
+    val rowsUpTo = cumulativeRows(ordered)
     var offset = 0
     balancedRunLengths(rowsUpTo, segmentCount).map { length =>
       val batch = ordered.slice(offset, offset + length).map(_.fragmentId)
       offset += length
       batch
     }
+  }
+
+  /**
+   * Lance packs whole fragments in unsigned id order. Rounding the average row count up
+   * can still produce too many segments, e.g. three equal fragments on two cores. Increase
+   * the budget only when needed to avoid another wave of builds and extra index segments.
+   */
+  private[v2] def vectorSegmentRowLimit(
+      fragments: List[FragmentWorkload],
+      defaultParallelism: Int): Long = {
+    val parallelism = math.max(1, math.min(fragments.size, defaultParallelism))
+    val ordered = fragments.sortBy(f => Integer.toUnsignedLong(f.fragmentId))
+    val rowsUpTo = cumulativeRows(ordered)
+    val target = 1L + (math.max(1L, rowsUpTo.last) - 1L) / parallelism
+    // Native packing allows a fragment larger than the budget to stand alone.
+    if (runsWithin(rowsUpTo, target) <= parallelism) target
+    else minRunBudget(rowsUpTo, parallelism, target)
+  }
+
+  private def cumulativeRows(ordered: List[FragmentWorkload]): Array[Long] = {
+    // Reject a workload that cannot be summed rather than balancing against a wrapped total.
+    val rowsUpTo = new Array[Long](ordered.size + 1)
+    ordered.iterator.zipWithIndex.foreach { case (fragment, index) =>
+      rowsUpTo(index + 1) = Math.addExact(rowsUpTo(index), fragment.numRows)
+    }
+    rowsUpTo
+  }
+
+  private def minRunBudget(
+      rowsUpTo: Array[Long],
+      segmentCount: Int,
+      minimum: Long): Long = {
+    var low = minimum
+    var high = rowsUpTo.last
+    while (low < high) {
+      val budget = low + (high - low) / 2
+      if (runsWithin(rowsUpTo, budget) <= segmentCount) high = budget else low = budget + 1
+    }
+    low
   }
 
   /**
@@ -743,12 +776,7 @@ object IndexUtils extends Logging {
       index += 1
     }
 
-    var low = widestFragment
-    var high = rowsUpTo(fragmentCount)
-    while (low < high) {
-      val budget = low + (high - low) / 2
-      if (runsWithin(rowsUpTo, budget) <= segmentCount) high = budget else low = budget + 1
-    }
+    val budget = minRunBudget(rowsUpTo, segmentCount, widestFragment)
 
     // runLengthAt(start) is the length of the run beginning at `start`, and 0 elsewhere.
     val runLengthAt = new Array[Int](fragmentCount)
@@ -756,7 +784,7 @@ object IndexUtils extends Logging {
     var start = 0
     while (start < fragmentCount) {
       var length = 1
-      while (start + length < fragmentCount && rowsOf(start, length + 1) <= low) {
+      while (start + length < fragmentCount && rowsOf(start, length + 1) <= budget) {
         length += 1
       }
       runLengthAt(start) = length
@@ -806,8 +834,8 @@ object IndexUtils extends Logging {
   /**
    * Fewest contiguous runs that keep every run's row count within `budget`.
    *
-   * A fragment wider than `budget` still forms a run of its own, so callers must not search below
-   * the widest fragment or the count would understate what the budget can actually hold.
+   * A fragment wider than `budget` forms a run of its own. To minimize the heaviest run,
+   * set the lower bound to the widest fragment, as in `balancedRunLengths`.
    */
   private def runsWithin(rowsUpTo: Array[Long], budget: Long): Int = {
     val fragmentCount = rowsUpTo.length - 1
