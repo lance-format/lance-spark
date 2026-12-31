@@ -109,6 +109,7 @@ public class LancePositionDeltaDataset extends LanceDataset implements SupportsR
         getNamespaceProperties(),
         getManagedVersioning(),
         getFileFormatVersion(),
-        configProperties());
+        configProperties(),
+        hasStableRowIds());
   }
 }

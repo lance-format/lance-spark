@@ -56,6 +56,8 @@ public class LancePositionDeltaOperation
 
   private final Map<String, String> tableProperties;
 
+  private final boolean hasStableRowIds;
+
   private final Map<String, BlobSourceContext> blobSourceContexts;
 
   public LancePositionDeltaOperation(
@@ -78,6 +80,31 @@ public class LancePositionDeltaOperation
         managedVersioning,
         fileFormatVersion,
         tableProperties,
+        LanceSparkCatalogConfig.requestedStableRowIds(tableProperties).orElse(false));
+  }
+
+  public LancePositionDeltaOperation(
+      Command command,
+      StructType sparkSchema,
+      LanceSparkReadOptions readOptions,
+      Map<String, String> initialStorageOptions,
+      String namespaceImpl,
+      Map<String, String> namespaceProperties,
+      boolean managedVersioning,
+      String fileFormatVersion,
+      Map<String, String> tableProperties,
+      boolean hasStableRowIds) {
+    this(
+        command,
+        sparkSchema,
+        readOptions,
+        initialStorageOptions,
+        namespaceImpl,
+        namespaceProperties,
+        managedVersioning,
+        fileFormatVersion,
+        tableProperties,
+        hasStableRowIds,
         Collections.emptyMap(),
         Collections.emptyMap());
   }
@@ -92,6 +119,7 @@ public class LancePositionDeltaOperation
       boolean managedVersioning,
       String fileFormatVersion,
       Map<String, String> tableProperties,
+      boolean hasStableRowIds,
       Map<String, BlobSourceContext> blobSourceContexts,
       Map<String, String> transactionProperties) {
     this.command = command;
@@ -103,6 +131,7 @@ public class LancePositionDeltaOperation
     this.managedVersioning = managedVersioning;
     this.fileFormatVersion = fileFormatVersion;
     this.tableProperties = tableProperties;
+    this.hasStableRowIds = hasStableRowIds;
     this.blobSourceContexts = blobSourceContexts;
     this.transactionProperties = TransactionProperties.snapshot(transactionProperties);
   }
@@ -119,6 +148,7 @@ public class LancePositionDeltaOperation
         managedVersioning,
         fileFormatVersion,
         tableProperties,
+        hasStableRowIds,
         contexts,
         transactionProperties);
   }
@@ -136,6 +166,7 @@ public class LancePositionDeltaOperation
         managedVersioning,
         fileFormatVersion,
         tableProperties,
+        hasStableRowIds,
         blobSourceContexts,
         properties);
   }
@@ -231,6 +262,15 @@ public class LancePositionDeltaOperation
   @Override
   public NamedReference[] requiredMetadataAttributes() {
     NamedReference segmentId = Expressions.column(LanceConstant.FRAGMENT_ID);
+    // Request CDF version columns on stable-row-ID tables so row-level commands (UPDATE, MERGE,
+    // DELETE) referencing them can resolve them prior to SPARK-60673.
+    if (hasStableRowIds) {
+      return new NamedReference[] {
+        segmentId,
+        Expressions.column(LanceConstant.ROW_CREATED_AT_VERSION),
+        Expressions.column(LanceConstant.ROW_LAST_UPDATED_AT_VERSION)
+      };
+    }
     return new NamedReference[] {segmentId};
   }
 
