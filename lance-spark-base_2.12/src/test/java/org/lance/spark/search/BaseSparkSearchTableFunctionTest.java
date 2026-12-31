@@ -67,9 +67,11 @@ public abstract class BaseSparkSearchTableFunctionTest {
     }
   }
 
-  @Test
-  public void testVectorSearchTableFunction() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testVectorSearchTableFunction(boolean distributed) {
     String fullName = createVectorTable();
+    spark.conf().set("spark.sql.lance.search.distributed.enabled", distributed);
 
     Dataset<Row> result =
         spark.sql(
@@ -83,6 +85,14 @@ public abstract class BaseSparkSearchTableFunctionTest {
     assertEquals(1, rows.get(1).getInt(0));
     assertEquals(0.0f, rows.get(0).getFloat(1), 0.001f);
     assertTrue(rows.get(1).getFloat(1) > rows.get(0).getFloat(1));
+
+    result.createOrReplaceTempView("vector_search_results");
+    assertEquals(
+        rows,
+        spark
+            .sql(
+                "SELECT id, _distance AS distance FROM vector_search_results ORDER BY distance, id")
+            .collectAsList());
   }
 
   @Test
@@ -176,6 +186,13 @@ public abstract class BaseSparkSearchTableFunctionTest {
     assertTrue(rows.get(1).getFloat(2) > rows.get(0).getFloat(2));
     assertTrue(rows.get(2).isNullAt(3));
     assertTrue(rows.get(2).getFloat(2) > rows.get(0).getFloat(2));
+
+    result.createOrReplaceTempView("hybrid_search_results");
+    assertEquals(
+        rows,
+        spark
+            .sql("SELECT * FROM hybrid_search_results ORDER BY _relevance_score DESC, id")
+            .collectAsList());
 
     Dataset<Row> defaultResult =
         spark.sql(

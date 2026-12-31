@@ -87,6 +87,9 @@ The result includes the requested table columns plus nullable `_distance` and `_
 
 Spark plans `HYBRID_SEARCH` as a DataSource V2 batch read with one input partition. The partition reader issues one vector `queryTable` request and one full-text `queryTable` request through the Lance namespace API, merges the two result sets in Spark with reciprocal rank fusion, and returns the final rows. With a REST namespace the two side searches can be handled by the REST server, while the final fusion currently happens in the Spark task.
 
+See [Caching search results](vector-search.md#caching-search-results) for how to
+refresh a cached search view or DataFrame.
+
 ## Validation
 
 The Docker integration suite covers `HYBRID_SEARCH` against the directory namespace and a REST namespace backed by a directory namespace. The `Spark Search Docker` GitHub Actions workflow runs both backends for pull requests.

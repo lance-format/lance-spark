@@ -18,7 +18,7 @@ import org.apache.spark.sql.catalyst.{CatalystCompat, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedStar}
 import org.apache.spark.sql.catalyst.expressions.{Ascending, CreateArray, Descending, Expression, Literal, NamedExpression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, GlobalLimit, Limit, LocalLimit, LogicalPlan, Offset, Project}
-import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog}
+import org.apache.spark.sql.connector.catalog.{Identifier, Table, TableCatalog}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{DataTypes, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -96,7 +96,7 @@ object LanceSearchTableFunctions {
       .fastSearch(optionalBoolean(parsed, "fast_search").orNull)
       .prefilter(optionalBoolean(parsed, "prefilter").orNull)
 
-    relation("VECTOR_SEARCH", schema, builder.build(), resolved)
+    relation("VECTOR_SEARCH", schema, builder.build())
   }
 
   def search(args: Seq[Expression]): LogicalPlan = {
@@ -262,31 +262,25 @@ object LanceSearchTableFunctions {
 
     val hybridQuery =
       new LanceHybridSearchQuery(vectorQuery, ftsQuery, vectorSchema, ftsSchema, k, offset, rrfK)
-    hybridRelation("HYBRID_SEARCH", schema, hybridQuery, resolved)
+    searchResultRelation(new LanceHybridSearchTable("HYBRID_SEARCH", schema, hybridQuery))
   }
 
   private def relation(
       functionName: String,
       schema: StructType,
-      query: LanceSearchQuery,
-      resolved: ResolvedLanceTable): LogicalPlan =
+      query: LanceSearchQuery): LogicalPlan =
     if (shouldUseDistributed(query)) {
-      distributedRelation(functionName, schema, query, resolved)
+      distributedRelation(functionName, schema, query)
     } else {
-      searchRelation(functionName, schema, query, resolved)
+      // The namespace returns globally ranked results in one partition.
+      searchResultRelation(new LanceSearchTable(functionName, schema, query))
     }
 
-  /** Search served by the namespace itself: one partition, results already globally ranked. */
-  private def searchRelation(
-      functionName: String,
-      schema: StructType,
-      query: LanceSearchQuery,
-      resolved: ResolvedLanceTable): LogicalPlan =
-    DataSourceV2Relation.create(
-      new LanceSearchTable(functionName, schema, query),
-      Some(resolved.catalog),
-      Some(resolved.identifier),
-      CaseInsensitiveStringMap.empty())
+  private def searchResultRelation(table: Table): DataSourceV2Relation = {
+    // A search result is not loadable from the catalog. Using the source table's identifier
+    // would make Spark reload the source table in place of the search when resolving a temp view.
+    DataSourceV2Relation.create(table, None, None)
+  }
 
   /**
    * Search executed by Spark tasks, one per searchable unit of the dataset. Every worker requests
@@ -297,8 +291,7 @@ object LanceSearchTableFunctions {
   private def distributedRelation(
       functionName: String,
       schema: StructType,
-      query: LanceSearchQuery,
-      resolved: ResolvedLanceTable): LogicalPlan = {
+      query: LanceSearchQuery): LogicalPlan = {
     // lance-core sorts by (`_distance`, row id); on distance alone, tied rows land on the k and
     // offset boundaries in task arrival order and paging stops being repeatable. So read the row
     // id even when the query did not ask for it, and project it away afterwards.
@@ -308,11 +301,8 @@ object LanceSearchTableFunctions {
       else schema.add(StructField(RowIdColumn, DataTypes.LongType, nullable = true))
     val scanQuery = if (wantsRowId) query else query.toBuilder.withRowId(true).build()
 
-    val rel = DataSourceV2Relation.create(
-      new LanceDistributedSearchTable(functionName, scanSchema, scanQuery),
-      Some(resolved.catalog),
-      Some(resolved.identifier),
-      CaseInsensitiveStringMap.empty())
+    val rel =
+      searchResultRelation(new LanceDistributedSearchTable(functionName, scanSchema, scanQuery))
 
     def internalColumn(name: String) =
       rel.output
@@ -369,19 +359,6 @@ object LanceSearchTableFunctions {
           s"${LanceSparkSQLProperties.SEARCH_DISTRIBUTED_ENABLED} to use namespace execution")
     }
     true
-  }
-
-  private def hybridRelation(
-      functionName: String,
-      schema: StructType,
-      query: LanceHybridSearchQuery,
-      resolved: ResolvedLanceTable): LogicalPlan = {
-    val table = new LanceHybridSearchTable(functionName, schema, query)
-    DataSourceV2Relation.create(
-      table,
-      Some(resolved.catalog),
-      Some(resolved.identifier),
-      CaseInsensitiveStringMap.empty())
   }
 
   private def parseArgs(
