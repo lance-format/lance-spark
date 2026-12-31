@@ -314,6 +314,17 @@ public class FilterPushDownTest {
     assertEquals("(`ts` == timestamp '1969-12-31 23:59:59.123456')", whereClause.get());
   }
 
+  @Test
+  public void testBinaryLiteralRejected() {
+    LiteralValue<byte[]> binary = new LiteralValue<>(new byte[] {1, 2}, DataTypes.BinaryType);
+    for (String op : new String[] {"=", "<", "<=", ">", ">=", "IN"}) {
+      Predicate filter =
+          new Predicate(op, new Expression[] {FieldReference.column("data"), binary});
+      assertFalse(FilterPushDown.isPredicateSupported(filter), op);
+    }
+    assertTrue(FilterPushDown.isPredicateSupported(TestPredicates.isNull("data")));
+  }
+
   private static long epochMicros(String isoInstant) {
     java.time.Instant instant = java.time.Instant.parse(isoInstant);
     return instant.getEpochSecond() * 1_000_000L + instant.getNano() / 1_000L;

@@ -485,6 +485,19 @@ public abstract class BaseUpdateTableTest {
             Row.of(3, "Charlie", 300, "Charlie", 300, Arrays.asList(301, 302))));
   }
 
+  /** Regression test for #1026: the condition compares a binary column with a literal. */
+  @Test
+  public void testUpdateByBinaryColumn() {
+    String table = catalogName + ".default.update_binary";
+    spark.sql("CREATE TABLE " + table + " (id INT NOT NULL, data BINARY)");
+    spark.sql("INSERT INTO " + table + " VALUES (0, X'0102'), (1, X'03'), (2, NULL)");
+
+    spark.sql("UPDATE " + table + " SET id = 10 WHERE data = X'0102'");
+
+    Assertions.assertEquals(1, spark.table(table).filter("id = 10").count());
+    Assertions.assertEquals(2, spark.table(table).filter("id IN (1, 2)").count());
+  }
+
   private static class TableOperator {
     private final SparkSession spark;
     private final String catalogName;
