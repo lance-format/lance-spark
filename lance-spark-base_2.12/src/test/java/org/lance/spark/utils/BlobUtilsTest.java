@@ -18,11 +18,13 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
+import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.util.LanceArrowUtils;
 import org.apache.spark.unsafe.types.UTF8String;
 import org.junit.jupiter.api.Test;
 
@@ -157,6 +159,37 @@ public class BlobUtilsTest {
             });
     StructType rewritten = BlobUtils.applyBlobV2DescriptorSchema(schema);
     assertEquals(DataTypes.BinaryType, rewritten.apply("payload").dataType());
+  }
+
+  /** Blob v2 array elements are read as descriptors, like top-level blob v2 columns. */
+  @Test
+  public void testBlobV2ArrayElementsRewrittenToDescriptor() {
+    Metadata elementMetadata =
+        new MetadataBuilder()
+            .putString(BlobUtils.ARROW_EXTENSION_NAME_KEY, BlobUtils.ARROW_EXTENSION_BLOB_V2)
+            .build();
+    Metadata framesMetadata =
+        new MetadataBuilder()
+            .putString(LanceArrowUtils.LANCE_ELEMENT_METADATA_KEY(), elementMetadata.json())
+            .build();
+    StructType schema =
+        new StructType(
+            new StructField[] {
+              new StructField(
+                  "frames",
+                  DataTypes.createArrayType(DataTypes.BinaryType, true),
+                  true,
+                  framesMetadata),
+              field("plain", DataTypes.createArrayType(DataTypes.BinaryType, true)),
+            });
+
+    StructType rewritten = BlobUtils.applyBlobV2DescriptorSchema(schema);
+
+    assertEquals(
+        new ArrayType(BlobUtils.BLOB_DESCRIPTOR_STRUCT, true),
+        rewritten.apply("frames").dataType());
+    assertEquals(
+        DataTypes.createArrayType(DataTypes.BinaryType, true), rewritten.apply("plain").dataType());
   }
 
   @Test

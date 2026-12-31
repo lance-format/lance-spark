@@ -21,10 +21,13 @@ import org.apache.arrow.vector.UInt1Vector;
 import org.apache.arrow.vector.UInt4Vector;
 import org.apache.arrow.vector.UInt8Vector;
 import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.spark.sql.types.ArrayType;
+import org.apache.spark.sql.vectorized.ColumnarArray;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -35,6 +38,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class BlobV2DescriptorColumnVectorTest {
 
@@ -68,6 +72,73 @@ public class BlobV2DescriptorColumnVectorTest {
     }
   }
 
+  /** A list of blob v2 values exposes its elements as descriptors, not binary. */
+  @Test
+  public void testListOfBlobV2ReadsElementsAsDescriptors() {
+    // Rows: [7 bytes, null], [100000 bytes]
+    try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        ListVector list = buildDescriptorList(allocator, new Long[] {7L, null, 100000L}, 2, 1);
+        LanceArrowColumnVector wrapper = new LanceArrowColumnVector(list)) {
+
+      assertEquals(new ArrayType(BlobUtils.BLOB_DESCRIPTOR_STRUCT, true), wrapper.dataType());
+      ColumnarArray first = wrapper.getArray(0);
+      assertEquals(7L, first.getStruct(0, 5).getLong(2));
+      assertTrue(first.isNullAt(1));
+      assertEquals(100000L, wrapper.getArray(1).getStruct(0, 5).getLong(2));
+    }
+  }
+
+  /**
+   * Builds {@code list<blob v2 descriptor>} as Lance returns it on read, marked with {@code
+   * lance-encoding:blob}. A null size is a null element.
+   */
+  private static ListVector buildDescriptorList(
+      BufferAllocator allocator, Long[] sizes, int... rowLengths) {
+    Field element =
+        descriptorField(
+            "item", BlobUtils.LANCE_ENCODING_BLOB_KEY, BlobUtils.LANCE_ENCODING_BLOB_VALUE);
+    Field listField =
+        new Field(
+            "frames",
+            FieldType.nullable(ArrowType.List.INSTANCE),
+            Collections.singletonList(element));
+    ListVector list = (ListVector) listField.createVector(allocator);
+    list.allocateNew();
+
+    StructVector elements = (StructVector) list.getDataVector();
+    UInt8Vector sizeV = (UInt8Vector) elements.getChild("size");
+    for (int i = 0; i < sizes.length; i++) {
+      if (sizes[i] == null) {
+        elements.setNull(i);
+      } else {
+        elements.setIndexDefined(i);
+        sizeV.setSafe(i, sizes[i]);
+      }
+    }
+    elements.setValueCount(sizes.length);
+
+    for (int row = 0; row < rowLengths.length; row++) {
+      list.startNewValue(row);
+      list.endValue(row, rowLengths[row]);
+    }
+    list.setValueCount(rowLengths.length);
+    return list;
+  }
+
+  private static Field descriptorField(String name, String markerKey, String markerValue) {
+    Map<String, String> md = new HashMap<>();
+    md.put(markerKey, markerValue);
+    return new Field(
+        name,
+        new FieldType(true, ArrowType.Struct.INSTANCE, null, md),
+        Arrays.asList(
+            intChild("kind", 8),
+            intChild("position", 64),
+            intChild("size", 64),
+            intChild("blob_id", 32),
+            utf8Child("blob_uri")));
+  }
+
   private static StructVector buildDescriptor(
       BufferAllocator allocator,
       short kind,
@@ -75,19 +146,10 @@ public class BlobV2DescriptorColumnVectorTest {
       long size,
       long blobId,
       String blobUri) {
-    Map<String, String> structMd = new HashMap<>();
-    structMd.put(BlobUtils.ARROW_EXTENSION_NAME_KEY, BlobUtils.ARROW_EXTENSION_BLOB_V2);
-    Field structField =
-        new Field(
-            "payload",
-            new FieldType(true, ArrowType.Struct.INSTANCE, null, structMd),
-            Arrays.asList(
-                intChild("kind", 8),
-                intChild("position", 64),
-                intChild("size", 64),
-                intChild("blob_id", 32),
-                utf8Child("blob_uri")));
-    StructVector struct = (StructVector) structField.createVector(allocator);
+    Field field =
+        descriptorField(
+            "payload", BlobUtils.ARROW_EXTENSION_NAME_KEY, BlobUtils.ARROW_EXTENSION_BLOB_V2);
+    StructVector struct = (StructVector) field.createVector(allocator);
     struct.allocateNew();
 
     UInt1Vector kindV = (UInt1Vector) struct.getChild("kind");

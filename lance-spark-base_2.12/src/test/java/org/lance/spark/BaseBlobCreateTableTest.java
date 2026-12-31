@@ -22,9 +22,13 @@ import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.Metadata;
+import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.util.LanceArrowUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -621,6 +625,65 @@ public abstract class BaseBlobCreateTableTest {
     assertEquals(100000L, descriptors.get(2).getLong(1));
     assertBlobV2Metadata(spark.table(catalogName + ".default." + tableName).schema(), "data");
     spark.sql("DROP TABLE IF EXISTS " + catalogName + ".default." + tableName);
+  }
+
+  /** Blob v2 array elements read back as descriptors; plain {@code array<binary>} appends work. */
+  @Test
+  public void testBlobV2ArrayElementsReadAsDescriptors() {
+    String path = tempDir.resolve("blob_v2_array").toString();
+    Metadata blobElement =
+        new MetadataBuilder()
+            .putString(BlobUtils.ARROW_EXTENSION_NAME_KEY, BlobUtils.ARROW_EXTENSION_BLOB_V2)
+            .build();
+    Metadata framesMetadata =
+        new MetadataBuilder()
+            .putString(LanceArrowUtils.LANCE_ELEMENT_METADATA_KEY(), blobElement.json())
+            .build();
+    ArrayType binaryArray = DataTypes.createArrayType(DataTypes.BinaryType, true);
+    StructType blobSchema =
+        new StructType()
+            .add("clip_id", DataTypes.IntegerType, false)
+            .add("frames", binaryArray, true, framesMetadata);
+    StructType plainSchema =
+        new StructType()
+            .add("clip_id", DataTypes.IntegerType, false)
+            .add("frames", binaryArray, true);
+
+    byte[] small = "frame-1".getBytes(StandardCharsets.UTF_8);
+    byte[] large = new byte[100000];
+    List<Row> rows =
+        Arrays.asList(
+            RowFactory.create(1, Arrays.asList(small, null)),
+            RowFactory.create(2, Collections.emptyList()),
+            RowFactory.create(3, null),
+            RowFactory.create(4, Arrays.asList(large)));
+    spark
+        .createDataFrame(rows, blobSchema)
+        .write()
+        .format("lance")
+        .option("file_format_version", "2.2")
+        .save(path);
+    spark
+        .createDataFrame(
+            Collections.singletonList(RowFactory.create(5, Arrays.asList(small))), plainSchema)
+        .write()
+        .format("lance")
+        .mode("append")
+        .save(path);
+
+    List<Row> sizes =
+        spark
+            .read()
+            .format("lance")
+            .load(path)
+            .orderBy("clip_id")
+            .selectExpr("transform(frames, f -> f.size)")
+            .collectAsList();
+    assertEquals(Arrays.asList(7L, null), sizes.get(0).getList(0));
+    assertEquals(Collections.emptyList(), sizes.get(1).getList(0));
+    assertTrue(sizes.get(2).isNullAt(0));
+    assertEquals(Arrays.asList(100000L), sizes.get(3).getList(0));
+    assertEquals(Arrays.asList(7L), sizes.get(4).getList(0));
   }
 
   /**

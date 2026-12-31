@@ -25,6 +25,7 @@ import org.apache.spark.sql.types.MapType;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.util.LanceArrowUtils;
 import org.apache.spark.unsafe.types.UTF8String;
 
 import java.util.Arrays;
@@ -192,6 +193,25 @@ public class BlobUtils {
         && ARROW_EXTENSION_BLOB_V2.equals(metadata.getString(ARROW_EXTENSION_NAME_KEY));
   }
 
+  /** Returns true when an array field's elements carry the blob v2 extension. */
+  public static boolean isBlobV2ArrayField(StructField field) {
+    if (field == null || !(field.dataType() instanceof ArrayType)) {
+      return false;
+    }
+    String key = LanceArrowUtils.LANCE_ELEMENT_METADATA_KEY();
+    return field.metadata().contains(key)
+        && isBlobV2SparkMetadata(Metadata.fromJson(field.metadata().getString(key)));
+  }
+
+  /**
+   * Returns true for a blob v2 descriptor as Lance returns it on read. Lance marks both v1 and v2
+   * descriptors as blobs; only v2 descriptors have a {@code kind} field.
+   */
+  public static boolean isBlobV2DescriptorArrowField(Field field) {
+    return isLanceBlobArrowField(field)
+        && field.getChildren().stream().anyMatch(child -> "kind".equals(child.getName()));
+  }
+
   /** Names of the blob v2 columns in {@code schema}, identified by the lance.blob.v2 extension. */
   public static Set<String> blobV2ColumnNames(StructType schema) {
     Set<String> names = new HashSet<>();
@@ -203,9 +223,10 @@ public class BlobUtils {
     return names;
   }
 
-  /** Returns true if any field in {@code schema} is a blob v2 column. */
+  /** Returns true if any field in {@code schema} is a blob v2 column or an array of blob v2. */
   public static boolean hasBlobV2Fields(StructType schema) {
-    return !blobV2ColumnNames(schema).isEmpty();
+    return !blobV2ColumnNames(schema).isEmpty()
+        || Arrays.stream(schema.fields()).anyMatch(BlobUtils::isBlobV2ArrayField);
   }
 
   /**
@@ -249,19 +270,26 @@ public class BlobUtils {
     return isBlobSparkField(field) || isBlobV2SparkField(field);
   }
 
-  /** Rewrites blob v2 columns to the descriptor struct returned by Lance. */
+  /**
+   * Rewrites blob v2 columns, and arrays of blob v2, to the descriptor struct returned by Lance.
+   */
   public static StructType applyBlobV2DescriptorSchema(StructType schema) {
     StructField[] fields = new StructField[schema.fields().length];
     boolean changed = false;
     for (int i = 0; i < schema.fields().length; i++) {
       StructField field = schema.fields()[i];
-      if (!isBlobV2SparkField(field)) {
+      DataType descriptorType;
+      if (isBlobV2SparkField(field)) {
+        descriptorType = BLOB_DESCRIPTOR_STRUCT;
+      } else if (isBlobV2ArrayField(field)) {
+        boolean containsNull = ((ArrayType) field.dataType()).containsNull();
+        descriptorType = new ArrayType(BLOB_DESCRIPTOR_STRUCT, containsNull);
+      } else {
         fields[i] = field;
         continue;
       }
 
-      fields[i] =
-          new StructField(field.name(), BLOB_DESCRIPTOR_STRUCT, field.nullable(), field.metadata());
+      fields[i] = new StructField(field.name(), descriptorType, field.nullable(), field.metadata());
       changed = true;
     }
 
