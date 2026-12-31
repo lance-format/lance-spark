@@ -14,7 +14,7 @@
 package org.apache.spark.sql.execution.datasources.v2
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Literal, NamedExpression, ShiftRightUnsigned}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.types.{BinaryType, DataType, MetadataBuilder, StructType}
@@ -50,17 +50,22 @@ case class UpdateColumnsBackfillExec(
         s"Can't update non-existent columns: ${missingFields.toList.mkString(", ")}")
     }
 
-    // Add Project if source relation has more fields
-    val needFields = query.output.filter(p =>
-      columnNames.contains(p.name)
-        || LanceDataset.ROW_ADDRESS_COLUMN.name().equals(p.name)
-        || LanceDataset.FRAGMENT_ID_COLUMN.name().equals(p.name))
+    val rowAddrAttr = query.output
+      .find(p => LanceDataset.ROW_ADDRESS_COLUMN.name().equals(p.name))
+      .getOrElse(
+        throw new IllegalArgumentException(
+          s"UPDATE COLUMNS source must include '${LanceDataset.ROW_ADDRESS_COLUMN.name()}'"))
 
-    val actualQuery = if (needFields.length != query.output.length) {
-      Project(needFields, query)
-    } else {
-      query
-    }
+    // Derive physical fragment routing from _rowaddr so a stored _fragid column cannot hijack
+    // fragment distribution or collide with the routing key (including when updating _fragid).
+    val needFields: Seq[NamedExpression] = query.output.filter(p =>
+      columnNames.contains(p.name)
+        || LanceDataset.ROW_ADDRESS_COLUMN.name().equals(p.name)) :+
+      Alias(
+        ShiftRightUnsigned(rowAddrAttr, Literal(32)),
+        LanceConstant.BACKFILL_FRAGMENT_ID)()
+
+    val actualQuery = Project(needFields, query)
 
     val writeSchema = UpdateColumnsBackfillExec.withTargetMetadataForUpdateColumns(
       actualQuery.schema,

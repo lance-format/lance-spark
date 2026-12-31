@@ -28,6 +28,7 @@ import org.apache.spark.sql.connector.write.WriteBuilder;
 import org.apache.spark.sql.connector.write.streaming.StreamingWrite;
 import org.apache.spark.sql.types.StructType;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -95,7 +96,11 @@ public class UpdateColumnsBackfillWrite implements Write, RequiresDistributionAn
 
   @Override
   public Distribution requiredDistribution() {
-    NamedReference segmentId = Expressions.column(LanceConstant.FRAGMENT_ID);
+    String routingColumn =
+        Arrays.stream(schema.fieldNames()).anyMatch(LanceConstant.BACKFILL_FRAGMENT_ID::equals)
+            ? LanceConstant.BACKFILL_FRAGMENT_ID
+            : LanceConstant.FRAGMENT_ID;
+    NamedReference segmentId = Expressions.column(routingColumn);
     return Distributions.clustered(new NamedReference[] {segmentId});
   }
 

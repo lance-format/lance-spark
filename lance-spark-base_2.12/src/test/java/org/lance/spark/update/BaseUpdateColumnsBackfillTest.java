@@ -54,6 +54,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -657,5 +658,54 @@ public abstract class BaseUpdateColumnsBackfillTest {
       assertThrows(
           Exception.class, () -> updateWrite.commit(new WriterCommitMessage[] {updateMsg}));
     }
+  }
+
+  @Test
+  public void testUpdateColumnsBackfillWithStoredFragmentIdColumn() {
+    String table =
+        catalogName + ".default.upd_shadow_fragid_" + UUID.randomUUID().toString().replace("-", "");
+    spark.sql("CREATE TABLE " + table + " (id INT, value INT, _fragid INT) USING lance");
+    spark.sql(
+        "INSERT INTO "
+            + table
+            + " SELECT CAST(id AS INT), CAST(id + 10 AS INT),"
+            + " CASE WHEN id = 0 THEN 1 ELSE 99 END FROM range(0, 2, 1, 1)");
+    spark.sql(
+        "INSERT INTO "
+            + table
+            + " SELECT CAST(id AS INT), CAST(id + 10 AS INT),"
+            + " CASE WHEN id = 2 THEN 0 ELSE 100 END FROM range(2, 4, 1, 1)");
+
+    spark.sql(
+        "CREATE OR REPLACE TEMPORARY VIEW upd_shadow_src AS"
+            + " SELECT _rowaddr, _fragid, value + 100 AS value FROM "
+            + table);
+    spark.sql("ALTER TABLE " + table + " UPDATE COLUMNS value FROM upd_shadow_src");
+
+    List<Row> rows =
+        spark.sql("SELECT id, value, _fragid FROM " + table + " ORDER BY id").collectAsList();
+    assertEquals(4, rows.size());
+    assertEquals(110, rows.get(0).getInt(1));
+    assertEquals(1, rows.get(0).getInt(2));
+    assertEquals(111, rows.get(1).getInt(1));
+    assertEquals(99, rows.get(1).getInt(2));
+    assertEquals(112, rows.get(2).getInt(1));
+    assertEquals(0, rows.get(2).getInt(2));
+    assertEquals(113, rows.get(3).getInt(1));
+    assertEquals(100, rows.get(3).getInt(2));
+
+    // Also verify updating the stored _fragid column itself works without colliding with routing.
+    spark.sql(
+        "CREATE OR REPLACE TEMPORARY VIEW upd_shadow_fragid_src AS"
+            + " SELECT _rowaddr, _fragid + 1000 AS _fragid FROM "
+            + table);
+    spark.sql("ALTER TABLE " + table + " UPDATE COLUMNS _fragid FROM upd_shadow_fragid_src");
+
+    List<Row> updatedFragIds =
+        spark.sql("SELECT id, _fragid FROM " + table + " ORDER BY id").collectAsList();
+    assertEquals(1001, updatedFragIds.get(0).getInt(1));
+    assertEquals(1099, updatedFragIds.get(1).getInt(1));
+    assertEquals(1000, updatedFragIds.get(2).getInt(1));
+    assertEquals(1100, updatedFragIds.get(3).getInt(1));
   }
 }

@@ -36,6 +36,13 @@ public class LanceConstant {
   public static final String UPDATE_COLUMNS_KEY = "update_columns";
 
   /**
+   * Internal routing column carrying the physical fragment ID derived from {@code _rowaddr} for
+   * backfill writes ({@code ADD COLUMNS FROM} / {@code UPDATE COLUMNS FROM}), keeping fragment
+   * distribution independent of any stored user column named {@code _fragid}.
+   */
+  public static final String BACKFILL_FRAGMENT_ID = "__lance_backfill_fragid";
+
+  /**
    * Internal write option carrying the encoded blob source credential/open contexts for an INSERT
    * whose query reads blob columns. Set on the driver by {@code LanceBlobSourceContextRule} and
    * consumed by {@code LanceDataset.newWriteBuilder}; not a user-facing option.
