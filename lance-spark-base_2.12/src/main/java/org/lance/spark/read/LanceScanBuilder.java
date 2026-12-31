@@ -883,8 +883,11 @@ public class LanceScanBuilder
         return false;
       }
       FieldReference reference = (FieldReference) sortOrder.expression();
-      String columnName = reference.fieldNames()[0];
-      builder.setColumnName(columnName);
+      // Lance would sort by the whole struct instead of the nested field
+      if (reference.fieldNames().length != 1) {
+        return false;
+      }
+      builder.setColumnName(reference.fieldNames()[0]);
       topNSortOrders.add(builder.build());
     }
     this.limit = Optional.of(limit);

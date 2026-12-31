@@ -764,4 +764,21 @@ public abstract class BaseSparkConnectorReadTest {
       assertEquals(expectedLength, row.getInt(1), "length of value for id " + id);
     }
   }
+
+  @Test
+  public void topNOnNestedField() {
+    String datasetPath = tempDir.resolve("topn_nested.lance").toString();
+    spark
+        .range(3)
+        .selectExpr("id", "named_struct('area', id, 'zip', 10 - id) AS city")
+        .coalesce(1)
+        .write()
+        .format(LanceDataSource.name)
+        .save(datasetPath);
+    Dataset<Row> cities = spark.read().format(LanceDataSource.name).load(datasetPath);
+
+    validateData(
+        cities.orderBy("city.zip").limit(1).selectExpr("id", "city.zip"),
+        Arrays.asList(Arrays.asList(2L, 8L)));
+  }
 }
