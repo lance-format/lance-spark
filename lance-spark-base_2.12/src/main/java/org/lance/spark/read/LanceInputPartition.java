@@ -57,6 +57,8 @@ public class LanceInputPartition implements HasPartitionKey {
    */
   private final InternalRow partitionKeyRow;
 
+  private final boolean useScalarIndex;
+
   public LanceInputPartition(
       StructType schema,
       int partitionId,
@@ -72,6 +74,40 @@ public class LanceInputPartition implements HasPartitionKey {
       String namespaceImpl,
       Map<String, String> namespaceProperties,
       InternalRow partitionKeyRow) {
+    this(
+        schema,
+        partitionId,
+        lanceSplit,
+        readOptions,
+        whereCondition,
+        limit,
+        offset,
+        topNSortOrders,
+        pushedAggregation,
+        scanId,
+        initialStorageOptions,
+        namespaceImpl,
+        namespaceProperties,
+        partitionKeyRow,
+        readOptions != null && readOptions.isUseScalarIndex());
+  }
+
+  public LanceInputPartition(
+      StructType schema,
+      int partitionId,
+      LanceSplit lanceSplit,
+      LanceSparkReadOptions readOptions,
+      Optional<String> whereCondition,
+      Optional<Integer> limit,
+      Optional<Integer> offset,
+      Optional<List<ColumnOrdering>> topNSortOrders,
+      Optional<Aggregation> pushedAggregation,
+      String scanId,
+      Map<String, String> initialStorageOptions,
+      String namespaceImpl,
+      Map<String, String> namespaceProperties,
+      InternalRow partitionKeyRow,
+      boolean useScalarIndex) {
     this.schema = schema;
     this.partitionId = partitionId;
     this.lanceSplit = lanceSplit;
@@ -86,6 +122,7 @@ public class LanceInputPartition implements HasPartitionKey {
     this.namespaceImpl = namespaceImpl;
     this.namespaceProperties = namespaceProperties;
     this.partitionKeyRow = partitionKeyRow;
+    this.useScalarIndex = useScalarIndex;
   }
 
   public StructType getSchema() {
@@ -138,6 +175,10 @@ public class LanceInputPartition implements HasPartitionKey {
 
   public Map<String, String> getNamespaceProperties() {
     return namespaceProperties;
+  }
+
+  public boolean isUseScalarIndex() {
+    return useScalarIndex;
   }
 
   /**

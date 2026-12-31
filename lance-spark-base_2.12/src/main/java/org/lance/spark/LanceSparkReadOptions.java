@@ -60,6 +60,8 @@ public class LanceSparkReadOptions implements Serializable {
   public static final String CONFIG_METADATA_CACHE_SIZE = "metadata_cache_size";
   public static final String CONFIG_BATCH_SIZE = "batch_size";
   public static final String CONFIG_USE_SCALAR_INDEX = "use_scalar_index";
+  public static final String CONFIG_SCALAR_INDEX_MAX_SEGMENT_FRAGMENTS =
+      "scalar_index_max_segment_fragments";
   public static final String CONFIG_RUNTIME_FILTER_MAX_KEYS = "runtime_filter_max_keys";
   public static final String CONFIG_RUNTIME_FILTER_MAX_BYTES = "runtime_filter_max_bytes";
   public static final String CONFIG_TOP_N_PUSH_DOWN = "topN_push_down";
@@ -109,6 +111,7 @@ public class LanceSparkReadOptions implements Serializable {
   // Changed from 512 to 8192 for better OLAP scan performance (33x improvement)
   private static final int DEFAULT_BATCH_SIZE = 8192;
   private static final boolean DEFAULT_USE_SCALAR_INDEX = true;
+  public static final int DEFAULT_SCALAR_INDEX_MAX_SEGMENT_FRAGMENTS = 16;
   private static final int DEFAULT_RUNTIME_FILTER_MAX_KEYS = 100_000;
   private static final int DEFAULT_RUNTIME_FILTER_MAX_BYTES = 4_194_304;
   private static final boolean DEFAULT_TOP_N_PUSH_DOWN = true;
@@ -125,6 +128,7 @@ public class LanceSparkReadOptions implements Serializable {
   private final int batchSize;
   private transient FullTextQuery fullTextQuery;
   private final boolean useScalarIndex;
+  private final int scalarIndexMaxSegmentFragments;
   private final int runtimeFilterMaxKeys;
   private final int runtimeFilterMaxBytes;
   private final boolean topNPushDown;
@@ -163,6 +167,7 @@ public class LanceSparkReadOptions implements Serializable {
     this.batchSize = builder.batchSize;
     this.fullTextQuery = builder.fullTextQuery;
     this.useScalarIndex = builder.useScalarIndex;
+    this.scalarIndexMaxSegmentFragments = builder.scalarIndexMaxSegmentFragments;
     this.runtimeFilterMaxKeys = builder.runtimeFilterMaxKeys;
     this.runtimeFilterMaxBytes = builder.runtimeFilterMaxBytes;
     this.topNPushDown = builder.topNPushDown;
@@ -279,6 +284,10 @@ public class LanceSparkReadOptions implements Serializable {
     return useScalarIndex;
   }
 
+  public int getScalarIndexMaxSegmentFragments() {
+    return scalarIndexMaxSegmentFragments;
+  }
+
   public int getRuntimeFilterMaxKeys() {
     return runtimeFilterMaxKeys;
   }
@@ -371,6 +380,7 @@ public class LanceSparkReadOptions implements Serializable {
         .batchSize(this.batchSize)
         .fullTextQuery(this.fullTextQuery)
         .useScalarIndex(this.useScalarIndex)
+        .scalarIndexMaxSegmentFragments(this.scalarIndexMaxSegmentFragments)
         .runtimeFilterMaxKeys(this.runtimeFilterMaxKeys)
         .runtimeFilterMaxBytes(this.runtimeFilterMaxBytes)
         .topNPushDown(this.topNPushDown)
@@ -430,6 +440,7 @@ public class LanceSparkReadOptions implements Serializable {
     return pushDownFilters == that.pushDownFilters
         && batchSize == that.batchSize
         && useScalarIndex == that.useScalarIndex
+        && scalarIndexMaxSegmentFragments == that.scalarIndexMaxSegmentFragments
         && runtimeFilterMaxKeys == that.runtimeFilterMaxKeys
         && runtimeFilterMaxBytes == that.runtimeFilterMaxBytes
         && topNPushDown == that.topNPushDown
@@ -460,6 +471,7 @@ public class LanceSparkReadOptions implements Serializable {
         batchSize,
         FullTextQueryUtils.fullTextQueryToString(fullTextQuery),
         useScalarIndex,
+        scalarIndexMaxSegmentFragments,
         runtimeFilterMaxKeys,
         runtimeFilterMaxBytes,
         topNPushDown,
@@ -483,6 +495,7 @@ public class LanceSparkReadOptions implements Serializable {
     private Integer metadataCacheSize;
     private int batchSize = DEFAULT_BATCH_SIZE;
     private boolean useScalarIndex = DEFAULT_USE_SCALAR_INDEX;
+    private int scalarIndexMaxSegmentFragments = DEFAULT_SCALAR_INDEX_MAX_SEGMENT_FRAGMENTS;
     private int runtimeFilterMaxKeys = DEFAULT_RUNTIME_FILTER_MAX_KEYS;
     private int runtimeFilterMaxBytes = DEFAULT_RUNTIME_FILTER_MAX_BYTES;
     private boolean topNPushDown = DEFAULT_TOP_N_PUSH_DOWN;
@@ -539,6 +552,15 @@ public class LanceSparkReadOptions implements Serializable {
 
     public Builder useScalarIndex(boolean useScalarIndex) {
       this.useScalarIndex = useScalarIndex;
+      return this;
+    }
+
+    public Builder scalarIndexMaxSegmentFragments(int scalarIndexMaxSegmentFragments) {
+      Preconditions.checkArgument(
+          scalarIndexMaxSegmentFragments == -1 || scalarIndexMaxSegmentFragments > 0,
+          "scalar_index_max_segment_fragments must be -1 (unlimited) or positive, got: %s",
+          scalarIndexMaxSegmentFragments);
+      this.scalarIndexMaxSegmentFragments = scalarIndexMaxSegmentFragments;
       return this;
     }
 
@@ -680,8 +702,12 @@ public class LanceSparkReadOptions implements Serializable {
         String json = opts.get(CONFIG_FULL_TEXT_QUERY);
         this.fullTextQuery = FullTextQueryUtils.stringToFullTextQuery(json);
       }
-      if (opts.containsKey(CONFIG_USE_SCALAR_INDEX)) {
-        this.useScalarIndex = Boolean.parseBoolean(opts.get(CONFIG_USE_SCALAR_INDEX));
+      if (references.containsKey(CONFIG_USE_SCALAR_INDEX)) {
+        this.useScalarIndex = Boolean.parseBoolean(references.get(CONFIG_USE_SCALAR_INDEX));
+      }
+      if (references.containsKey(CONFIG_SCALAR_INDEX_MAX_SEGMENT_FRAGMENTS)) {
+        scalarIndexMaxSegmentFragments(
+            Integer.parseInt(references.get(CONFIG_SCALAR_INDEX_MAX_SEGMENT_FRAGMENTS).trim()));
       }
       if (opts.containsKey(CONFIG_RUNTIME_FILTER_MAX_KEYS)) {
         runtimeFilterMaxKeys(Integer.parseInt(opts.get(CONFIG_RUNTIME_FILTER_MAX_KEYS)));
