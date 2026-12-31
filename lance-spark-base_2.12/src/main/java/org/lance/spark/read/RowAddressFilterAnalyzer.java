@@ -14,7 +14,7 @@
 package org.lance.spark.read;
 
 import org.lance.spark.LanceConstant;
-import org.lance.spark.join.FragmentAwareJoinUtils;
+import org.lance.spark.utils.RowAddressUtils;
 
 import org.apache.spark.sql.connector.expressions.Expression;
 import org.apache.spark.sql.connector.expressions.Literal;
@@ -174,8 +174,7 @@ public final class RowAddressFilterAnalyzer {
           for (int i = 0; i < rowIdList.size(); i++) {
             Long address = addresses.get(i);
             if (address != null) {
-              rowIdToFragmentId.put(
-                  rowIdList.get(i), FragmentAwareJoinUtils.extractFragmentId(address));
+              rowIdToFragmentId.put(rowIdList.get(i), RowAddressUtils.extractFragmentId(address));
             }
           }
         }
@@ -231,7 +230,7 @@ public final class RowAddressFilterAnalyzer {
       return null;
     }
     if (isDirectAddress) {
-      int fragmentId = FragmentAwareJoinUtils.extractFragmentId(parsed.get());
+      int fragmentId = RowAddressUtils.extractFragmentId(parsed.get());
       return new FragmentConstraint(Collections.singleton(fragmentId));
     }
     return new RowIdConstraint(Collections.singleton(parsed.get()));
@@ -270,7 +269,7 @@ public final class RowAddressFilterAnalyzer {
     if (isDirectAddress) {
       Set<Integer> fragmentIds = new HashSet<>();
       for (Long rowAddr : values) {
-        fragmentIds.add(FragmentAwareJoinUtils.extractFragmentId(rowAddr));
+        fragmentIds.add(RowAddressUtils.extractFragmentId(rowAddr));
       }
       return new FragmentConstraint(fragmentIds);
     }

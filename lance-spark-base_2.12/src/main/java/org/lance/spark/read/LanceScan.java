@@ -632,7 +632,7 @@ public class LanceScan
    *
    * <p>CONTRACT: {@link LanceSplit#getFragments()} returns Lance fragment IDs as Integer values
    * that match {@code (int)(rowAddr >>> 32)} — the same encoding used by {@link
-   * org.lance.spark.join.FragmentAwareJoinUtils}. This is verified by {@link
+   * org.lance.spark.utils.RowAddressUtils}. This is verified by {@link
    * LanceSplit#planScan(LanceSparkReadOptions)} which maps {@code Fragment.getId()} directly.
    *
    * <p>Note: an empty allowedIds set is valid — it means the filter is unsatisfiable (e.g. {@code
