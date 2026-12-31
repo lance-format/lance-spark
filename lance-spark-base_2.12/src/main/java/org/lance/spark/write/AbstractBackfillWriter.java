@@ -18,6 +18,7 @@ import org.lance.Fragment;
 import org.lance.spark.LanceDataset;
 import org.lance.spark.LanceRuntime;
 import org.lance.spark.LanceSparkWriteOptions;
+import org.lance.spark.utils.RowAddressUtils;
 import org.lance.spark.utils.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
@@ -46,7 +47,7 @@ import java.util.Map;
 public abstract class AbstractBackfillWriter implements DataWriter<InternalRow> {
   private final LanceSparkWriteOptions writeOptions;
   private final StructType schema;
-  private final int fragmentIdField;
+  private final int rowAddressField;
   private final StructType writerSchema;
   private final Map<Integer, FragmentBuffer> buffers = new HashMap<>();
 
@@ -75,7 +76,7 @@ public abstract class AbstractBackfillWriter implements DataWriter<InternalRow> 
       List<String> tableId) {
     this.writeOptions = writeOptions;
     this.schema = schema;
-    this.fragmentIdField = schema.fieldIndex(LanceDataset.FRAGMENT_ID_COLUMN.name());
+    this.rowAddressField = schema.fieldIndex(LanceDataset.ROW_ADDRESS_COLUMN.name());
     this.initialStorageOptions = initialStorageOptions;
     this.namespaceImpl = namespaceImpl;
     this.namespaceProperties = namespaceProperties;
@@ -93,7 +94,9 @@ public abstract class AbstractBackfillWriter implements DataWriter<InternalRow> 
 
   @Override
   public void write(InternalRow record) throws IOException {
-    int fragId = record.getInt(fragmentIdField);
+    // Derive the physical fragment ID from _rowaddr rather than trusting _fragid, which may be
+    // shadowed by a stored user column of the same name.
+    int fragId = RowAddressUtils.extractFragmentId(record.getLong(rowAddressField));
 
     FragmentBuffer buffer =
         buffers.computeIfAbsent(

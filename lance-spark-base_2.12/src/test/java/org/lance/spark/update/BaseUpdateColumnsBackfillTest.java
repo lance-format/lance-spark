@@ -31,6 +31,7 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
@@ -54,6 +55,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -657,5 +659,49 @@ public abstract class BaseUpdateColumnsBackfillTest {
       assertThrows(
           Exception.class, () -> updateWrite.commit(new WriterCommitMessage[] {updateMsg}));
     }
+  }
+
+  @Test
+  public void testBackfillWithStoredFragmentIdColumn() {
+    String table =
+        catalogName
+            + ".default.backfill_shadow_fragid_"
+            + UUID.randomUUID().toString().replace("-", "");
+    spark.sql("CREATE TABLE " + table + " (id INT, value INT, _fragid INT) USING lance");
+    // Fragment 0 holds stored _fragid values (1, 99) and fragment 1 holds (0, 100), shadowing
+    // physical fragment IDs and varying within a fragment.
+    spark.sql(
+        "INSERT INTO "
+            + table
+            + " SELECT CAST(id AS INT), CAST(id + 10 AS INT),"
+            + " CASE WHEN id = 0 THEN 1 ELSE 99 END FROM range(0, 2, 1, 1)");
+    spark.sql(
+        "INSERT INTO "
+            + table
+            + " SELECT CAST(id AS INT), CAST(id + 10 AS INT),"
+            + " CASE WHEN id = 2 THEN 0 ELSE 100 END FROM range(2, 4, 1, 1)");
+
+    // ADD COLUMNS FROM and UPDATE COLUMNS FROM (including updating stored _fragid itself).
+    spark.sql(
+        "CREATE OR REPLACE TEMPORARY VIEW backfill_shadow_src AS"
+            + " SELECT _rowaddr, _fragid, value + 100 AS value, value + 200 AS extra,"
+            + " _fragid + 1000 AS next_fragid FROM "
+            + table);
+    spark.sql("ALTER TABLE " + table + " ADD COLUMNS extra FROM backfill_shadow_src");
+    spark.sql("ALTER TABLE " + table + " UPDATE COLUMNS value FROM backfill_shadow_src");
+    spark.sql(
+        "CREATE OR REPLACE TEMPORARY VIEW backfill_shadow_fragid_src AS"
+            + " SELECT _rowaddr, next_fragid AS _fragid FROM backfill_shadow_src");
+    spark.sql("ALTER TABLE " + table + " UPDATE COLUMNS _fragid FROM backfill_shadow_fragid_src");
+
+    assertEquals(
+        Arrays.asList(
+            RowFactory.create(0, 110, 210, 1001),
+            RowFactory.create(1, 111, 211, 1099),
+            RowFactory.create(2, 112, 212, 1000),
+            RowFactory.create(3, 113, 213, 1100)),
+        spark
+            .sql("SELECT id, value, extra, _fragid FROM " + table + " ORDER BY id")
+            .collectAsList());
   }
 }

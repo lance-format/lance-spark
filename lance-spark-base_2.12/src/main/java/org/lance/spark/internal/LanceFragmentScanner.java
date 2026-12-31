@@ -89,7 +89,10 @@ public class LanceFragmentScanner implements AutoCloseable {
       Set<String> blobColumnNames = getBlobColumnNames(scanSchema);
       boolean hasBlobColumns = !blobColumnNames.isEmpty();
 
-      List<String> projectedColumns = getColumnNames(scanSchema);
+      boolean hasStoredFragmentId =
+          dataset.getSchema().getFields().stream()
+              .anyMatch(field -> field.getName().equals(LanceConstant.FRAGMENT_ID));
+      List<String> projectedColumns = getColumnNames(scanSchema, hasStoredFragmentId);
       if (readOptions.getFullTextQuery() != null
           && Arrays.stream(scanSchema.fields()).anyMatch(Utils::isScoreMetadataColumn)) {
         projectedColumns.add(LanceConstant.SCORE);
@@ -261,6 +264,10 @@ public class LanceFragmentScanner implements AutoCloseable {
   }
 
   private static List<String> getColumnNames(StructType schema) {
+    return getColumnNames(schema, false);
+  }
+
+  private static List<String> getColumnNames(StructType schema, boolean hasStoredFragmentId) {
     java.util.Set<String> schemaFields = new java.util.HashSet<>();
     for (StructField field : schema.fields()) {
       schemaFields.add(field.name());
@@ -269,11 +276,14 @@ public class LanceFragmentScanner implements AutoCloseable {
     List<String> columns =
         Arrays.stream(schema.fields())
             .filter(field -> !Utils.isScoreMetadataColumn(field))
+            .filter(
+                field ->
+                    !field.name().equals(LanceConstant.FRAGMENT_ID)
+                        || (hasStoredFragmentId && !Utils.isFragmentIdMetadataColumn(field)))
             .map(StructField::name)
             .filter(
                 name ->
-                    !name.equals(LanceConstant.FRAGMENT_ID)
-                        && !name.equals(LanceConstant.ROW_ID)
+                    !name.equals(LanceConstant.ROW_ID)
                         && !name.equals(LanceConstant.ROW_ADDRESS)
                         && !name.equals(LanceConstant.ROW_CREATED_AT_VERSION)
                         && !name.equals(LanceConstant.ROW_LAST_UPDATED_AT_VERSION)

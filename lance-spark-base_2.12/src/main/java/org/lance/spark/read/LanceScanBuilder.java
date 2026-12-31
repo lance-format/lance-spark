@@ -165,6 +165,11 @@ public class LanceScanBuilder
     if (Arrays.stream(this.fullSchema.fields()).noneMatch(Utils::isStoredScoreColumn)) {
       this.residualFilterColumns.add(LanceConstant.SCORE);
     }
+    // _fragid is synthesized per fragment by the connector and does not exist in Lance, so
+    // predicates on it must be evaluated by Spark (unless shadowed by a stored column).
+    if (Arrays.stream(this.fullSchema.fields()).noneMatch(Utils::isStoredFragmentIdColumn)) {
+      this.residualFilterColumns.add(LanceConstant.FRAGMENT_ID);
+    }
     this.schema = this.fullSchema;
     this.readOptions = readOptions;
     this.initialStorageOptions = initialStorageOptions;
@@ -883,7 +888,18 @@ public class LanceScanBuilder
         return false;
       }
       FieldReference reference = (FieldReference) sortOrder.expression();
-      String columnName = reference.fieldNames()[0];
+      String[] fieldNames = reference.fieldNames();
+      if (fieldNames.length != 1) {
+        return false;
+      }
+      String columnName = fieldNames[0];
+      // Lance's native order_by resolves against stored dataset columns only; leave sorts on
+      // metadata or connector-synthesized columns to Spark.
+      if (residualFilterColumns.contains(columnName)
+          || Arrays.stream(fullSchema.fields())
+              .noneMatch(field -> field.name().equals(columnName))) {
+        return false;
+      }
       builder.setColumnName(columnName);
       topNSortOrders.add(builder.build());
     }

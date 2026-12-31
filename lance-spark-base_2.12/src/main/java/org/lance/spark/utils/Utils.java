@@ -53,6 +53,14 @@ public class Utils {
     return field.name().equals(LanceConstant.SCORE) && !isScoreMetadataColumn(field);
   }
 
+  public static boolean isFragmentIdMetadataColumn(StructField field) {
+    return field.name().equals(LanceConstant.FRAGMENT_ID) && isMetadataColumn(field);
+  }
+
+  public static boolean isStoredFragmentIdColumn(StructField field) {
+    return field.name().equals(LanceConstant.FRAGMENT_ID) && !isFragmentIdMetadataColumn(field);
+  }
+
   public static void validateFullTextSearchSchema(StructType schema) {
     if (Arrays.stream(schema.fields()).anyMatch(Utils::isStoredScoreColumn)) {
       throw new UnsupportedOperationException(
