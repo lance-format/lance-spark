@@ -1455,9 +1455,12 @@ public abstract class SparkLanceNamespaceTestBase {
         .append();
     assertEquals(2L, spark.table(existingTable).count());
 
-    // 5. Invalid enable_stable_row_ids values are rejected on CREATE, REPLACE, and write options
-    // rather than silently treated as false.
-    String invalidCreateTable = catalogName + ".default." + generateTableName("invalid_srid");
+    // 5. Invalid enable_stable_row_ids values are rejected on CREATE, CREATE OR REPLACE, REPLACE,
+    // and write options rather than silently treated as false, and failed CREATE / CREATE OR
+    // REPLACE leaves no orphaned namespace declaration so retrying with a valid value succeeds.
+    String invalidCreateName = generateTableName("invalid_srid");
+    String invalidCreateTable = catalogName + ".default." + invalidCreateName;
+    Identifier invalidCreateIdent = Identifier.of(new String[] {"default"}, invalidCreateName);
     IllegalArgumentException invalidCreate =
         assertThrows(
             IllegalArgumentException.class,
@@ -1470,6 +1473,34 @@ public abstract class SparkLanceNamespaceTestBase {
         invalidCreate
             .getMessage()
             .contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+    assertFalse(catalog.tableExists(invalidCreateIdent));
+    spark.sql(
+        "CREATE TABLE "
+            + invalidCreateTable
+            + " (id INT) USING lance TBLPROPERTIES ('enable_stable_row_ids' = 'true')");
+    assertTrue(((LanceDataset) catalog.loadTable(invalidCreateIdent)).hasStableRowIds());
+
+    String invalidCorName = generateTableName("invalid_cor_srid");
+    String invalidCorTable = catalogName + ".default." + invalidCorName;
+    Identifier invalidCorIdent = Identifier.of(new String[] {"default"}, invalidCorName);
+    IllegalArgumentException invalidCor =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                spark.sql(
+                    "CREATE OR REPLACE TABLE "
+                        + invalidCorTable
+                        + " USING lance TBLPROPERTIES ('enable_stable_row_ids' = 'yes')"
+                        + " AS SELECT 1 AS id"));
+    assertTrue(
+        invalidCor.getMessage().contains(LanceSparkCatalogConfig.TABLE_OPT_ENABLE_STABLE_ROW_IDS));
+    assertFalse(catalog.tableExists(invalidCorIdent));
+    spark.sql(
+        "CREATE OR REPLACE TABLE "
+            + invalidCorTable
+            + " USING lance TBLPROPERTIES ('enable_stable_row_ids' = 'true')"
+            + " AS SELECT 1 AS id");
+    assertTrue(((LanceDataset) catalog.loadTable(invalidCorIdent)).hasStableRowIds());
 
     IllegalArgumentException invalidReplace =
         assertThrows(

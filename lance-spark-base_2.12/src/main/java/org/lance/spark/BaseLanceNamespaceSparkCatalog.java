@@ -1281,6 +1281,11 @@ public abstract class BaseLanceNamespaceSparkCatalog
     CreateTableSpec spec = resolveCreateSpec(schema, properties);
     StructType processedSchema = spec.schema();
     String fileFormatVersion = spec.fileFormatVersion();
+    // Validate table properties (including enable_stable_row_ids) before declaring the table in
+    // the namespace so a rejected CREATE leaves no orphaned declaration behind.
+    Map<String, String> userProperties = copyUserTableProperties(properties);
+    boolean enableStableRowIds = catalogConfig.isEnableStableRowIds(userProperties);
+    Map<String, String> configProperties = withoutEnableStableRowIds(userProperties);
 
     DeclareTableRequest declareRequest = new DeclareTableRequest();
     tableIdList.forEach(declareRequest::addIdItem);
@@ -1301,9 +1306,6 @@ public abstract class BaseLanceNamespaceSparkCatalog
             Optional.of(tableIdList),
             name);
 
-    Map<String, String> userProperties = copyUserTableProperties(properties);
-    boolean enableStableRowIds = catalogConfig.isEnableStableRowIds(userProperties);
-    Map<String, String> configProperties = withoutEnableStableRowIds(userProperties);
     Schema arrowSchema = LanceArrowUtils.toArrowSchema(processedSchema, "UTC", true);
     Map<String, String> merged =
         LanceRuntime.mergeStorageOptions(catalogConfig.getStorageOptions(), initialStorageOptions);
@@ -1488,16 +1490,21 @@ public abstract class BaseLanceNamespaceSparkCatalog
     Identifier actualIdent = transformIdentifierForApi(ident);
     List<String> tableIdList = buildTableId(actualIdent);
 
+    Map<String, String> userProperties = copyUserTableProperties(properties);
     boolean exists = tableExists(ident);
     String location;
     Map<String, String> initialStorageOptions;
     boolean managedVersioning;
     CreateTableSpec createSpec = null;
     ClusteringDefinition clusteringDefinition = null;
+    boolean newTableEnableStableRowIds = false;
 
     if (!exists) {
       clusteringDefinition = defineClustering(schema, partitions, properties, null);
       createSpec = resolveCreateSpec(schema, properties);
+      // Validate enable_stable_row_ids before declaring the table so a rejected CREATE OR REPLACE
+      // leaves no orphaned namespace declaration behind.
+      newTableEnableStableRowIds = catalogConfig.isEnableStableRowIds(userProperties);
       DeclareTableRequest declareRequest = new DeclareTableRequest();
       tableIdList.forEach(declareRequest::addIdItem);
       if (userLocation != null && !userLocation.trim().isEmpty()) {
@@ -1527,7 +1534,6 @@ public abstract class BaseLanceNamespaceSparkCatalog
 
     Map<String, String> merged =
         LanceRuntime.mergeStorageOptions(catalogConfig.getStorageOptions(), initialStorageOptions);
-    Map<String, String> userProperties = copyUserTableProperties(properties);
     Map<String, String> configProperties = withoutEnableStableRowIds(userProperties);
     Map<String, String> tableProperties = new HashMap<>();
     boolean enableStableRowIds;
@@ -1552,7 +1558,7 @@ public abstract class BaseLanceNamespaceSparkCatalog
       stagedCommit = StagedCommit.forExistingTable(ds, arrowSchema, commitOptions);
     } else {
       spec = createSpec;
-      enableStableRowIds = catalogConfig.isEnableStableRowIds(userProperties);
+      enableStableRowIds = newTableEnableStableRowIds;
       Schema arrowSchema = LanceArrowUtils.toArrowSchema(spec.schema(), "UTC", true);
       final StagedCommitOptions commitOptions =
           StagedCommitOptions.of(
