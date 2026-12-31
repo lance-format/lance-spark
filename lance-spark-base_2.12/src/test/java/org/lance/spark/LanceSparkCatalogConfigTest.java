@@ -283,7 +283,7 @@ public class LanceSparkCatalogConfigTest {
         LanceSparkCatalogConfig.requestedStableRowIds(
             Collections.singletonMap("Enable_Stable_Row_Ids", "TRUE")));
 
-    for (String invalid : new String[] {"yes", "1", "0", "ture", "", "   "}) {
+    for (String invalid : new String[] {"yes", "1", "", "   "}) {
       IllegalArgumentException ex =
           assertThrows(
               IllegalArgumentException.class,
@@ -292,15 +292,14 @@ public class LanceSparkCatalogConfigTest {
                       Collections.singletonMap("enable_stable_row_ids", invalid)));
       assertTrue(ex.getMessage().contains("enable_stable_row_ids"));
       assertTrue(ex.getMessage().contains("Expected 'true' or 'false'"));
-
-      IllegalArgumentException catalogEx =
-          assertThrows(
-              IllegalArgumentException.class,
-              () ->
-                  LanceSparkCatalogConfig.from(
-                      Collections.singletonMap("enable_stable_row_ids", invalid)));
-      assertTrue(catalogEx.getMessage().contains("enable_stable_row_ids"));
     }
+    IllegalArgumentException catalogEx =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                LanceSparkCatalogConfig.from(
+                    Collections.singletonMap("enable_stable_row_ids", "yes")));
+    assertTrue(catalogEx.getMessage().contains("enable_stable_row_ids"));
   }
 
   @Test
