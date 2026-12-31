@@ -41,6 +41,21 @@ import scala.collection.JavaConverters._
  * - Validates vector dimensions during write
  */
 object LanceArrowWriter {
+  // Timestamps and day-time intervals both use signed microseconds in Spark.
+  private[arrow] def fromMicros(micros: Long, unit: TimeUnit): Long = unit match {
+    case TimeUnit.SECOND => floorToUnit(micros, 1000000L)
+    case TimeUnit.MILLISECOND => floorToUnit(micros, 1000L)
+    case TimeUnit.MICROSECOND => micros
+    case TimeUnit.NANOSECOND => Math.multiplyExact(micros, 1000L)
+  }
+
+  private def floorToUnit(micros: Long, scale: Long): Long = {
+    val units = Math.floorDiv(micros, scale)
+    // Rounding a negative value down can put it outside Spark's range on the next read.
+    if (units < Long.MinValue / scale) throw new ArithmeticException("microsecond overflow")
+    units
+  }
+
   def create(
       schema: StructType,
       timeZoneId: String,
@@ -483,15 +498,7 @@ private[arrow] class TimestampWriter(val valueVector: TimeStampVector)
 
   override def setNull(): Unit = valueVector.setNull(count)
   override def setValue(input: SpecializedGetters, ordinal: Int): Unit = {
-    val micros = input.getLong(ordinal)
-    val value = unit match {
-      // Match Spark's downscaling semantics, including timestamps before the epoch.
-      case TimeUnit.SECOND => Math.floorDiv(micros, 1000000L)
-      case TimeUnit.MILLISECOND => Math.floorDiv(micros, 1000L)
-      case TimeUnit.MICROSECOND => micros
-      case TimeUnit.NANOSECOND => Math.multiplyExact(micros, 1000L)
-    }
-    valueVector.setSafe(count, value)
+    valueVector.setSafe(count, LanceArrowWriter.fromMicros(input.getLong(ordinal), unit))
   }
 }
 
@@ -676,9 +683,11 @@ private[arrow] class IntervalYearWriter(val valueVector: IntervalYearVector)
 }
 
 private[arrow] class DurationWriter(val valueVector: DurationVector) extends LanceArrowFieldWriter {
+  private val unit = valueVector.getUnit
+
   override def setNull(): Unit = {}
   override def setValue(input: SpecializedGetters, ordinal: Int): Unit = {
-    valueVector.setSafe(count, input.getLong(ordinal))
+    valueVector.setSafe(count, LanceArrowWriter.fromMicros(input.getLong(ordinal), unit))
   }
 }
 
