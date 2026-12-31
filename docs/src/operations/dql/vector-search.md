@@ -89,3 +89,46 @@ the namespace.
 ## Validation
 
 The Docker integration suite covers `VECTOR_SEARCH` against the directory namespace and a REST namespace backed by a directory namespace. The `Spark Search Docker` GitHub Actions workflow runs both backends for pull requests.
+
+## Refining a batch of candidates
+
+JVM applications with an existing candidate search can call `LanceFragmentRefinement` to
+re-score candidates from multiple queries together. Build a DataFrame with `queryId` (long),
+`vector` (array of float) and `candidateRowIds` (array of long). Use a unique ID for each
+query row. Supply the logical Lance row IDs retained by the candidate search after its
+global candidate selection. Use the same vector column, metric and dataset version as
+that search.
+
+```scala
+import org.lance.index.DistanceType
+import org.lance.spark.{LanceRef, LanceSparkReadOptions}
+import org.lance.spark.search.LanceFragmentRefinement
+
+val readOptions = LanceSparkReadOptions.from(uri).withRef(LanceRef.ofMain(candidateVersion))
+val hits = LanceFragmentRefinement.refine(
+  candidates, readOptions, "embedding", DistanceType.L2, k = 10)
+
+// To share reads across input partitions, explicitly request fragment routing.
+val routed = LanceFragmentRefinement.refine(
+  candidates, readOptions, "embedding", DistanceType.L2, k = 10, numPartitions = 32)
+```
+
+Omit `numPartitions` to batch queries within each input partition without a shuffle.
+Lance reads shared candidate rows once per batch. Each batch targets at most 512 queries
+and 32 MiB of projected candidate data. The connector splits oversized candidate lists
+and merges their top results in the same task.
+
+Set `numPartitions` to group candidates by physical fragment across input partitions.
+This adds two shuffles to route candidates and merge exact top results. Consider this
+when many tasks would otherwise fetch the same remote vectors.
+
+Both forms return `queryId`, `rowId`, `distance` and a one-based `rank`. Use
+`orderBy("queryId", "rank")` if you need ordered output. Use direct dataset
+read options with a numeric version. Tags and namespace-backed table options are
+unsupported. The vector column must be a fixed-size list of Float32 values. Supported
+metrics are L2, cosine, and dot product.
+
+Each query returns at most `k` hits. Lance skips deleted rows, null stored vectors and
+candidates with non-finite distances before ranking. Even finite Float32 inputs can
+produce a non-finite distance through cosine norm underflow or squared L2 overflow.
+An empty candidate list or a query with no valid candidates returns no rows.
