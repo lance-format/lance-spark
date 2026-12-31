@@ -301,7 +301,7 @@ public class LanceScanBuilderTest {
   }
 
   @Test
-  public void testFragmentIdFilterStaysResidual() {
+  public void testFragmentIdFilterPushdown() {
     LanceScanBuilder builder = createBuilder();
     Predicate fragPred = TestPredicates.eq(LanceConstant.FRAGMENT_ID, 0);
     Predicate dataPred = TestPredicates.gt("x", 1L);
@@ -316,20 +316,18 @@ public class LanceScanBuilderTest {
               new TestSortOrder("x", SortDirection.ASCENDING, NullOrdering.NULLS_FIRST)
             },
             1));
-  }
 
-  @Test
-  public void testStoredFragmentIdFilterIsPushed() {
-    LanceScanBuilder builder =
+    // A stored _fragid column shadows the metadata column and allows filter pushdown.
+    LanceScanBuilder storedBuilder =
         new LanceScanBuilder(
             new StructType().add(LanceConstant.FRAGMENT_ID, DataTypes.IntegerType),
             TestUtils.TestTable1Config.readOptions,
             Collections.emptyMap(),
             null,
             Collections.emptyMap());
-    Predicate[] predicates = {TestPredicates.eq(LanceConstant.FRAGMENT_ID, 0)};
-    assertEquals(0, builder.pushPredicates(predicates).length);
-    assertArrayEquals(predicates, builder.pushedPredicates());
+    Predicate[] storedPreds = {fragPred};
+    assertEquals(0, storedBuilder.pushPredicates(storedPreds).length);
+    assertArrayEquals(storedPreds, storedBuilder.pushedPredicates());
   }
 
   @Test

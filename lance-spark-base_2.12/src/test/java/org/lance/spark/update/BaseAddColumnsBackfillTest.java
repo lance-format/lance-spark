@@ -57,7 +57,6 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
-import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -443,42 +442,5 @@ public abstract class BaseAddColumnsBackfillTest {
       assertThrows(
           Exception.class, () -> backfillWrite.commit(new WriterCommitMessage[] {backfillMsg}));
     }
-  }
-
-  @Test
-  public void testAddColumnsBackfillWithStoredFragmentIdColumn() {
-    String table =
-        catalogName + ".default.add_shadow_fragid_" + UUID.randomUUID().toString().replace("-", "");
-    spark.sql("CREATE TABLE " + table + " (id INT, value INT, _fragid INT) USING lance");
-    // Fragment 0 holds stored _fragid values (1, 99) and fragment 1 holds (0, 100), shadowing
-    // physical fragment IDs and varying within a fragment.
-    spark.sql(
-        "INSERT INTO "
-            + table
-            + " SELECT CAST(id AS INT), CAST(id + 10 AS INT),"
-            + " CASE WHEN id = 0 THEN 1 ELSE 99 END FROM range(0, 2, 1, 1)");
-    spark.sql(
-        "INSERT INTO "
-            + table
-            + " SELECT CAST(id AS INT), CAST(id + 10 AS INT),"
-            + " CASE WHEN id = 2 THEN 0 ELSE 100 END FROM range(2, 4, 1, 1)");
-
-    spark.sql(
-        "CREATE OR REPLACE TEMPORARY VIEW add_shadow_src AS"
-            + " SELECT _rowaddr, _fragid, value + 100 AS extra FROM "
-            + table);
-    spark.sql("ALTER TABLE " + table + " ADD COLUMNS extra FROM add_shadow_src");
-
-    List<Row> rows =
-        spark.sql("SELECT id, extra, _fragid FROM " + table + " ORDER BY id").collectAsList();
-    assertEquals(4, rows.size());
-    assertEquals(110, rows.get(0).getInt(1));
-    assertEquals(1, rows.get(0).getInt(2));
-    assertEquals(111, rows.get(1).getInt(1));
-    assertEquals(99, rows.get(1).getInt(2));
-    assertEquals(112, rows.get(2).getInt(1));
-    assertEquals(0, rows.get(2).getInt(2));
-    assertEquals(113, rows.get(3).getInt(1));
-    assertEquals(100, rows.get(3).getInt(2));
   }
 }

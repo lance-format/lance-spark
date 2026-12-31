@@ -31,6 +31,7 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
@@ -661,10 +662,14 @@ public abstract class BaseUpdateColumnsBackfillTest {
   }
 
   @Test
-  public void testUpdateColumnsBackfillWithStoredFragmentIdColumn() {
+  public void testBackfillWithStoredFragmentIdColumn() {
     String table =
-        catalogName + ".default.upd_shadow_fragid_" + UUID.randomUUID().toString().replace("-", "");
+        catalogName
+            + ".default.backfill_shadow_fragid_"
+            + UUID.randomUUID().toString().replace("-", "");
     spark.sql("CREATE TABLE " + table + " (id INT, value INT, _fragid INT) USING lance");
+    // Fragment 0 holds stored _fragid values (1, 99) and fragment 1 holds (0, 100), shadowing
+    // physical fragment IDs and varying within a fragment.
     spark.sql(
         "INSERT INTO "
             + table
@@ -676,36 +681,27 @@ public abstract class BaseUpdateColumnsBackfillTest {
             + " SELECT CAST(id AS INT), CAST(id + 10 AS INT),"
             + " CASE WHEN id = 2 THEN 0 ELSE 100 END FROM range(2, 4, 1, 1)");
 
+    // ADD COLUMNS FROM and UPDATE COLUMNS FROM (including updating stored _fragid itself).
     spark.sql(
-        "CREATE OR REPLACE TEMPORARY VIEW upd_shadow_src AS"
-            + " SELECT _rowaddr, _fragid, value + 100 AS value FROM "
+        "CREATE OR REPLACE TEMPORARY VIEW backfill_shadow_src AS"
+            + " SELECT _rowaddr, _fragid, value + 100 AS value, value + 200 AS extra,"
+            + " _fragid + 1000 AS next_fragid FROM "
             + table);
-    spark.sql("ALTER TABLE " + table + " UPDATE COLUMNS value FROM upd_shadow_src");
-
-    List<Row> rows =
-        spark.sql("SELECT id, value, _fragid FROM " + table + " ORDER BY id").collectAsList();
-    assertEquals(4, rows.size());
-    assertEquals(110, rows.get(0).getInt(1));
-    assertEquals(1, rows.get(0).getInt(2));
-    assertEquals(111, rows.get(1).getInt(1));
-    assertEquals(99, rows.get(1).getInt(2));
-    assertEquals(112, rows.get(2).getInt(1));
-    assertEquals(0, rows.get(2).getInt(2));
-    assertEquals(113, rows.get(3).getInt(1));
-    assertEquals(100, rows.get(3).getInt(2));
-
-    // Also verify updating the stored _fragid column itself works without colliding with routing.
+    spark.sql("ALTER TABLE " + table + " ADD COLUMNS extra FROM backfill_shadow_src");
+    spark.sql("ALTER TABLE " + table + " UPDATE COLUMNS value FROM backfill_shadow_src");
     spark.sql(
-        "CREATE OR REPLACE TEMPORARY VIEW upd_shadow_fragid_src AS"
-            + " SELECT _rowaddr, _fragid + 1000 AS _fragid FROM "
-            + table);
-    spark.sql("ALTER TABLE " + table + " UPDATE COLUMNS _fragid FROM upd_shadow_fragid_src");
+        "CREATE OR REPLACE TEMPORARY VIEW backfill_shadow_fragid_src AS"
+            + " SELECT _rowaddr, next_fragid AS _fragid FROM backfill_shadow_src");
+    spark.sql("ALTER TABLE " + table + " UPDATE COLUMNS _fragid FROM backfill_shadow_fragid_src");
 
-    List<Row> updatedFragIds =
-        spark.sql("SELECT id, _fragid FROM " + table + " ORDER BY id").collectAsList();
-    assertEquals(1001, updatedFragIds.get(0).getInt(1));
-    assertEquals(1099, updatedFragIds.get(1).getInt(1));
-    assertEquals(1000, updatedFragIds.get(2).getInt(1));
-    assertEquals(1100, updatedFragIds.get(3).getInt(1));
+    assertEquals(
+        Arrays.asList(
+            RowFactory.create(0, 110, 210, 1001),
+            RowFactory.create(1, 111, 211, 1099),
+            RowFactory.create(2, 112, 212, 1000),
+            RowFactory.create(3, 113, 213, 1100)),
+        spark
+            .sql("SELECT id, value, extra, _fragid FROM " + table + " ORDER BY id")
+            .collectAsList());
   }
 }

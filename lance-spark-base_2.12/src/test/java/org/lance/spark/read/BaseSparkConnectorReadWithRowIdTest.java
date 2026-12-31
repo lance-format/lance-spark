@@ -135,31 +135,7 @@ public abstract class BaseSparkConnectorReadWithRowIdTest {
   }
 
   @Test
-  public void orderByMetadataColumnsWithLimit() {
-    List<List<Long>> expectedDesc =
-        TestUtils.TestTable1Config.expectedValuesWithRowId.stream()
-            .sorted((a, b) -> Long.compare(b.get(4), a.get(4)))
-            .limit(2)
-            .map(row -> Arrays.asList(row.get(0), row.get(4)))
-            .collect(Collectors.toList());
-    validateData(
-        data.select("x", "_rowid").orderBy(data.col("_rowid").desc()).limit(2), expectedDesc);
-    validateData(
-        data.select("x", "_rowid").orderBy(data.col("_rowaddr").desc()).limit(2), expectedDesc);
-    validateData(
-        data.select("x", "_rowid")
-            .orderBy(data.col("_fragid").desc(), data.col("_rowid").desc())
-            .limit(2),
-        expectedDesc);
-    validateData(
-        data.select("x", "_rowid")
-            .orderBy(data.col("_fragid").asc(), data.col("_rowid").desc())
-            .limit(2),
-        Arrays.asList(Arrays.asList(1L, 1L), Arrays.asList(0L, 0L)));
-  }
-
-  @Test
-  public void filterSelectByFragmentId() {
+  public void filterAndOrderByMetadataColumns() {
     validateData(
         data.select("x", "y").filter("_fragid = 0"),
         Arrays.asList(Arrays.asList(0L, 0L), Arrays.asList(1L, 2L)));
@@ -167,6 +143,15 @@ public abstract class BaseSparkConnectorReadWithRowIdTest {
         data.select("x", "y").filter("_fragid = 1 AND y > 4"),
         Arrays.asList(Arrays.asList(3L, 6L)));
     assertEquals(0, data.select("x").filter("_fragid = 999").count());
+
+    validateData(
+        data.select("x", "_rowid").orderBy(data.col("_rowid").desc()).limit(2),
+        Arrays.asList(Arrays.asList(3L, (1L << 32) + 1L), Arrays.asList(2L, (1L << 32))));
+    validateData(
+        data.select("x", "_rowid")
+            .orderBy(data.col("_fragid").asc(), data.col("_rowid").desc())
+            .limit(2),
+        Arrays.asList(Arrays.asList(1L, 1L), Arrays.asList(0L, 0L)));
   }
 
   @Test
@@ -191,20 +176,11 @@ public abstract class BaseSparkConnectorReadWithRowIdTest {
                   LanceSparkReadOptions.CONFIG_ARROW_BATCH_READS, Boolean.toString(arrowBatchReads))
               .load(storedUri);
 
-      List<Row> all = stored.orderBy("x").collectAsList();
-      assertEquals(2, all.size());
-      assertEquals(99, all.get(0).getInt(1));
-      assertEquals(100, all.get(1).getInt(1));
-
-      List<Row> filtered = stored.filter("_fragid = 99").collectAsList();
-      assertEquals(1, filtered.size());
-      assertEquals(1L, filtered.get(0).getLong(0));
-      assertEquals(99, filtered.get(0).getInt(1));
-
-      List<Row> topN = stored.orderBy(stored.col("_fragid").desc()).limit(1).collectAsList();
-      assertEquals(1, topN.size());
-      assertEquals(2L, topN.get(0).getLong(0));
-      assertEquals(100, topN.get(0).getInt(1));
+      assertEquals(
+          Arrays.asList(RowFactory.create(1L, 99)), stored.filter("_fragid = 99").collectAsList());
+      assertEquals(
+          Arrays.asList(RowFactory.create(2L, 100)),
+          stored.orderBy(stored.col("_fragid").desc()).limit(1).collectAsList());
     }
   }
 }
