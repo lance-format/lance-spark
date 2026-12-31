@@ -128,4 +128,39 @@ public abstract class BaseSparkConnectorReadWithRowIdTest {
             .filter(row -> row.get(2) > 3)
             .collect(Collectors.toList()));
   }
+
+  @Test
+  public void orderByMetadataColumnsWithLimit() {
+    List<List<Long>> expectedDesc =
+        TestUtils.TestTable1Config.expectedValuesWithRowId.stream()
+            .sorted((a, b) -> Long.compare(b.get(4), a.get(4)))
+            .limit(2)
+            .map(row -> Arrays.asList(row.get(0), row.get(4)))
+            .collect(Collectors.toList());
+    validateData(
+        data.select("x", "_rowid").orderBy(data.col("_rowid").desc()).limit(2), expectedDesc);
+    validateData(
+        data.select("x", "_rowid").orderBy(data.col("_rowaddr").desc()).limit(2), expectedDesc);
+    validateData(
+        data.select("x", "_rowid")
+            .orderBy(data.col("_fragid").desc(), data.col("_rowid").desc())
+            .limit(2),
+        expectedDesc);
+    validateData(
+        data.select("x", "_rowid")
+            .orderBy(data.col("_fragid").asc(), data.col("_rowid").desc())
+            .limit(2),
+        Arrays.asList(Arrays.asList(1L, 1L), Arrays.asList(0L, 0L)));
+  }
+
+  @Test
+  public void filterSelectByFragmentId() {
+    validateData(
+        data.select("x", "y").filter("_fragid = 0"),
+        Arrays.asList(Arrays.asList(0L, 0L), Arrays.asList(1L, 2L)));
+    validateData(
+        data.select("x", "y").filter("_fragid = 1 AND y > 4"),
+        Arrays.asList(Arrays.asList(3L, 6L)));
+    assertEquals(0, data.select("x").filter("_fragid = 999").count());
+  }
 }

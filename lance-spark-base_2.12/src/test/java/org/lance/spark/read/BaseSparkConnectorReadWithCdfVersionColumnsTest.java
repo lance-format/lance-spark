@@ -221,4 +221,25 @@ public abstract class BaseSparkConnectorReadWithCdfVersionColumnsTest {
     assertEquals("_rowid", columnNames.get(4));
     assertEquals("_rowaddr", columnNames.get(5));
   }
+
+  @Test
+  public void orderByVersionColumnsWithLimit() {
+    List<Row> createdRows =
+        data.select("x", "_row_created_at_version")
+            .orderBy(data.col("_row_created_at_version").desc(), data.col("x").desc())
+            .limit(2)
+            .collectAsList();
+    assertEquals(2, createdRows.size());
+    assertEquals(3L, createdRows.get(0).getLong(0));
+    assertEquals(2L, createdRows.get(1).getLong(0));
+
+    List<Row> updatedRows =
+        data.select("x", "_row_last_updated_at_version")
+            .orderBy(data.col("_row_last_updated_at_version").desc(), data.col("x").asc())
+            .limit(2)
+            .collectAsList();
+    assertEquals(2, updatedRows.size());
+    assertEquals(0L, updatedRows.get(0).getLong(0));
+    assertEquals(1L, updatedRows.get(1).getLong(0));
+  }
 }

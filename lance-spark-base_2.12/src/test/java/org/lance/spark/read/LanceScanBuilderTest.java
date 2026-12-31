@@ -301,6 +301,38 @@ public class LanceScanBuilderTest {
   }
 
   @Test
+  public void testFragmentIdFilterStaysResidual() {
+    LanceScanBuilder builder = createBuilder();
+    Predicate fragPred = TestPredicates.eq(LanceConstant.FRAGMENT_ID, 0);
+    Predicate dataPred = TestPredicates.gt("x", 1L);
+    Predicate[] residual = builder.pushPredicates(new Predicate[] {fragPred, dataPred});
+    assertArrayEquals(new Predicate[] {fragPred}, residual);
+    assertArrayEquals(new Predicate[] {dataPred}, builder.pushedPredicates());
+    assertFalse(builder.pushLimit(1));
+    assertFalse(builder.pushOffset(1));
+    assertFalse(
+        builder.pushTopN(
+            new SortOrder[] {
+              new TestSortOrder("x", SortDirection.ASCENDING, NullOrdering.NULLS_FIRST)
+            },
+            1));
+  }
+
+  @Test
+  public void testStoredFragmentIdFilterIsPushed() {
+    LanceScanBuilder builder =
+        new LanceScanBuilder(
+            new StructType().add(LanceConstant.FRAGMENT_ID, DataTypes.IntegerType),
+            TestUtils.TestTable1Config.readOptions,
+            Collections.emptyMap(),
+            null,
+            Collections.emptyMap());
+    Predicate[] predicates = {TestPredicates.eq(LanceConstant.FRAGMENT_ID, 0)};
+    assertEquals(0, builder.pushPredicates(predicates).length);
+    assertArrayEquals(predicates, builder.pushedPredicates());
+  }
+
+  @Test
   public void testPushPredicatesDisabledByConfig() {
     LanceSparkReadOptions options =
         LanceSparkReadOptions.from(
@@ -536,6 +568,30 @@ public class LanceScanBuilderTest {
         new LanceScanBuilder(TEST_SCHEMA, options, Collections.emptyMap(), null, null);
     SortOrder order = new TestSortOrder("x", SortDirection.ASCENDING, NullOrdering.NULLS_FIRST);
     assertFalse(builder.pushTopN(new SortOrder[] {order}, 10));
+  }
+
+  @Test
+  public void testPushTopNRejectsMetadataColumns() {
+    for (String metadataCol :
+        Arrays.asList(
+            LanceConstant.ROW_ID,
+            LanceConstant.ROW_ADDRESS,
+            LanceConstant.FRAGMENT_ID,
+            LanceConstant.ROW_CREATED_AT_VERSION,
+            LanceConstant.ROW_LAST_UPDATED_AT_VERSION,
+            LanceConstant.SCORE)) {
+      LanceScanBuilder builder = createBuilder();
+      SortOrder metadataOrder =
+          new TestSortOrder(metadataCol, SortDirection.DESCENDING, NullOrdering.NULLS_LAST);
+      assertFalse(
+          builder.pushTopN(new SortOrder[] {metadataOrder}, 5),
+          "pushTopN should decline metadata column " + metadataCol);
+      SortOrder dataOrder =
+          new TestSortOrder("x", SortDirection.ASCENDING, NullOrdering.NULLS_FIRST);
+      assertFalse(
+          builder.pushTopN(new SortOrder[] {dataOrder, metadataOrder}, 5),
+          "pushTopN should decline mixed sort with metadata column " + metadataCol);
+    }
   }
 
   @Test
