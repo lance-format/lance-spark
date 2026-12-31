@@ -818,6 +818,20 @@ A column is blob v2 when the Arrow field has `ARROW:extension:name = lance.blob.
 
 SQL filter pushdown is disabled on blob v2 tables; zonemap fragment pruning still runs. See [Blob v2 Writes](#blob-v2-writes) for copying blobs between tables.
 
+### Blob Fields Nested in Structs
+
+A blob field inside a struct, v1 or v2 and at any struct depth, reads as `BINARY` holding a blob
+reference, like a top-level v1 blob column. The reference names the row and the field's
+dot-separated path, such as `wrapper.payload`. `INSERT ... SELECT` and CTAS resolve these
+references, so a copy keeps the blob bytes.
+
+```sql
+SELECT id, wrapper.payload FROM lance.ns.tbl;
+```
+
+Blob fields inside arrays or maps are not supported: a blob reference addresses a row, not an
+array element or map value, so their bytes cannot be read back through Spark.
+
 ## Blob v2 Writes
 
 To write blob v2 columns, set `file_format_version` to `2.2` or higher and

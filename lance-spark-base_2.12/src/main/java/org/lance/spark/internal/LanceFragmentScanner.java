@@ -240,7 +240,10 @@ public class LanceFragmentScanner implements AutoCloseable {
     return scannerCreateTimeNs;
   }
 
-  /** Returns the blob column names in the projected schema. */
+  /**
+   * Returns the names of the top-level columns in the projected schema that are blob columns or
+   * structs holding a blob field at any depth.
+   */
   public Set<String> getBlobColumnNames() {
     return blobColumnNames;
   }
@@ -253,7 +256,7 @@ public class LanceFragmentScanner implements AutoCloseable {
   private static Set<String> getBlobColumnNames(StructType schema) {
     Set<String> blobColumns = new HashSet<>();
     for (StructField field : schema.fields()) {
-      if (BlobUtils.isBlobReadColumn(field)) {
+      if (BlobUtils.isBlobReadColumnOrStructWithBlob(field)) {
         blobColumns.add(field.name());
       }
     }

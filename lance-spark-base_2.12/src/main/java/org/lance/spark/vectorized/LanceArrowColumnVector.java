@@ -74,6 +74,8 @@ public class LanceArrowColumnVector extends ColumnVector {
   private LanceDecimalAccessor decimalAccessor;
   private ArrowColumnVector arrowColumnVector;
   private final boolean closeVectorOnClose;
+  // True for a top-level blob v2 column, which Spark reads as its descriptor struct.
+  private boolean blobV2Descriptor;
 
   public LanceArrowColumnVector(ValueVector vector) {
     this(vector, true, null);
@@ -85,6 +87,20 @@ public class LanceArrowColumnVector extends ColumnVector {
 
   public LanceArrowColumnVector(
       ValueVector vector, boolean closeVectorOnClose, StructField sparkField) {
+    this(vector, closeVectorOnClose, sparkField, false);
+  }
+
+  /**
+   * Wraps the descriptor struct of a blob field (v1 or v2) nested inside a struct. Spark reads it
+   * as BINARY: {@link #getBinary(int)} returns a blob reference once {@link
+   * #setBlobReferenceContext} is called.
+   */
+  static LanceArrowColumnVector nestedBlob(StructVector vector) {
+    return new LanceArrowColumnVector(vector, true, null, true);
+  }
+
+  private LanceArrowColumnVector(
+      ValueVector vector, boolean closeVectorOnClose, StructField sparkField, boolean nestedBlob) {
     super(
         BlobUtils.isBlobV2SparkField(sparkField)
             ? BlobUtils.BLOB_DESCRIPTOR_STRUCT
@@ -105,7 +121,9 @@ public class LanceArrowColumnVector extends ColumnVector {
       fixedSizeListAccessor = new FixedSizeListAccessor((FixedSizeListVector) vector);
     } else if (vector instanceof StructVector && BlobUtils.isBlobV2SparkField(sparkField)) {
       structAccessor = new LanceStructAccessor((StructVector) vector);
-    } else if (vector instanceof StructVector && BlobUtils.isBlobArrowField(vector.getField())) {
+      blobV2Descriptor = true;
+    } else if (vector instanceof StructVector
+        && (nestedBlob || BlobUtils.isBlobArrowField(vector.getField()))) {
       blobStructAccessor = new BlobStructAccessor((StructVector) vector);
     } else if (vector instanceof StructVector) {
       structAccessor = new LanceStructAccessor((StructVector) vector);
@@ -591,6 +609,23 @@ public class LanceArrowColumnVector extends ColumnVector {
    */
   public BlobStructAccessor getBlobStructAccessor() {
     return blobStructAccessor;
+  }
+
+  /**
+   * Sets the blob reference context on this column, or on the blob fields nested in its structs at
+   * any depth, so that their {@link #getBinary(int)} returns blob references. A top-level blob v2
+   * column keeps its descriptor struct.
+   *
+   * @param datasetUri the URI of the source dataset
+   * @param columnPath the dot-separated path of this column in the dataset schema
+   * @param rowAddresses row addresses for each row in this batch
+   */
+  public void setBlobReferenceContext(String datasetUri, String columnPath, long[] rowAddresses) {
+    if (blobStructAccessor != null) {
+      blobStructAccessor.setBlobReferenceContext(datasetUri, columnPath, rowAddresses);
+    } else if (structAccessor != null && !blobV2Descriptor) {
+      structAccessor.setBlobReferenceContext(datasetUri, columnPath, rowAddresses);
+    }
   }
 
   private static DataType computeDataType(ValueVector vector) {

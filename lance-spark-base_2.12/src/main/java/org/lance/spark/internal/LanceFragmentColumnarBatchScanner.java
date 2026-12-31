@@ -239,13 +239,10 @@ public class LanceFragmentColumnarBatchScanner implements AutoCloseable {
         }
         LanceArrowColumnVector colVec = new LanceArrowColumnVector(vector, false, field);
 
-        // Set blob reference context so getBinary() produces blob references
+        // Set blob reference context so getBinary() produces blob references, including for
+        // blob fields nested in structs.
         if (rowAddresses != null && blobColumnNames.contains(fieldName)) {
-          BlobStructAccessor blobAccessor = colVec.getBlobStructAccessor();
-          if (blobAccessor != null) {
-            blobAccessor.setBlobReferenceContext(
-                fragmentScanner.getDatasetUri(), fieldName, rowAddresses);
-          }
+          colVec.setBlobReferenceContext(fragmentScanner.getDatasetUri(), fieldName, rowAddresses);
         }
 
         fieldVectors.add(colVec);
