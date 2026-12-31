@@ -120,6 +120,36 @@ public abstract class BaseVacuumTest {
   }
 
   @Test
+  public void testVacuumRejectsInvalidOptions() {
+    prepareDataset();
+    appendRows(10, 100);
+
+    assertVacuumFails("before_versoin=1", "Unsupported VACUUM options: before_versoin");
+    assertVacuumFails(
+        "before_version=1, BEFORE_VERSION=1000000", "Duplicate VACUUM options: before_version");
+
+    Row result =
+        spark
+            .sql(String.format("vacuum %s with (BEFORE_VERSION=1)", fullTable))
+            .collectAsList()
+            .get(0);
+    Assertions.assertEquals(0L, (long) result.getAs("old_versions"));
+  }
+
+  private void assertVacuumFails(String options, String expectedMessage) {
+    IllegalArgumentException error =
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                spark
+                    .sql(String.format("vacuum %s with (%s)", fullTable, options))
+                    .collectAsList());
+    Assertions.assertTrue(error.getMessage().contains(expectedMessage), error.getMessage());
+    Assertions.assertEquals(
+        10L, spark.sql(String.format("select * from %s version as of 2", fullTable)).count());
+  }
+
+  @Test
   public void testVacuumRemovesOldVersionsByVersionThreshold() {
     // Prepare initial dataset
     prepareDataset();
